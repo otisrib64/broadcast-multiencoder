@@ -1,0 +1,46 @@
+# ADR 0001: Motor de mídia
+
+- **Status:** proposto (29/10/2026). Passa a *aceito* quando as provas 3–5 (CPU) passarem; é revisado após a 3N (NVENC + comparação com o OBS).
+- **Decisores:** Otis (dono), Claude (proposta)
+
+## Contexto
+
+Requisito central: ≥16 canais de áudio **discretos** por programa, uma matriz por destino (pares, mono→L/R, somas com ganho/mute por célula), SRT com os 16 canais e RTMP com um mix estéreo por destino. Também: contingência por corte, um container por programa, NVENC compartilhado entre containers, operação headless contínua e qualidade comparável ao OBS.
+
+## Opções
+
+| Critério | A. libobs modificada | B. libobs (vídeo) + áudio próprio | **C. GStreamer** | D. FFmpeg (CLI/libav) |
+|---|---|---|---|---|
+| 16 canais discretos | Fork do núcleo (6 mixes × 8 canais com surround) | Sim, fora da libobs | **Nativo** (`channel-mask=0`; DeckLink 16ch) | Sim (libav), sem matriz em runtime |
+| Matriz por destino em runtime | Não existe; teria de ser criada | Própria | **`audiomixmatrix`**, propriedades mutáveis | `pan`/`amerge`: fixos por processo |
+| Encode compartilhado entre destinos | Sim (encoder em várias saídas) | Sim | **`tee` após o encoder** | `tee` muxer; um destino falho afeta o processo |
+| Isolamento de destino lento | Parcial | Parcial | **`queue` leaky + bin por destino** | Fraco |
+| Contingência por corte | Cena/transição | Cena | **`fallbackswitch`** (gst-plugins-rs) | Não nativo |
+| Headless em container | Xvfb/EGL obrigatório | Xvfb/EGL | **Sem contexto gráfico** (CUDA) | Sem contexto gráfico |
+| NVENC | `obs-nvenc` | `obs-nvenc` | `nvcodec` (`nvh264enc`…) | `h264_nvenc` |
+| Sincronismo A/V | Um relógio | **Dois relógios** a sincronizar | Um relógio de pipeline | Um processo |
+| Licença | GPL | GPL | LGPL | LGPL/GPL |
+| Custo de manutenção | **Alto e recorrente** | Alto | Médio | Médio (comutação em runtime é o ponto fraco) |
+
+## Decisão (proposta)
+
+**Opção C: GStreamer**, um processo por programa, com:
+- Entrada → `fallbackswitch` (contingência) → um encoder de vídeo por perfil → `tee` → destinos.
+- Áudio de 16 canais discretos → um `audiomixmatrix` por destino → encoder de áudio por destino → mux do destino.
+- Cada destino num bin próprio, com `queue` limitada e reconexão com backoff, sem derrubar o pipeline.
+
+A libobs fica como **referência de qualidade**: um OBS 33 com NVENC nos mesmos parâmetros, para comparação VMAF/PSNR.
+
+## Consequências
+
+- (+) O requisito central fica atendido sem fork; a contingência e o isolamento de destinos usam elementos prontos.
+- (−) Não há "cenas" do OBS. Overlays futuros exigem `compositor`/`glvideomixer` ou CUDA.
+- (−) A equipe precisa dominar GStreamer (pads dinâmicos, relógios, latência de pipeline, rede de segurança de `queue`).
+- (?) Paridade de qualidade NVENC com o OBS: **a provar** (3N).
+- (?) Field encoding no NVENC para 1080i: depende da GPU.
+
+## Linguagens
+
+- Provas: `gst-launch-1.0`, bash e Python (numpy) para análise.
+- Motor definitivo: **Rust + gstreamer-rs** como candidato (bindings oficiais e mantidos, os mesmos dos plugins de fallback; tipos fortes; processo de longa duração sem GC). A alternativa é Python + PyGObject, se a prova mostrar que basta. Decide-se ao fim da etapa 5.
+- Serviço de controle: TypeScript (Node) como candidato, falando com a Docker API e com cada motor por uma API local (HTTP + eventos).

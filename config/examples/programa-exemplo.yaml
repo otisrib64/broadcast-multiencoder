@@ -1,0 +1,80 @@
+# Exemplo de configuração de um programa. SEM segredos: credenciais vêm de variáveis
+# de ambiente referenciadas por `*_env` (veja .env.example).
+config_version: 1
+
+programa:
+  id: pgm1
+  nome: "Programa 1"
+
+entrada:
+  tipo: srt
+  modo: listener
+  porta_env: PGM1_SRT_IN_PORT
+  latencia_ms: 200
+  video: { formato: 1080i5994, ordem_campos: tff, cor: bt709-limitado }
+  # Mapa explícito PID/canal da entrada → canal discreto do programa
+  mapa_audio:
+    - { faixa: 0, canal: 0, para: 1 }
+    - { faixa: 0, canal: 1, para: 2 }
+    # ... até 16
+
+canais:
+  1: "Internacional L"
+  2: "Internacional R"
+  3: "Ambiente L"
+  4: "Ambiente R"
+  5: "Narração PT"
+  6: "Narração EN"
+
+contingencia:
+  slate: /app/assets/voltamos-ja.png
+  tempo_confirmacao_falha_ms: 1000
+  tempo_confirmacao_retorno_ms: 3000
+  retorno: automatico   # automatico | manual
+  audio: silencio
+
+perfis_video:
+  hd-6m:
+    codec: h264
+    encoder: nvenc          # nvenc | x264 (teste/CPU)
+    resolucao: 1920x1080
+    fps: 60000/1001
+    entrelacado: preservar  # preservar | desentrelacar
+    controle_taxa: cbr
+    bitrate_kbps: 6000
+    gop_frames: 120
+    preset: p5
+    tune: hq
+    bframes: 2
+    lookahead: 0
+
+destinos:
+  - id: rtmp-a
+    protocolo: rtmp
+    url_env: PGM1_RTMP_A_URL
+    chave_env: PGM1_RTMP_A_KEY
+    perfil_video: hd-6m
+    faixas:
+      - nome: "Internacional + PT"
+        codec: aac
+        bitrate_kbps: 192
+        L: [ { canal: 1, ganho_db: 0 }, { canal: 5, ganho_db: -3 } ]
+        R: [ { canal: 2, ganho_db: 0 }, { canal: 5, ganho_db: -3 } ]
+  - id: rtmp-b
+    protocolo: rtmp
+    url_env: PGM1_RTMP_B_URL
+    chave_env: PGM1_RTMP_B_KEY
+    perfil_video: hd-6m
+    faixas:
+      - nome: "Internacional + EN"
+        codec: aac
+        bitrate_kbps: 192
+        L: [ { canal: 1, ganho_db: 0 }, { canal: 6, ganho_db: -3 } ]
+        R: [ { canal: 2, ganho_db: 0 }, { canal: 6, ganho_db: -3 } ]
+  - id: srt-16ch
+    protocolo: srt
+    url_env: PGM1_SRT_OUT_URL
+    passphrase_env: PGM1_SRT_OUT_PASSPHRASE
+    perfil_video: hd-6m
+    formato_audio: aac-8x2   # 8 PIDs estéreo: PID k = canais 2k-1, 2k
+    reconexao: { backoff_inicial_ms: 1000, backoff_max_ms: 30000 }
