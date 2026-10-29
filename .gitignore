@@ -1,0 +1,21 @@
+# Segredos — nunca versionar
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# Saídas de teste e mídia gerada
+out/
+*.ts
+*.mp4
+*.flv
+*.wav
+*.mkv
+
+# Ambientes
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
