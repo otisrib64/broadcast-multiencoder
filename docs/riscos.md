@@ -21,6 +21,7 @@ Atualizado em 29/10/2026.
 | Receptores RTMP/plataformas rejeitam AAC multicanal | Alta | Baixo | RTMP sempre estéreo por destino (decisão) |
 | Drift de áudio em fontes SRT de relógio diferente | Média | Alto | Medir na prova 4; `audiorate`/ressampling explícito, se necessário |
 | Licenças de SDK (DeckLink, NDI) impedem distribuir a imagem completa | Certa | Baixo | Montar do host; documentar |
+| `fallbackswitch` (gst-plugins-rs) **não é empacotado no Debian trixie** | Certa | Médio | Estágio de build com cargo na imagem, versão fixada (etapa 8) |
 | VM do Docker no Mac com ~1 GB de RAM limita as provas em CPU | Alta | Baixo | Durações curtas; aumentar a memória do OrbStack se preciso |
 
 ## Limitações conhecidas (por decisão)

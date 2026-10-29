@@ -1,0 +1,44 @@
+# Exemplo SEM segredos: um container por programa, GPU compartilhada.
+# Os valores reais ficam em .env (não versionado). Veja .env.example.
+# Requer o NVIDIA Container Toolkit no host. Ainda NÃO validado em hardware.
+name: broadcast-multiencoder
+
+x-motor: &motor
+  image: ghcr.io/otisrib64/broadcast-multiencoder:0.0.0-dev   # use sempre uma tag imutável
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["0"]
+            capabilities: [gpu, video]
+  logging:
+    driver: local
+    options: { max-size: "20m", max-file: "5" }
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
+services:
+  pgm1:
+    <<: *motor
+    volumes:
+      - ./programas/pgm1/config.yaml:/app/config/programa.yaml:ro
+      - ./programas/pgm1/estado:/app/estado
+    ports: ["9001:9001/udp"]   # entrada SRT
+
+  pgm2:
+    <<: *motor
+    volumes:
+      - ./programas/pgm2/config.yaml:/app/config/programa.yaml:ro
+      - ./programas/pgm2/estado:/app/estado
+    ports: ["9002:9001/udp"]
+
+  # Opcional, para testes; o motor transmite direto aos destinos.
+  mediamtx:
+    image: bluenviron/mediamtx:1
+    profiles: [teste]
+    ports: ["1935:1935", "8890:8890/udp"]

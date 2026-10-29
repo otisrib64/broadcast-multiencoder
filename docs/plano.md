@@ -5,8 +5,8 @@ Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com
 | # | Etapa | Onde | Estado | Critério de aceitação |
 |---|---|---|---|---|
 | 1 | Inspeção do ambiente, repo, esqueleto da documentação | Mac | ✅ | Repo privado criado; sem segredos; README com o estado |
-| 2 | Pesquisa + ADR 0001 | Mac | 🟨 | ADR com evidências; cada afirmação marcada C/E/A |
-| 3 | Fonte sintética 1080p/1080i59,94 + 16 tons → arquivo (x264, Docker arm64) | Mac | 🟨 | ffprobe confirma cadência, `field_order`, BT.709/limitado; analisador: 16/16 canais OK, vazamento < −60 dB |
+| 2 | Pesquisa + ADR 0001 | Mac | ✅ (proposta; aceite após 3–5) | ADR com evidências; cada afirmação marcada C/E/A |
+| 3 | Fonte sintética 1080p/1080i59,94 + 16 tons → arquivo (x264, Docker arm64) | Mac | ✅ CPU (29/10, ver abaixo) | ffprobe confirma cadência, `field_order`, BT.709/limitado; analisador: 16/16 canais OK, vazamento < −60 dB |
 | 4 | Entrada SRT de 16 canais → preservação de ponta a ponta | Mac | ⬜ | Analisador comprova ordem e identidade; sem soma; mapa PID→canal explícito |
 | 5 | Matriz: 1 programa → 2 RTMP (MediaMTX local) com mixes diferentes | Mac | ⬜ | Cada destino com exatamente os tons esperados, ±1 dB (AAC); regra de saturação documentada |
 | 6 | SRT de saída com 16 canais (8×estéreo AAC; alternativas) | Mac | ⬜ | Matriz de compatibilidade com receptores testados |
@@ -38,3 +38,20 @@ Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com
 | NVENC, sessões, VMAF | — | GPU NVIDIA |
 | Entrada SDI | — | DeckLink |
 | Teste de 24 h / carga | — | Host dedicado |
+
+## Evidências
+
+### Etapa 3 em CPU (29/10/2026, Mac arm64, OrbStack, GStreamer 1.26.2 / Debian trixie)
+
+| Verificação | 1080p59,94 | 1080i59,94 |
+|---|---|---|
+| ffprobe vídeo | h264 1920×1080, `60000/1001`, `progressive` | h264 1920×1080, `30000/1001`, `field_order=tt` |
+| Cor | bt709 / bt709 / bt709, range `tv` | idem |
+| MKV de referência (1 faixa PCM S24 de 16 canais) | 16/16 OK a −20,0 dBFS | 16/16 OK |
+| TS com 8 PIDs AAC estéreo 48 kHz | 16/16 OK, cada par no PID certo | 16/16 OK |
+| Teste negativo (canais 5↔6 trocados + canal 1 somado no 2) | analisador acusou `troca` e `soma indevida`, exit 1 | — |
+
+Notas:
+- O `matroskamux` aceita PCM de 16 canais com `channel-mask=0` (comprovado).
+- No `gst-launch`, o `audiomixmatrix` não aceita a propriedade `matrix` (o parser não converte matriz aninhada para GValueArray). A seleção de pares usa `audioconvert mix-matrix` explícito. O motor em código deve usar a API direta (a confirmar na etapa 5).
+- Pendente nesta etapa: NVENC (3N) e o marcador de sync A/V (entra na etapa 4).

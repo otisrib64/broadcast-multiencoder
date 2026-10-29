@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  analisador:
+    name: testes do analisador de canais
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy pytest
+      - run: pytest -q poc/tools
+
+  prova-01-cpu:
+    name: prova 01 em CPU (gerar + analisar)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: analisador
+    steps:
+      - uses: actions/checkout@v4
+      - name: build da imagem (perfil CPU)
+        run: >
+          docker build -f docker/Dockerfile.engine
+          -t broadcast-multiencoder:ci
+          --build-arg GIT_REVISION=${{ github.sha }} .
+      - name: gerar e analisar 1080p e 1080i
+        run: |
+          mkdir -p out && chmod 777 out
+          for f in p i; do
+            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:ci \
+              poc/01-sintetica/gerar.sh --formato "$f" --duracao 4
+            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:ci \
+              python3 poc/tools/analisar_canais.py "out/ts_8x2_$f.ts" out/expected_ts.json
+          done
+# NVENC, DeckLink e testes de carga exigem hardware e não rodam aqui (veja docs/plano.md).
