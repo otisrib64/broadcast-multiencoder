@@ -88,4 +88,4 @@ Conclusões:
 
 Pendências da etapa 4:
 1. Compensar o priming do AAC de outro jeito (ex.: reescrever o PTS do áudio na saída do encoder com um elemento próprio, ou um mux que use o `initial_padding` do encoder) e medir de novo.
-2. Repetir 1080i **sem** compensação.
+2. 1080i sem compensação (1 rodada): identidade 16/16 ✅, `field_order=tt` ✅, cor ✅. Pendentes: `r_frame_rate=30/1` (nominal deveria ser 30000/1001; VUI entrelaçado a investigar) e sync sem medição, porque o flash de 1 frame a 59,94p vira **um campo** após o `interlace` e não passa no limiar do medidor. Fazer o flash durar 2 frames (um quadro entrelaçado inteiro) no modo `i`.
