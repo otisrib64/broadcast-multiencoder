@@ -44,3 +44,10 @@ A libobs fica como **referência de qualidade**: um OBS 33 com NVENC nos mesmos 
 - Provas: `gst-launch-1.0`, bash e Python (numpy) para análise.
 - Motor definitivo: **Rust + gstreamer-rs** como candidato (bindings oficiais e mantidos, os mesmos dos plugins de fallback; tipos fortes; processo de longa duração sem GC). A alternativa é Python + PyGObject, se a prova mostrar que basta. Decide-se ao fim da etapa 5.
 - Serviço de controle: TypeScript (Node) como candidato, falando com a Docker API e com cada motor por uma API local (HTTP + eventos).
+
+## Adendo (29/10/2026): escopo reduzido na fase 1
+
+A fase 1 passou a usar áudio estéreo com um mix comum e não tem "Voltamos já". Sem os 16 canais, FFmpeg ou libobs voltariam a competir. **O GStreamer foi mantido** porque:
+- os 16 canais com mix por destino continuam como meta (fase 2), e trocar de motor depois sairia mais caro;
+- o principal risco da fase 1 é o **isolamento de destinos e a recuperação**, que o GStreamer resolve melhor que o `tee` do FFmpeg (bin por destino, `queue` leaky, religar só o ramo afetado);
+- o que já foi provado (etapas 3–4) continua valendo.

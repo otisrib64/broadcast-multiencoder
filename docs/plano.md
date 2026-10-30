@@ -2,19 +2,31 @@
 
 Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com evidência) · ⏸ bloqueado por hardware
 
+### Fase 1 (escopo atual: estéreo, sem "Voltamos já")
+
 | # | Etapa | Onde | Estado | Critério de aceitação |
 |---|---|---|---|---|
 | 1 | Inspeção do ambiente, repo, esqueleto da documentação | Mac | ✅ | Repo privado criado; sem segredos; README com o estado |
-| 2 | Pesquisa + ADR 0001 | Mac | ✅ (proposta; aceite após 3–5) | ADR com evidências; cada afirmação marcada C/E/A |
-| 3 | Fonte sintética 1080p/1080i59,94 + 16 tons → arquivo (x264, Docker arm64) | Mac | ✅ CPU (29/10, ver abaixo) | ffprobe confirma cadência, `field_order`, BT.709/limitado; analisador: 16/16 canais OK, vazamento < −60 dB |
-| 4 | Entrada SRT de 16 canais → preservação de ponta a ponta | Mac | 🟨 identidade ✅; sync absoluto e cadência pendentes | Analisador comprova ordem e identidade; sem soma; mapa PID→canal explícito |
-| 5 | Matriz: 1 programa → 2 RTMP (MediaMTX local) com mixes diferentes | Mac | ⬜ | Cada destino com exatamente os tons esperados, ±1 dB (AAC); regra de saturação documentada |
-| 6 | SRT de saída com 16 canais (8×estéreo AAC; alternativas) | Mac | ⬜ | Matriz de compatibilidade com receptores testados |
-| 7 | Dois programas em containers simultâneos | Mac (CPU) | ⬜ | 1 h sem drop; reiniciar um não afeta o outro; estados/logs separados |
-| 8 | Contingência + falha isolada de destino + reconexão | Mac | ⬜ | Corte para o slate após o tempo de confirmação, cadência mantida; destino morto reconecta com backoff; os outros sem drop |
-| 3N–8N | NVENC: repetir 3, 7 e 8; benchmark; VMAF vs. OBS de referência | Host GPU | ⏸ | Números medidos por GPU; VMAF dentro de 1 ponto do OBS no mesmo bitrate |
+| 2 | Pesquisa + ADR 0001 | Mac | ✅ (GStreamer mantido; ver adendo no ADR) | ADR com evidências; cada afirmação marcada C/E/A |
+| 3 | Fonte sintética 1080p/1080i59,94 + tons identificáveis → arquivo | Mac | ✅ CPU | ffprobe confirma cadência, `field_order`, cor; analisador OK |
+| 4 | Entrada SRT → saída, com sync A/V | Mac | 🟨 identidade ✅; sync absoluto (+22 ms) e 1080i pendentes | Sync < 1 frame; cadência nominal correta em p e i |
+| 5 | Um encode (vídeo + estéreo) compartilhado por N destinos (2 RTMP via MediaMTX + 1 SRT) | Mac | ⬜ | Os 3 destinos recebem o mesmo conteúdo; um único encode de vídeo e um de áudio |
+| 6 | **Destinos isolados**: queue limitada + bin por destino + reconexão com backoff | Mac | ⬜ | Derrubar/estrangular 1 destino: os outros sem drop; o destino volta sozinho no próximo keyframe |
+| 7 | **Keep-alive da entrada**: entrada some → saída continua (último frame/preto + silêncio); entrada volta → timestamps contínuos | Mac | ⬜ | Os destinos RTMP não caem durante 60 s sem entrada; sem salto de PTS na saída |
+| 8 | Dois programas em containers simultâneos | Mac (CPU) | ⬜ | 1 h sem drop; reiniciar um não afeta o outro |
 | 9 | Serviço de controle, API (Companion), UI web mínima | Mac | ⬜ | Vários navegadores sincronizados; chaves nunca retornadas pela API |
-| 10 | Teste de 24 h, documentação de instalação, `v0.1.0` | Host GPU | ⏸ | 24 h sem drop/vazamento; release publicada |
+| 10 | NVENC + benchmark + VMAF vs. OBS; teste de 24 h; `v1.0.0` | Host GPU | ⏸ | Números medidos; 24 h sem drop/vazamento |
+
+`v0.1.0` (pré-release) quando as etapas 3–6 estiverem ✅ em CPU.
+
+### Fase 2 (metas, não iniciadas)
+
+| Meta | Base já existente |
+|---|---|
+| 16 canais discretos + mix por destino (`audiomixmatrix`) | Analisador de canais, mapa PID→canal, matriz via PyGObject (provados nas etapas 3–4) |
+| "Voltamos já" (`fallbackswitch`, compilado na imagem) | `docs/contingencia.md`; o keep-alive da fase 1 é o mesmo ponto do pipeline |
+| SDI DeckLink (16 canais), NDI, OMT | `docs/pesquisa/entradas.md` |
+| Preview no painel | `docs/arquitetura.md` (seção Futuro) |
 
 ## Sinais de teste
 

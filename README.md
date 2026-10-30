@@ -37,13 +37,16 @@ flowchart LR
 
 ## Próximos passos
 
-1. **Fechar a etapa 4:** compensar o priming do AAC (+22 ms) no PTS do áudio após o encoder; em 1080i, corrigir a cadência nominal e o flash de teste.
-2. **Etapa 5:** um programa → 2 RTMP (MediaMTX local) com mixagens diferentes; regra de saturação testada.
-3. **Etapa 6:** SRT com 16 canais (8 PIDs AAC estéreo + alternativas), testado no receptor real.
-4. **Etapas 7–8:** dois programas em containers simultâneos; contingência por corte (`fallbackswitch`); falha isolada de destino com reconexão.
-5. **`v0.1.0` (pré-release)** quando as etapas 3–5 estiverem validadas em CPU.
-6. **Etapa 9:** serviço de controle, API para o Companion, UI web mínima.
-7. **Etapas 3N–8N e 10 (exigem hardware):** NVENC, benchmark de sessões, VMAF vs. OBS, teste de 24 h.
+**Fase 1 (escopo atual):** estéreo com um mix comum a todos os destinos e keep-alive da entrada, sem "Voltamos já". Ver [docs/plano.md](docs/plano.md).
+
+1. Fechar a etapa 4: sync A/V < 1 frame (compensar o priming do AAC) e 1080i.
+2. Um encode compartilhado por vários destinos (RTMP + SRT).
+3. Destinos isolados com reconexão (o principal risco da fase 1).
+4. Keep-alive: a saída continua viva quando a entrada cai.
+5. Dois programas em containers; controle, API (Companion) e UI.
+6. NVENC, benchmark e teste de 24 h (exige host com GPU).
+
+**Fase 2 (metas):** 16 canais discretos com mix por destino, "Voltamos já", SDI/NDI/OMT, preview.
 
 ### Decisões pendentes (dono do projeto)
 

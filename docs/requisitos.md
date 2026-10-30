@@ -12,6 +12,21 @@
 | **Destino** | Uma saída (protocolo + endereço + credenciais) com um perfil de vídeo e um ou mais mixes/faixas de áudio. |
 | **Sessão de encoding** | Uma instância de encoder em execução (vídeo ou áudio). As sessões NVENC são um recurso limitado da GPU. |
 
+## Escopo por fase (decisão de 29/10/2026)
+
+O projeto é entregue em duas fases. Os requisitos da fase 2 continuam sendo **metas**: a arquitetura não pode impedi-los, mas não são implementados agora.
+
+| Fase 1 (agora) | Fase 2 (metas) |
+|---|---|
+| Áudio **estéreo**: um par selecionado da entrada, **um mix comum** a todos os destinos do programa | ≥16 canais discretos e **mix próprio por destino** (R-AU-1…8) |
+| **Keep-alive**: se a entrada sumir, a saída continua na mesma cadência (último frame ou preto + silêncio), para os destinos não caírem | **"Voltamos já"**: imagem configurável, manual/automático, histerese (R-CT-1…6) |
+| Entrada SRT | SDI DeckLink, NDI, OMT |
+| Destinos RTMP/SRT isolados, filas limitadas, reconexão com backoff | Preview/monitoração no painel |
+| Um container por programa; controle central; API (Companion); UI mínima | |
+| NVENC quando houver host com GPU (x264 até lá) | |
+
+Na fase 1, os requisitos R-AU-1…8 e R-CT-1…6 abaixo valem como meta. A fase 1 só exige o keep-alive, o estéreo comum e o sincronismo A/V (R-AU-6).
+
 ## Funcionais
 
 ### Entradas
