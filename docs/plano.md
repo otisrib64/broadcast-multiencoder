@@ -7,7 +7,7 @@ Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com
 | 1 | Inspeção do ambiente, repo, esqueleto da documentação | Mac | ✅ | Repo privado criado; sem segredos; README com o estado |
 | 2 | Pesquisa + ADR 0001 | Mac | ✅ (proposta; aceite após 3–5) | ADR com evidências; cada afirmação marcada C/E/A |
 | 3 | Fonte sintética 1080p/1080i59,94 + 16 tons → arquivo (x264, Docker arm64) | Mac | ✅ CPU (29/10, ver abaixo) | ffprobe confirma cadência, `field_order`, BT.709/limitado; analisador: 16/16 canais OK, vazamento < −60 dB |
-| 4 | Entrada SRT de 16 canais → preservação de ponta a ponta | Mac | ⬜ | Analisador comprova ordem e identidade; sem soma; mapa PID→canal explícito |
+| 4 | Entrada SRT de 16 canais → preservação de ponta a ponta | Mac | 🟨 identidade ✅; sync absoluto e cadência pendentes | Analisador comprova ordem e identidade; sem soma; mapa PID→canal explícito |
 | 5 | Matriz: 1 programa → 2 RTMP (MediaMTX local) com mixes diferentes | Mac | ⬜ | Cada destino com exatamente os tons esperados, ±1 dB (AAC); regra de saturação documentada |
 | 6 | SRT de saída com 16 canais (8×estéreo AAC; alternativas) | Mac | ⬜ | Matriz de compatibilidade com receptores testados |
 | 7 | Dois programas em containers simultâneos | Mac (CPU) | ⬜ | 1 h sem drop; reiniciar um não afeta o outro; estados/logs separados |
@@ -55,3 +55,25 @@ Notas:
 - O `matroskamux` aceita PCM de 16 canais com `channel-mask=0` (comprovado).
 - No `gst-launch`, o `audiomixmatrix` não aceita a propriedade `matrix` (o parser não converte matriz aninhada para GValueArray). A seleção de pares usa `audioconvert mix-matrix` explícito. O motor em código deve usar a API direta (a confirmar na etapa 5).
 - Pendente nesta etapa: NVENC (3N) e o marcador de sync A/V (entra na etapa 4).
+
+### Etapa 4 em CPU (29/10/2026): emissor SRT → `motor_poc.py` → TS (x264 + 8×AAC)
+
+| Verificação | Resultado |
+|---|---|
+| Identidade dos 16 canais após SRT + decode + `audiomixmatrix` + re-encode | ✅ 16/16 em 3 de 3 rodadas |
+| Mapa PID→canal explícito (independe da ordem dos pads/PMT) | ✅ a PMT do emissor lista 0x106 antes de 0x105; o motor mapeia certo |
+| Troca de versão da PMT (o tsdemux recria os pads do programa) | ✅ o PID é religado ao mesmo ramo (`pid_relinked`), sem derrubar o motor |
+| `audiomixmatrix.matrix` via PyGObject (`Gst.ValueArray`, exige `python3-gst-1.0`) | ✅ comprovado; o ramo é montado em código antes de ligar |
+| Sync A/V **na saída do emissor** (1 geração AAC, captura crua) | +21,0 ms constante = priming do AAC (1024 amostras) |
+| Sync A/V **na saída do motor** | +22,9 a +25,2 ms ⇒ o motor acrescenta **+1,9 a 4,2 ms** (< 1 frame) |
+| Cadência de saída (`r_frame_rate`) | ⚠️ 60000/1001 em 2 rodadas e **60/1 em 2** (média sempre 60000/1001), ainda em investigação |
+
+Lições registradas:
+- O `interleave` numera os canais pela **ordem em que os pads são pedidos**, não pelo nome `sink_N`. Com o `parse_launch`, essa ordem varia; os pads devem ser pedidos em código, em ordem fixa (corrigido no emissor; o motor já fazia isso). A PoC 01 (`gst-launch`) depende da ordem da descrição.
+- O remux do ffmpeg com `-c copy` para MPEG-TS **renumera os PIDs**. Capturas para análise por PID devem ser cruas (`srtsrc ! filesink`).
+- No PyGObject, buffers em pad probe não são graváveis. Os marcadores usam GstController (`videobalance.brightness`, `volume.volume`) por timestamp.
+
+Pendências da etapa 4:
+1. **Compensar o atraso do encoder AAC** (priming) no motor e no emissor de teste, para que o sync absoluto fique < 1 frame. Hoje o critério só passa de forma relativa.
+2. Investigar o `r_frame_rate=60/1` intermitente na saída do motor (suspeita: PTS irregular perto do religamento da PMT).
+3. Repetir em 1080i.
