@@ -10,7 +10,7 @@ Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com
 | 2 | Pesquisa + ADR 0001 | Mac | ✅ (GStreamer mantido; ver adendo no ADR) | ADR com evidências; cada afirmação marcada C/E/A |
 | 3 | Fonte sintética 1080p/1080i59,94 + tons identificáveis → arquivo | Mac | ✅ CPU | ffprobe confirma cadência, `field_order`, cor; analisador OK |
 | 4 | Entrada SRT → saída, com sync A/V | Mac | ✅ CPU (1080p 3/3, 1080i 2/2) | Sync < 1 frame; cadência nominal correta em p e i |
-| 5 | Um encode (vídeo + estéreo) compartilhado por N destinos (2 RTMP via MediaMTX + 1 SRT) | Mac | ⬜ | Os 3 destinos recebem o mesmo conteúdo; um único encode de vídeo e um de áudio |
+| 5 | Um encode (vídeo + estéreo) compartilhado por N destinos (2 RTMP via MediaMTX + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | Os 3 destinos recebem o mesmo conteúdo; um único encode de vídeo e um de áudio |
 | 6 | **Destinos isolados**: queue limitada + bin por destino + reconexão com backoff | Mac | ⬜ | Derrubar/estrangular 1 destino: os outros sem drop; o destino volta sozinho no próximo keyframe |
 | 7 | **Keep-alive da entrada**: entrada some → saída continua (último frame/preto + silêncio); entrada volta → timestamps contínuos | Mac | ⬜ | Os destinos RTMP não caem durante 60 s sem entrada; sem salto de PTS na saída |
 | 8 | Dois programas em containers simultâneos | Mac (CPU) | ⬜ | 1 h sem drop; reiniciar um não afeta o outro |
@@ -112,3 +112,19 @@ Como foi resolvido:
 Observações (não bloqueiam):
 - No início de uma entrada SRT ao vivo, alguns frames saem até ~0,3 ms (1080p) / ~0,7 ms (1080i) mais curtos. Hipótese: correção de skew de relógio do `tsdemux`. **Motor definitivo:** re-temporizar a saída em cadência exata, preservando a relação A/V.
 - Em 1080i, o offset varia cerca de um campo entre rodadas. Hipótese: alinhamento do marcador de 59,94p com o par de campos, que depende do frame em que a fonte ao vivo começa. Fica dentro de meio quadro.
+
+### Etapa 5 em CPU (30/10/2026): um encode → 2 RTMP + 1 SRT (MediaMTX local, gravando o recebido)
+
+| Verificação | 1080p59,94 (2 rodadas) | 1080i59,94 (2 rodadas) |
+|---|---|---|
+| Estéreo comum (canais 1–2) correto nos 3 destinos | ✅ | ✅ |
+| Sync A/V em cada destino | +1,0 a +2,0 ms | dentro de 1 quadro |
+| Cadência (VUI + PTS) | ✅ SRT ≤ 1 ms; RTMP ≤ 2 ms | ✅ (máx. 123 ticks = 1,37 ms no RTMP) |
+| **Um único encode**: pacotes de vídeo idênticos entre os destinos | ✅ **100 %** (≈ 700 pacotes por destino) | ✅ 100 % |
+
+Achados:
+- O `flvmux` exige H.264 `avc`/AAC `raw` e o `mpegtsmux` `byte-stream`/ADTS. Um parser único antes do `tee` gera `not-negotiated`; há um parser **por destino** (só reempacota).
+- O `rtmp2sink` exige `rtmp://host/aplicação/stream` (por exemplo, `live/dest_a`).
+- O FLV tem timestamps em ms inteiros: em 29,97 fps, 33,367 ms vira 33/34 ms. A tolerância de cadência no RTMP é de 2 ms.
+- PTS de MPEG-TS tem 33 bits; com o offset de 1000 h do `x264enc`, o PTS dá a volta no meio do arquivo. O verificador agora desembrulha os 33 bits.
+- **Intermitente (1 de 5 rodadas):** o MediaMTX fechou a conexão RTMP de um destino perto do fim e o erro **encerrou o pipeline inteiro**. Esse é o problema da etapa 6 (destinos isolados).

@@ -25,6 +25,7 @@ def test_converte_timing_do_vui_em_taxa(num_units: int, time_scale: int, esperad
         ([0, 1501, 3003, 4480, 6006], True),
         ([0, 1501, 3003, 4400, 6006], False),
         ([0, 1501, 3003, 6006], False),
+        ([2**33 - 3003, 2**33 - 1502, 0, 1501, 3003], True),
     ],
 )
 def test_avalia_jitter_dos_pts(pts: list[int], aprova: bool) -> None:

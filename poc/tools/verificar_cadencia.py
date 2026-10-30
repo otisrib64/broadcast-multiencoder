@@ -21,6 +21,8 @@ TICKS_90KHZ: Final[int] = 90_000
 # abaixo de 1 frame; re-temporizar a saída em cadência exata é item do motor definitivo.
 TOLERANCIA_TICKS: Final[float] = 90.0
 TIMEOUT_SEGUNDOS: Final[int] = 120
+# PTS do MPEG-TS tem 33 bits e dá a volta; o offset de 1000 h do x264enc faz isso acontecer.
+CICLO_PTS: Final[int] = 2**33
 PADRAO_VUI: Final[re.Pattern[str]] = re.compile(r"\b(num_units_in_tick|time_scale)\b.*=\s*(\d+)")
 
 
@@ -33,8 +35,8 @@ class Cadencia:
     taxa_vui: Fraction
     maior_desvio_ticks: float
 
-    def ok(self, taxa_esperada: Fraction) -> bool:
-        return self.taxa_vui == taxa_esperada and self.maior_desvio_ticks <= TOLERANCIA_TICKS
+    def ok(self, taxa_esperada: Fraction, tolerancia_ticks: float = TOLERANCIA_TICKS) -> bool:
+        return self.taxa_vui == taxa_esperada and self.maior_desvio_ticks <= tolerancia_ticks
 
 
 def taxa_do_vui(num_units_in_tick: int, time_scale: int) -> Fraction:
@@ -42,9 +44,22 @@ def taxa_do_vui(num_units_in_tick: int, time_scale: int) -> Fraction:
     return Fraction(time_scale, 2 * num_units_in_tick)
 
 
+def desembrulhar(pts: list[int]) -> list[int]:
+    """Converte PTS de 33 bits (em ordem de arquivo) numa sequência contínua."""
+    if not pts:
+        return []
+    continuos = [pts[0]]
+    for anterior, atual in zip(pts, pts[1:]):
+        delta = (atual - anterior) % CICLO_PTS
+        if delta >= CICLO_PTS // 2:
+            delta -= CICLO_PTS
+        continuos.append(continuos[-1] + delta)
+    return continuos
+
+
 def maior_desvio_ticks(pts: list[int], taxa: Fraction) -> float:
     periodo = TICKS_90KHZ / taxa
-    ordenados = sorted(pts)
+    ordenados = sorted(desembrulhar(pts))
     deltas = (b - a for a, b in zip(ordenados, ordenados[1:]))
     return max((abs(float(delta - periodo)) for delta in deltas), default=0.0)
 
@@ -88,6 +103,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arquivo", type=Path)
     parser.add_argument("taxa_esperada", type=Fraction, help="ex.: 60000/1001")
+    parser.add_argument(
+        "--tolerancia-ms", type=float, default=TOLERANCIA_TICKS * 1000 / TICKS_90KHZ,
+        help="desvio máximo dos PTS; use 2 ms para destinos RTMP (FLV tem timestamps em ms)",
+    )
     argumentos = parser.parse_args()
     try:
         taxa = ler_vui(argumentos.arquivo)
@@ -95,7 +114,8 @@ def main() -> int:
     except ErroMidia as error:
         print(f"erro: {error}", file=sys.stderr)
         return 2
-    veredito = "OK" if cadencia.ok(argumentos.taxa_esperada) else "FALHA"
+    tolerancia_ticks = argumentos.tolerancia_ms * TICKS_90KHZ / 1000
+    veredito = "OK" if cadencia.ok(argumentos.taxa_esperada, tolerancia_ticks) else "FALHA"
     print(f"Cadência: {veredito} (VUI {cadencia.taxa_vui}, maior desvio de PTS "
           f"{cadencia.maior_desvio_ticks:.1f} tick(s) de 90 kHz)")
     return 0 if veredito == "OK" else 1
