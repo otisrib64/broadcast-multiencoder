@@ -199,7 +199,10 @@ def extrair_pts(stderr: bytes, operacao: str) -> tuple[float, ...]:
     return tuple(por_indice[indice] for indice in sorted(por_indice))
 
 
-def decodificar_video(caminho: Path) -> VideoDecodificado:
+ORDENS_ENTRELACADAS: Final[frozenset[str]] = frozenset({"tt", "bb", "tb", "bt"})
+
+
+def decodificar_video(caminho: Path, separar_campos: bool = False) -> VideoDecodificado:
     comando = [
         "ffmpeg",
         "-nostdin",
@@ -210,7 +213,10 @@ def decodificar_video(caminho: Path) -> VideoDecodificado:
         "-map",
         "0:v:0",
         "-vf",
-        f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},format=gray,showinfo",
+        # Em vídeo entrelaçado, mede por campo: o flash é localizado com resolução de
+        # 1 campo e não depende da fase campo/quadro da fonte.
+        ("separatefields," if separar_campos else "")
+        + f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},format=gray,showinfo",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -378,12 +384,15 @@ def criar_parser() -> argparse.ArgumentParser:
 
 
 def executar_medicao(caminho: Path) -> ResultadoSync:
-    video = decodificar_video(caminho)
-    audio = decodificar_audio(caminho)
     metadados = sondar_video(caminho)
+    entrelacado = metadados.field_order in ORDENS_ENTRELACADAS
+    video = decodificar_video(caminho, separar_campos=entrelacado)
+    audio = decodificar_audio(caminho)
     flashes = detectar_flashes(video.medias_luma, video.pts_segundos)
     bips = detectar_onsets_bip(audio.amostras, audio.pts_inicial_segundos)
     periodo = calcular_periodo_frame_ms(video.pts_segundos, metadados.r_frame_rate)
+    if entrelacado:
+        periodo *= 2  # os PTS medidos são de campos; o critério continua sendo 1 quadro
     return parear_eventos(flashes, bips, periodo, metadados.field_order)
 
 

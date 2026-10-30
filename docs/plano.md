@@ -11,7 +11,7 @@ Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com
 | 3 | Fonte sintética 1080p/1080i59,94 + tons identificáveis → arquivo | Mac | ✅ CPU | ffprobe confirma cadência, `field_order`, cor; analisador OK |
 | 4 | Entrada SRT → saída, com sync A/V | Mac | ✅ CPU (1080p 3/3, 1080i 2/2) | Sync < 1 frame; cadência nominal correta em p e i |
 | 5 | Um encode (vídeo + estéreo) compartilhado por N destinos (2 RTMP via MediaMTX + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | Os 3 destinos recebem o mesmo conteúdo; um único encode de vídeo e um de áudio |
-| 6 | **Destinos isolados**: queue limitada + bin por destino + reconexão com backoff | Mac | ⬜ | Derrubar/estrangular 1 destino: os outros sem drop; o destino volta sozinho no próximo keyframe |
+| 6 | **Destinos isolados**: pipeline próprio por destino + reconexão com backoff | Mac | ✅ CPU (1080p 2/2, 1080i 1/1) | Derrubar/estrangular 1 destino: os outros sem drop; o destino volta sozinho no próximo keyframe |
 | 7 | **Keep-alive da entrada**: entrada some → saída continua (último frame/preto + silêncio); entrada volta → timestamps contínuos | Mac | ⬜ | Os destinos RTMP não caem durante 60 s sem entrada; sem salto de PTS na saída |
 | 8 | Dois programas em containers simultâneos | Mac (CPU) | ⬜ | 1 h sem drop; reiniciar um não afeta o outro |
 | 9 | Serviço de controle, API (Companion), UI web mínima | Mac | ⬜ | Vários navegadores sincronizados; chaves nunca retornadas pela API |
@@ -128,3 +128,23 @@ Achados:
 - O FLV tem timestamps em ms inteiros: em 29,97 fps, 33,367 ms vira 33/34 ms. A tolerância de cadência no RTMP é de 2 ms.
 - PTS de MPEG-TS tem 33 bits; com o offset de 1000 h do `x264enc`, o PTS dá a volta no meio do arquivo. O verificador agora desembrulha os 33 bits.
 - **Intermitente (1 de 5 rodadas):** o MediaMTX fechou a conexão RTMP de um destino perto do fim e o erro **encerrou o pipeline inteiro**. Esse é o problema da etapa 6 (destinos isolados).
+
+### Etapa 6 em CPU (30/10/2026): destinos isolados com reconexão
+
+**Desenho:** cada destino roda num **pipeline próprio**. O pipeline do encode entrega amostras por `appsink` (sem sync, descarta se cheio), e o destino as recebe por `appsrc` (máx. 2 s, `leaky-type=downstream`, `handle-segment-change=true`). Motivo: com `tee → queue → sink` no mesmo pipeline, um sink com erro devolve `FLOW_ERROR` ao `tee`, que derruba o encoder e todos os destinos (foi a falha intermitente da etapa 5). Ao falhar, só o pipeline daquele destino é descartado e recriado com espera exponencial (1, 2, 4… até 30 s, jitter ±20 %). Na volta, nada sai até o primeiro keyframe, e um keyframe é pedido ao encoder. O estado "transmitindo" só vale quando o sink prova a conexão (RTMP: `in-bytes-total > 0`; SRT: `bytes-sent-total > 0`).
+
+**Teste (30 s):** `dest_a` (RTMP) e `dest_c` (SRT) num MediaMTX; `dest_b` (RTMP) em outro. Em t=6 s o servidor do `dest_b` é derrubado; em t=14 s volta; de t=20 a 24 s fica congelado (`docker pause`).
+
+| Verificação | 1080p (2 rodadas) | 1080i (1 rodada) |
+|---|---|---|
+| `dest_a`/`dest_c`: frames gravados (mínimo = duração − 1 s) | 1790–1792 / 1777–1778 (mín. 1738) ✅ | 895 / 889 (mín. 869) ✅ |
+| `dest_a`/`dest_c`: cadência sem buracos durante a falha | ✅ | ✅ |
+| `dest_a`/`dest_c`: sync, identidade, encode idêntico (100 %) | ✅ | ✅ |
+| `dest_a`/`dest_c`: nenhuma falha contabilizada | ✅ | ✅ |
+| `dest_b`: reconectando → tentativas 1–3 falham com o servidor fora → tentativa 4 conecta | ✅ | ✅ |
+| `dest_b`: gravação após a volta começa num keyframe, com o estéreo correto | ✅ | ✅ |
+
+Achados:
+- O `appsrc.push-sample` ignora o segmento da amostra por padrão. Sem `handle-segment-change=true`, o vídeo (deslocado 1000 h pelo x264enc) e o áudio ficam a horas de distância no mux do destino.
+- **Instrumento em 1080i:** medir o flash por quadro entrelaçado é ambíguo (se a fase campo/quadro muda, o detector pula 1 quadro). O `medir_sync.py` agora mede **por campo** (`separatefields`) quando o vídeo é entrelaçado; o critério continua sendo 1 quadro.
+- **Pendente de verificação:** com a medição por campo, o offset em 1080i salta **um campo** (~16,7 ms) no meio de transmissões de 30 s, sempre dentro de 1 quadro. Hipótese: o elemento `interlace` do emissor de teste, ao vivo, desliza a fase. Confirmar medindo a captura crua do emissor.

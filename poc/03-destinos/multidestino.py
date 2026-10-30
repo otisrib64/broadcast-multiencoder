@@ -12,12 +12,16 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final
 
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import GLib, Gst  # noqa: E402
+gi.require_version("GstVideo", "1.0")
+from gi.repository import GLib, Gst, GstVideo  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from destino import Destino, Protocolo, SaidaDestino, TipoAmostra  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "02-srt"))
 from compensacao import (  # noqa: E402
@@ -38,21 +42,12 @@ from motor_poc import (  # noqa: E402
     ligar_pad,
 )
 
-Protocolo = Literal["rtmp", "srt", "arquivo"]
-
 CAPS_AUDIO_ESTEREO: Final[str] = (
     "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2"
 )
-# Fila por destino: um destino lento descarta o mais antigo em vez de travar o tee.
-FILA_DESTINO_MAX_NS: Final[int] = 2 * Gst.SECOND
+# appsink por destino: nunca bloqueia o tee; se o destino não consome, descarta.
+APPSINK_MAX_BUFFERS: Final[int] = 240
 TIMEOUT_EOS_S: Final[int] = 10
-
-
-@dataclass(frozen=True)
-class Destino:
-    nome: str
-    protocolo: Protocolo
-    endereco: str
 
 
 @dataclass(frozen=True)
@@ -98,65 +93,14 @@ def ler_configuracao() -> Configuracao:
     )
 
 
-def criar_fila_destino(nome: str) -> Gst.Element:
-    fila = criar_elemento("queue", nome)
-    fila.set_property("max-size-time", FILA_DESTINO_MAX_NS)
-    fila.set_property("max-size-buffers", 0)
-    fila.set_property("max-size-bytes", 0)
-    fila.set_property("leaky", 2)  # downstream: descarta os mais antigos
-    return fila
-
-
-def criar_mux_e_sink(destino: Destino) -> tuple[Gst.Element, Gst.Element]:
-    if destino.protocolo == "rtmp":
-        mux = criar_elemento("flvmux", f"mux_{destino.nome}")
-        mux.set_property("streamable", True)
-        sink = criar_elemento("rtmp2sink", f"sink_{destino.nome}")
-        sink.set_property("location", destino.endereco)
-    else:
-        mux = criar_elemento("mpegtsmux", f"mux_{destino.nome}")
-        mux.set_property("alignment", 7)
-        fabrica = "srtsink" if destino.protocolo == "srt" else "filesink"
-        sink = criar_elemento(fabrica, f"sink_{destino.nome}")
-        sink.set_property("uri" if destino.protocolo == "srt" else "location", destino.endereco)
-    sink.set_property("sync", False)
-    return mux, sink
-
-
-def nomes_pads_mux(protocolo: Protocolo) -> tuple[str, str]:
-    return ("video", "audio") if protocolo == "rtmp" else ("sink_256", "sink_257")
-
-
-def criar_ramo(destino: Destino, tipo: str) -> tuple[Gst.Element, Gst.Element]:
-    # Parser por destino: o flvmux exige H.264 avc / AAC raw e o mpegtsmux byte-stream /
-    # ADTS. Só reempacota; o encode continua único, antes do tee.
-    fila = criar_fila_destino(f"fila_{tipo}_{destino.nome}")
-    parser = criar_elemento("h264parse" if tipo == "video" else "aacparse", f"parse_{tipo}_{destino.nome}")
-    return fila, parser
-
-
-def criar_bin_destino(destino: Destino) -> Gst.Bin:
-    mux, sink = criar_mux_e_sink(destino)
-    bin_destino = Gst.Bin.new(f"destino_{destino.nome}")
-    for elemento in (mux, sink):
-        bin_destino.add(elemento)
-    ligar_elementos(mux, sink)
-    for tipo, pad_mux in zip(("video", "audio"), nomes_pads_mux(destino.protocolo)):
-        fila, parser = criar_ramo(destino, tipo)
-        bin_destino.add(fila)
-        bin_destino.add(parser)
-        ligar_elementos(fila, parser)
-        ligar_pad(exigir_pad_estatico(parser, "src"), mux.request_pad_simple(pad_mux), f"{destino.nome}: {tipo} ao mux")
-        bin_destino.add_pad(Gst.GhostPad.new(tipo, exigir_pad_estatico(fila, "sink")))
-    return bin_destino
-
-
 class Multidestino:
     def __init__(self, configuracao: Configuracao) -> None:
         self.configuracao = configuracao
-        self.logger = LoggerJson("etapa5")
+        self.logger = LoggerJson("multidestino")
         self.loop = GLib.MainLoop()
         self.destinos_por_pid: dict[int, Gst.Pad] = {}
+        self.saidas: dict[str, SaidaDestino] = {}
+        self.appsinks_video: list[Gst.Element] = []
         self.ultimo_buffer_entrada: float | None = None
         self.codigo_saida = 0
         self.encerrando = False
@@ -201,12 +145,49 @@ class Multidestino:
         return exigir_pad_estatico(self._elemento(nome_elemento), nome_pad)
 
     def _montar_destino(self, destino: Destino, tee_video: Gst.Element, tee_audio: Gst.Element) -> None:
-        bin_destino = criar_bin_destino(destino)
-        self.pipeline.add(bin_destino)
-        ligar_pad(tee_video.request_pad_simple("src_%u"), exigir_pad_estatico(bin_destino, "video"), f"{destino.nome}: tee de vídeo")
-        ligar_pad(tee_audio.request_pad_simple("src_%u"), exigir_pad_estatico(bin_destino, "audio"), f"{destino.nome}: tee de áudio")
+        saida = SaidaDestino(destino, self.logger, self._pedir_keyframe, self._ao_encerrar_destino)
+        self.saidas[destino.nome] = saida
+        for tipo, tee in (("video", tee_video), ("audio", tee_audio)):
+            appsink = self._criar_appsink(destino, tipo, saida)
+            ligar_pad(tee.request_pad_simple("src_%u"), exigir_pad_estatico(appsink, "sink"),
+                      f"{destino.nome}: tee de {tipo}")
         self.logger.emitir("INFO", "destination_configured", destino=destino.nome,
                            protocolo=destino.protocolo)
+
+    def _criar_appsink(self, destino: Destino, tipo: TipoAmostra, saida: SaidaDestino) -> Gst.Element:
+        appsink = criar_elemento("appsink", f"appsink_{tipo}_{destino.nome}")
+        for propriedade, valor in (("sync", False), ("async", False), ("emit-signals", True),
+                                   ("drop", True), ("max-buffers", APPSINK_MAX_BUFFERS)):
+            appsink.set_property(propriedade, valor)
+        appsink.connect("new-sample", self._ao_receber_amostra, saida, tipo)
+        self.pipeline.add(appsink)
+        if tipo == "video":
+            self.appsinks_video.append(appsink)
+        return appsink
+
+    @staticmethod
+    def _ao_receber_amostra(appsink: Gst.Element, saida: SaidaDestino, tipo: TipoAmostra) -> Gst.FlowReturn:
+        amostra = appsink.emit("pull-sample")
+        if amostra is not None:
+            saida.entregar(tipo, amostra)
+        return Gst.FlowReturn.OK
+
+    def _pedir_keyframe(self) -> None:
+        evento = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
+        if self.appsinks_video:
+            self.appsinks_video[0].send_event(evento)
+
+    def _ao_encerrar_destino(self, nome: str) -> None:
+        if all(saida.estado == "encerrado" for saida in self.saidas.values()):
+            self._logar_contadores()
+            self.loop.quit()
+
+    def _logar_contadores(self) -> None:
+        for nome, saida in self.saidas.items():
+            c = saida.contadores
+            self.logger.emitir("INFO", "destination_counters", destino=nome, enviados=c.enviados,
+                               falhas=c.falhas, descartados_sem_conexao=c.descartados_sem_conexao,
+                               descartados_ate_keyframe=c.descartados_ate_keyframe)
 
     def _ao_descobrir_pad(self, _demux: Gst.Element, pad: Gst.Pad) -> None:
         pid = extrair_pid(pad.name)
@@ -261,7 +242,8 @@ class Multidestino:
     def _ao_receber_mensagem(self, _bus: Gst.Bus, mensagem: Gst.Message) -> None:
         if mensagem.type == Gst.MessageType.EOS:
             self.logger.emitir("INFO", "eos", source="pipeline")
-            self.loop.quit()
+            for saida in self.saidas.values():
+                saida.finalizar()
         elif mensagem.type == Gst.MessageType.ERROR:
             erro, debug = mensagem.parse_error()
             self.logger.emitir("ERROR", "pipeline_error", origem=mensagem.src.get_name(),
@@ -281,6 +263,8 @@ class Multidestino:
             return 1
         self.logger.emitir("INFO", "pipeline_started", destinos=[d.nome for d in self.configuracao.destinos],
                            encoders_video=1, encoders_audio=1)
+        for saida in self.saidas.values():
+            saida.iniciar()
         self.loop.run()
         self.pipeline.set_state(Gst.State.NULL)
         return self.codigo_saida

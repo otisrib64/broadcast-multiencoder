@@ -6,13 +6,14 @@ set -euo pipefail
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="broadcast-multiencoder:dev"
 MEDIAMTX_IMAGE="bluenviron/mediamtx:1"
-FORMATO=p
-DURACAO=12
+# Valores sobrescrevíveis: o runner da etapa 6 reaproveita estas funções via `source`.
+FORMATO="${FORMATO:-p}"
+DURACAO="${DURACAO:-12}"
 SUFIXO="$$"
 REDE="etapa5_$SUFIXO"
 MTX="mediamtx_$SUFIXO"
 MOTOR="motor5_$SUFIXO"
-SAIDA="out/etapa5"
+SAIDA="${SAIDA:-out/etapa5}"
 DESTINOS="dest_a dest_b dest_c"
 USER_SPEC="$(id -u):$(id -g)"
 FALHAS=0
@@ -30,7 +31,6 @@ limpar() {
   docker rm -f "$MOTOR" "$MTX" >/dev/null 2>&1 || true
   docker network rm "$REDE" >/dev/null 2>&1 || true
 }
-trap limpar EXIT
 
 docker_app() {
   docker run --rm --user "$USER_SPEC" -e HOME=/tmp -v "$PROJECT_ROOT:/app" -w /app "$IMAGE" "$@"
@@ -50,7 +50,7 @@ import json, sys
 sys.path.insert(0, "poc/01-sintetica")
 from canais import FREQUENCIAS_CANAIS_HZ as f
 canais = [{"nome": str(i + 1), "contribuicoes": [{"freq_hz": f[i], "ganho_db": -20.0}]} for i in range(2)]
-json.dump({"faixas": [{"indice": 0, "canais": canais}]}, open("out/etapa5/expected_estereo.json", "w"), indent=2)'
+json.dump({"faixas": [{"indice": 0, "canais": canais}]}, open(sys.argv[1], "w"), indent=2)' "$SAIDA/expected_estereo.json"
 }
 
 subir_mediamtx() {
@@ -127,6 +127,7 @@ verificar_encode_compartilhado() {
 }
 
 main() {
+  trap limpar EXIT
   preparar
   subir_mediamtx
   subir_motor
@@ -141,4 +142,6 @@ main() {
   ((FALHAS == 0))
 }
 
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main
+fi
