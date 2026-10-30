@@ -10,7 +10,8 @@ Encoder multicanal para Linux: recebe vários **programas de vídeo** independen
 |---|---|
 | Requisitos consolidados | escrito: [docs/requisitos.md](docs/requisitos.md) |
 | Decisão de arquitetura | proposta: [ADR 0001](docs/adr/0001-motor-de-midia.md), aguardando provas |
-| Prova 3: fonte sintética + 16 canais (CPU/x264, Docker arm64) | ver [docs/plano.md](docs/plano.md) |
+| Prova 3: fonte sintética + 16 canais (CPU/x264, Docker arm64) | ✅ comprovado: [docs/plano.md](docs/plano.md) |
+| Prova 4: entrada SRT 16 canais | 🟨 identidade ✅; sync absoluto (+22 ms) e 1080i pendentes |
 | NVENC / GPU NVIDIA | **pendente**: ainda não há host Linux com NVIDIA |
 | Entrada SDI (DeckLink) | planejada; a entrada prioritária agora é SRT |
 | Interface web / API | não iniciada (de propósito, só depois das provas) |
@@ -33,6 +34,24 @@ flowchart LR
   A --> MX3[16ch / PIDs] --> D3[SRT]
   TEE --> D1 & D2 & D3
 ```
+
+## Próximos passos
+
+1. **Fechar a etapa 4:** compensar o priming do AAC (+22 ms) no PTS do áudio após o encoder; em 1080i, corrigir a cadência nominal e o flash de teste.
+2. **Etapa 5:** um programa → 2 RTMP (MediaMTX local) com mixagens diferentes; regra de saturação testada.
+3. **Etapa 6:** SRT com 16 canais (8 PIDs AAC estéreo + alternativas), testado no receptor real.
+4. **Etapas 7–8:** dois programas em containers simultâneos; contingência por corte (`fallbackswitch`); falha isolada de destino com reconexão.
+5. **`v0.1.0` (pré-release)** quando as etapas 3–5 estiverem validadas em CPU.
+6. **Etapa 9:** serviço de controle, API para o Companion, UI web mínima.
+7. **Etapas 3N–8N e 10 (exigem hardware):** NVENC, benchmark de sessões, VMAF vs. OBS, teste de 24 h.
+
+### Decisões pendentes (dono do projeto)
+
+| Decisão | Bloqueia |
+|---|---|
+| Host Linux com GPU NVIDIA (GeForce: limite de 8 sessões NVENC por sistema; profissional: sem limite artificial) | NVENC e a release final |
+| Receptor SRT real dos 16 canais | Aceite da etapa 6 |
+| Modelo da placa DeckLink | Entrada SDI |
 
 ## Documentação
 
