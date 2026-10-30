@@ -4,7 +4,7 @@ Encoder multicanal para Linux: recebe vários **programas de vídeo** independen
 
 ## Estado atual
 
-**Fase: pesquisa e provas de viabilidade.** Ainda não há aplicação pronta para uso.
+**Versão atual: `v0.1.0` (pré-release, só CPU).** Provas de viabilidade validadas; ainda não há aplicação pronta para uso.
 
 | Item | Estado |
 |---|---|
