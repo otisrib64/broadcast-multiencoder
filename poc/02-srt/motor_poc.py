@@ -19,6 +19,13 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, GObject, Gst
 
+from compensacao import (
+    ATRASO_AAC_PADRAO_AMOSTRAS,
+    CompensacaoAac,
+    amostras_nao_negativas,
+    aplicar_compensacao_no_video,
+)
+
 Formato = Literal["p", "i"]
 BackendMatriz = Literal["audiomixmatrix", "audioconvert"]
 ApiMatriz = Literal["Gst.ValueArray", "GObject.Value"]
@@ -33,6 +40,8 @@ CAPS_AUDIO_2: Final[str] = (
     "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2,"
     "channel-mask=(bitmask)0x0000000000000003"
 )
+PRIMEIROS_PTS_A_LOGAR: Final[int] = 5
+TOLERANCIA_PTS_NS: Final[int] = 1_000_000
 
 
 class ErroConfiguracao(Exception):
@@ -56,6 +65,14 @@ class Configuracao:
     timeout_pid_segundos: float
     encerrar_sem_entrada_ms: int
     programa: str
+    compensar_atraso_aac_amostras: int
+
+
+@dataclass
+class EstadoPts:
+    etapa: str
+    quadros: int = 0
+    pts_anterior_ns: int | None = None
 
 
 class LoggerJson:
@@ -189,6 +206,12 @@ def criar_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-pid-segundos", type=numero_positivo, default=5.0)
     parser.add_argument("--encerrar-sem-entrada-ms", type=inteiro_positivo, default=3000)
     parser.add_argument("--programa", default="etapa4")
+    parser.add_argument(
+        "--compensar-atraso-aac-amostras",
+        type=amostras_nao_negativas,
+        default=ATRASO_AAC_PADRAO_AMOSTRAS,
+        help="priming do AAC a compensar; 0 desliga (padrão: 0, experimental)",
+    )
     return parser
 
 
@@ -211,14 +234,15 @@ def ler_configuracao() -> Configuracao:
     if not argumentos.programa:
         raise ErroConfiguracao("--programa não pode ser vazio")
     return Configuracao(
-        argumentos.porta,
-        formato,
-        argumentos.mapa,
-        saida,
-        normalizar_saida_srt(argumentos.saida_srt),
-        argumentos.timeout_pid_segundos,
-        argumentos.encerrar_sem_entrada_ms,
-        argumentos.programa,
+        porta=argumentos.porta,
+        formato=formato,
+        mapa=argumentos.mapa,
+        saida=saida,
+        saida_srt=normalizar_saida_srt(argumentos.saida_srt),
+        timeout_pid_segundos=argumentos.timeout_pid_segundos,
+        encerrar_sem_entrada_ms=argumentos.encerrar_sem_entrada_ms,
+        programa=argumentos.programa,
+        compensar_atraso_aac_amostras=argumentos.compensar_atraso_aac_amostras,
     )
 
 
@@ -342,8 +366,23 @@ def descricao_encoder_video(formato: Formato) -> str:
     entrelacado = " interlaced=true" if formato == "i" else ""
     return (
         "x264enc name=encoder_video tune=zerolatency speed-preset=ultrafast "
-        f"threads=2 bitrate=8000 key-int-max={chave}{entrelacado}"
+        f"threads=2 bitrate=8000 key-int-max={chave} insert-vui=true{entrelacado}"
     )
+
+
+def caps_video_encoder(formato: Formato) -> str:
+    comum = "video/x-raw,format=I420,width=1920,height=1080,colorimetry=bt709"
+    if formato == "p":
+        return f"{comum},framerate=60000/1001,interlace-mode=progressive"
+    return (
+        f"{comum},framerate=30000/1001,interlace-mode=interleaved,"
+        "field-order=top-field-first"
+    )
+
+
+def periodo_frame_ns(formato: Formato) -> int:
+    taxa = 60_000 if formato == "p" else 30_000
+    return Gst.util_uint64_scale(Gst.SECOND, 1_001, taxa)
 
 
 class Motor:
@@ -365,6 +404,8 @@ class Motor:
         self.audio_buffers = {pid: 0 for pid in self.pids_esperados}
         self.frames_video_entrada = 0
         self.frames_video_saida = 0
+        self.periodo_frame_ns = periodo_frame_ns(configuracao.formato)
+        self.compensacao_aac: CompensacaoAac | None = None
         self.video_conectado = False
         self.bins_dinamicos: list[Gst.Element] = []
         self.filas_dinamicas: list[Gst.Element] = []
@@ -411,6 +452,7 @@ class Motor:
         descricao = (
             "queue ! h264parse ! avdec_h264 name=decoder_video ! "
             "identity name=video_raw ! "
+            f"{caps_video_encoder(self.configuracao.formato)} ! "
             f"{descricao_encoder_video(self.configuracao.formato)} ! "
             "h264parse name=parse_video_saida config-interval=-1 ! "
             "video/x-h264,stream-format=byte-stream,alignment=au ! queue"
@@ -418,12 +460,16 @@ class Motor:
         self.video_bin = Gst.parse_bin_from_description(descricao, True)
         self.pipeline.add(self.video_bin)
         decoder = self.video_bin.get_by_name("decoder_video")
+        encoder = self.video_bin.get_by_name("encoder_video")
         parser_saida = self.video_bin.get_by_name("parse_video_saida")
-        if decoder is None or parser_saida is None:
+        if decoder is None or encoder is None or parser_saida is None:
             raise ErroConfiguracao("montar bin de vídeo: elementos internos ausentes")
-        self._instalar_contador_video(exigir_pad_estatico(decoder, "src"), entrada=True)
-        self._instalar_contador_video(exigir_pad_estatico(parser_saida, "src"), entrada=False)
+        pad_entrada_encoder = exigir_pad_estatico(encoder, "sink")
+        pad_saida_encoder = exigir_pad_estatico(encoder, "src")
+        self._instalar_diagnostico_pts(pad_entrada_encoder, "encoder_input")
+        self._instalar_diagnostico_pts(pad_saida_encoder, "encoder_output")
         self._instalar_log_caps(exigir_pad_estatico(decoder, "src"), "video_input_caps")
+        self._instalar_log_caps(pad_entrada_encoder, "video_encoder_input_caps")
         self._instalar_log_caps(exigir_pad_estatico(parser_saida, "src"), "video_output_caps")
 
     def _montar_mux_saida(self) -> None:
@@ -490,8 +536,25 @@ class Motor:
 
     def _ligar_bin_ao_mux(self, bin_origem: Gst.Element, pid: int) -> None:
         origem = exigir_pad_estatico(bin_origem, "src")
+        if pid == PID_VIDEO:
+            self._aplicar_compensacao_aac(origem)
         destino = solicitar_pad(self.mux, f"sink_{pid}")
         ligar_pad(origem, destino, f"ligar {bin_origem.name} ao PID 0x{pid:03x}")
+
+    def _aplicar_compensacao_aac(self, pad_video: Gst.Pad) -> None:
+        self.compensacao_aac = aplicar_compensacao_no_video(
+            pad_video,
+            self.configuracao.compensar_atraso_aac_amostras,
+        )
+        self.logger.emitir(
+            "INFO",
+            "aac_delay_compensation",
+            samples=self.compensacao_aac.amostras,
+            sample_rate_hz=self.compensacao_aac.taxa_audio_hz,
+            video_offset_ns=self.compensacao_aac.offset_video_ns,
+            enabled=self.compensacao_aac.habilitada,
+            applied_to="video_mux_source_pad",
+        )
 
     def _ao_descobrir_pad_demux(self, _demux: Gst.Element, pad: Gst.Pad) -> None:
         try:
@@ -660,15 +723,82 @@ class Motor:
         self.audio_buffers[pid] += 1
         return Gst.PadProbeReturn.OK
 
-    def _instalar_contador_video(self, pad: Gst.Pad, entrada: bool) -> None:
-        def contar(_pad: Gst.Pad, _info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
-            if entrada:
-                self.frames_video_entrada += 1
-            else:
-                self.frames_video_saida += 1
-            return Gst.PadProbeReturn.OK
+    def _instalar_diagnostico_pts(self, pad: Gst.Pad, etapa: str) -> None:
+        estado = EstadoPts(etapa)
+        pad.add_probe(Gst.PadProbeType.BUFFER, self._probe_pts_video, estado)
 
-        pad.add_probe(Gst.PadProbeType.BUFFER, contar)
+    def _probe_pts_video(
+        self,
+        _pad: Gst.Pad,
+        info: Gst.PadProbeInfo,
+        estado: EstadoPts,
+    ) -> Gst.PadProbeReturn:
+        buffer = info.get_buffer()
+        if buffer is None:
+            return Gst.PadProbeReturn.OK
+        estado.quadros += 1
+        self._contar_frame_video(estado.etapa)
+        pts_ns = int(buffer.pts)
+        if estado.quadros <= PRIMEIROS_PTS_A_LOGAR:
+            self._logar_pts_inicial(estado, pts_ns)
+        self._verificar_delta_pts(estado, pts_ns)
+        return Gst.PadProbeReturn.OK
+
+    def _contar_frame_video(self, etapa: str) -> None:
+        if etapa == "encoder_input":
+            self.frames_video_entrada += 1
+            return
+        self.frames_video_saida += 1
+
+    def _logar_pts_inicial(self, estado: EstadoPts, pts_ns: int) -> None:
+        pts_valido = pts_ns != Gst.CLOCK_TIME_NONE
+        self.logger.emitir(
+            "INFO",
+            "video_pts",
+            stage=estado.etapa,
+            frame=estado.quadros,
+            pts_ns=pts_ns if pts_valido else None,
+            pts_ms=round(pts_ns / Gst.MSECOND, 3) if pts_valido else None,
+        )
+
+    def _verificar_delta_pts(self, estado: EstadoPts, pts_ns: int) -> None:
+        if pts_ns == Gst.CLOCK_TIME_NONE:
+            self._logar_pts_irregular(
+                estado,
+                {"reason": "missing_pts", "delta_ns": None},
+            )
+            return
+        anterior = estado.pts_anterior_ns
+        estado.pts_anterior_ns = pts_ns
+        if anterior is None:
+            return
+        delta_ns = pts_ns - anterior
+        if abs(delta_ns - self.periodo_frame_ns) <= TOLERANCIA_PTS_NS:
+            return
+        self._logar_pts_irregular(
+            estado,
+            {
+                "reason": "delta_out_of_range",
+                "previous_pts_ns": anterior,
+                "pts_ns": pts_ns,
+                "delta_ns": delta_ns,
+            },
+        )
+
+    def _logar_pts_irregular(
+        self,
+        estado: EstadoPts,
+        campos: Mapping[str, object],
+    ) -> None:
+        self.logger.emitir(
+            "WARN",
+            "pts_irregular",
+            stage=estado.etapa,
+            frame=estado.quadros,
+            expected_delta_ns=self.periodo_frame_ns,
+            tolerance_ns=TOLERANCIA_PTS_NS,
+            **campos,
+        )
 
     def _instalar_log_caps(self, pad: Gst.Pad, operation: str, pid: int | None = None) -> None:
         def observar(_pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:

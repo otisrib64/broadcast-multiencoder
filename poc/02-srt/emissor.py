@@ -18,6 +18,12 @@ from gi.repository import GLib, Gst, GstController
 CANAIS_DIR = Path(__file__).resolve().parents[1] / "01-sintetica"
 sys.path.insert(0, str(CANAIS_DIR))
 from canais import FREQUENCIAS_CANAIS_HZ, VOLUME_TOM_LINEAR  # noqa: E402
+from compensacao import (  # noqa: E402
+    ATRASO_AAC_PADRAO_AMOSTRAS,
+    CompensacaoAac,
+    amostras_nao_negativas,
+    aplicar_compensacao_no_video,
+)
 
 Formato = Literal["p", "i"]
 
@@ -41,6 +47,7 @@ class Configuracao:
     destino: str
     duracao_segundos: float
     formato: Formato
+    compensar_atraso_aac_amostras: int
 
 
 @dataclass(frozen=True)
@@ -69,6 +76,12 @@ def criar_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--duracao", type=numero_positivo, default=12.0)
     parser.add_argument("--formato", choices=("p", "i"), default="p")
+    parser.add_argument(
+        "--compensar-atraso-aac-amostras",
+        type=amostras_nao_negativas,
+        default=ATRASO_AAC_PADRAO_AMOSTRAS,
+        help="priming do AAC a compensar; 0 desliga (padrão: 0, experimental)",
+    )
     return parser
 
 
@@ -89,9 +102,10 @@ def ler_configuracao() -> Configuracao:
     argumentos = criar_parser().parse_args()
     formato: Formato = argumentos.formato
     return Configuracao(
-        normalizar_destino(argumentos.destino),
-        argumentos.duracao,
-        formato,
+        destino=normalizar_destino(argumentos.destino),
+        duracao_segundos=argumentos.duracao,
+        formato=formato,
+        compensar_atraso_aac_amostras=argumentos.compensar_atraso_aac_amostras,
     )
 
 
@@ -157,7 +171,7 @@ def descricao_video(configuracao: Configuracao, quantidades: Quantidades) -> str
             f"bitrate=8000 key-int-max={chave}{entrelacado}",
             "h264parse config-interval=-1",
             "video/x-h264,stream-format=byte-stream,alignment=au",
-            "queue",
+            "queue name=fila_video_saida",
             "ts_mux.sink_256",
         )
     )
@@ -253,6 +267,17 @@ def obter_elemento(pipeline: Gst.Pipeline, nome: str) -> Gst.Element:
     return elemento
 
 
+def compensar_atraso_aac(
+    pipeline: Gst.Pipeline,
+    amostras: int,
+) -> CompensacaoAac:
+    fila_video = obter_elemento(pipeline, "fila_video_saida")
+    pad_video = fila_video.get_static_pad("src")
+    if pad_video is None:
+        raise RuntimeError("pad de saída do vídeo ausente")
+    return aplicar_compensacao_no_video(pad_video, amostras)
+
+
 def controlar_degrau(
     elemento: Gst.Element,
     propriedade: str,
@@ -339,11 +364,17 @@ def main() -> int:
         quantidades = calcular_quantidades(configuracao)
         marcadores = calcular_marcadores(configuracao, quantidades.duracao_real_segundos)
         pipeline = criar_pipeline(configuracao, quantidades)
+        compensacao = compensar_atraso_aac(
+            pipeline,
+            configuracao.compensar_atraso_aac_amostras,
+        )
         programar_marcadores(pipeline, marcadores)
         logar_marcadores(marcadores)
         print(
             f"emissor: {configuracao.formato=} destino={configuracao.destino} "
-            f"duração={quantidades.duracao_real_segundos:.3f}s marcadores={len(marcadores)}",
+            f"duração={quantidades.duracao_real_segundos:.3f}s marcadores={len(marcadores)} "
+            f"atraso_aac_amostras={compensacao.amostras} "
+            f"offset_video_ns={compensacao.offset_video_ns}",
             flush=True,
         )
         return executar_pipeline(pipeline)

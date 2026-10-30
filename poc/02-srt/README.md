@@ -20,6 +20,8 @@ poc/02-srt/rodar_etapa4.sh --formato i --duracao 12
 
 O script roda no host e cria uma rede Docker temporária. O motor entra como listener e o emissor como caller; ambos usam `--user "$(id -u):$(id -g)" -e HOME=/tmp`. Ao final, ele executa a análise dos 16 canais, a medição de sync e o `ffprobe`, imprime um resumo e remove containers e rede pelo `trap`.
 
+Emissor, motor e runner aceitam `--compensar-atraso-aac-amostras`; o padrão é 1024 amostras a 48 kHz (21,333 ms) e `0` desliga a compensação.
+
 Os artefatos principais são:
 
 - `out/etapa4_p.ts` ou `out/etapa4_i.ts`;
@@ -33,7 +35,9 @@ Os artefatos principais são:
 
 Cada par de saída recebe uma matriz 2×16 de seleção. O motor primeiro tenta preencher `audiomixmatrix.matrix` pela API PyGObject com `GObject.Value`/`Gst.ValueArray`. Se o binding rejeitar a matriz, usa `audioconvert mix-matrix` com a mesma matriz e registra `matrix_backend` em JSON. O backend efetivamente usado aparece também no evento `pipeline_started`.
 
-Os logs do motor têm uma linha JSON por evento, com `ts`, `level`, `operation` e `programa`. Eles incluem pads e caps descobertos, cada entrada do mapa aplicada, backend da matriz, EOS, erros e os contadores finais de frames e buffers por PID. Um PID mapeado que não aparecer em 5 segundos após o primeiro pad é erro. Sem buffers de entrada por 3000 ms, o motor envia EOS e aguarda o mux fechar o arquivo; SIGINT e SIGTERM seguem o mesmo caminho.
+Os logs do motor têm uma linha JSON por evento, com `ts`, `level`, `operation` e `programa`. Eles incluem pads e caps descobertos, cada entrada do mapa aplicada, backend da matriz, compensação AAC, EOS, erros e os contadores finais de frames e buffers por PID. O motor registra os cinco primeiros PTS na entrada e na saída do `x264enc`; qualquer delta diferente do período nominal por mais de 1 ms gera `WARN` com `operation=pts_irregular`. Um PID mapeado que não aparecer em 5 segundos após o primeiro pad é erro. Sem buffers de entrada por 3000 ms, o motor envia EOS e aguarda o mux fechar o arquivo; SIGINT e SIGTERM seguem o mesmo caminho.
+
+Antes do `x264enc`, um capsfilter fixa explicitamente I420, 1920×1080, BT.709 e a cadência do formato. Em 1080i, ele também preserva `interlace-mode=interleaved` e `field-order=top-field-first`; o encoder usa `interlaced=true`. A inserção de VUI fica habilitada explicitamente para que o timing venha dessas caps.
 
 `--saida-srt srt://HOST:PORT?mode=caller` adiciona opcionalmente um segundo sink depois do mux, mantendo a gravação local.
 
@@ -42,6 +46,8 @@ Os logs do motor têm uma linha JSON por evento, com `ts`, `level`, `operation` 
 Há um marcador por segundo, a partir de 1 s. O emissor escolhe o primeiro frame da cadência cuja posição é igual ou posterior ao segundo inteiro, deixa todo o buffer I420 branco e soma um bip de 3000 Hz durante 40 ms somente no canal 1. O PTS desse frame é a referência comum: o primeiro sample do bip é calculado para o mesmo PTS, com quantização máxima de uma amostra a 48 kHz (20,8 µs).
 
 Na origem, portanto, flash e bip começam no mesmo PTS nominal. O flash é quantizado à grade de vídeo (16,68 ms em 59,94p; 33,37 ms em 29,97 quadros/s entrelaçado), enquanto o detector de áudio trabalha em janelas de 1 ms. AAC, H.264, demux, decode e reencode podem acrescentar atrasos diferentes; é justamente esse desvio de ponta a ponta que `medir_sync.py` reporta. O critério é estrito: todos os marcadores devem formar pares e `|offset|` deve ser menor que um período de frame.
+
+Cada geração AAC compensa seu próprio priming. Em vez de subtrair 21,333 ms do áudio e arriscar running-time negativo no começo do stream, `compensacao.py` aplica o offset positivo equivalente ao pad `src` do vídeo imediatamente antes do mux. `Gst.Pad.set_offset` ajusta o running-time sem escrever no buffer e é confiável em pads de saída; assim, o conteúdo de vídeo é apresentado junto do conteúdo de áudio atrasado pelo encoder.
 
 ## Critérios de aceitação
 
@@ -58,5 +64,4 @@ Os códigos de saída de `medir_sync.py` seguem o analisador: `0` para aprovaç�
 - vídeo é codificado por x264 em CPU com preset `ultrafast`; o ponto de troca do encoder está isolado para a futura repetição com NVENC;
 - emissor e receptor rodam na mesma máquina e a prova não injeta perda, jitter ou reconexão SRT;
 - não há medição de drift entre relógios independentes, pois os dois containers compartilham o relógio do host;
-- a configuração de `audiomixmatrix.matrix` depende do comportamento do binding PyGObject da imagem e só pode ser confirmada no teste Docker; o fallback é parte observável da prova;
-- a escrita in-place dos buffers raw do marcador também precisa ser confirmada na imagem GStreamer 1.26.2; qualquer rejeição de buffer gravável encerra o emissor com erro, em vez de produzir uma prova silenciosamente inválida.
+- a configuração de `audiomixmatrix.matrix` depende do comportamento do binding PyGObject da imagem e só pode ser confirmada no teste Docker; o fallback é parte observável da prova.

@@ -7,6 +7,7 @@ PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 IMAGE="broadcast-multiencoder:dev"
 DURACAO=12
 FORMATO=p
+ATRASO_AAC_AMOSTRAS=0
 PORTA=9000
 RUN_ID="$$"
 REDE="etapa4_${RUN_ID}"
@@ -20,13 +21,17 @@ STATUS_CANAIS=1
 STATUS_SYNC=1
 STATUS_VIDEO=1
 VIDEO_INFO=""
+SYNC_OFFSET="indisponível"
+SYNC_PERIODO="indisponível"
 
 mostrar_uso() {
   cat <<'EOF'
 Uso: rodar_etapa4.sh [--duracao SEGUNDOS] [--formato p|i]
+                       [--compensar-atraso-aac-amostras AMOSTRAS]
 
   p  1080p59,94
   i  1080i59,94 top-field-first
+  AMOSTRAS usa 0 por padrão (compensação experimental, ver docs/plano.md)
 EOF
 }
 
@@ -51,6 +56,11 @@ ler_argumentos() {
         FORMATO="$2"
         shift 2
         ;;
+      --compensar-atraso-aac-amostras)
+        exigir_valor "$1" "${2:-}"
+        ATRASO_AAC_AMOSTRAS="$2"
+        shift 2
+        ;;
       -h|--help)
         mostrar_uso
         exit 0
@@ -64,6 +74,10 @@ ler_argumentos() {
   done
   if [[ "$FORMATO" != p && "$FORMATO" != i ]]; then
     echo "erro: --formato aceita apenas p ou i" >&2
+    exit 2
+  fi
+  if [[ ! "$ATRASO_AAC_AMOSTRAS" =~ ^[0-9]+$ ]]; then
+    echo "erro: --compensar-atraso-aac-amostras exige inteiro não negativo" >&2
     exit 2
   fi
 }
@@ -105,6 +119,7 @@ subir_motor() {
     python3 poc/02-srt/motor_poc.py \
       --porta "$PORTA" \
       --formato "$FORMATO" \
+      --compensar-atraso-aac-amostras "$ATRASO_AAC_AMOSTRAS" \
       --encerrar-sem-entrada-ms 3000 >/dev/null
 }
 
@@ -120,7 +135,8 @@ rodar_emissor() {
     python3 poc/02-srt/emissor.py \
       --destino "motor:$PORTA" \
       --duracao "$DURACAO" \
-      --formato "$FORMATO"
+      --formato "$FORMATO" \
+      --compensar-atraso-aac-amostras "$ATRASO_AAC_AMOSTRAS"
 }
 
 esperar_motor() {
@@ -137,14 +153,17 @@ esperar_motor() {
 
 rodar_verificacoes() {
   local arquivo="out/etapa4_${FORMATO}.ts"
+  local sync_info
   docker_app python3 poc/tools/analisar_canais.py \
     "$arquivo" out/expected_ts.json \
     --json "out/analise_etapa4_${FORMATO}.json"
   STATUS_CANAIS=$?
 
-  docker_app python3 poc/tools/medir_sync.py \
-    "$arquivo" --json "out/sync_etapa4_${FORMATO}.json"
+  sync_info="$(docker_app python3 poc/tools/medir_sync.py \
+    "$arquivo" --json "out/sync_etapa4_${FORMATO}.json")"
   STATUS_SYNC=$?
+  printf '%s\n' "$sync_info"
+  extrair_resumo_sync "$sync_info"
 
   VIDEO_INFO="$(docker_app ffprobe -v error -select_streams v:0 \
     -show_entries stream=codec_name,width,height,r_frame_rate,avg_frame_rate,field_order,color_range,color_space,color_transfer,color_primaries \
@@ -155,6 +174,15 @@ rodar_verificacoes() {
   fi
   printf '\nffprobe de vídeo:\n%s\n' "$VIDEO_INFO"
   verificar_video
+}
+
+extrair_resumo_sync() {
+  local sync_info="$1"
+  local valor
+  valor="$(printf '%s\n' "$sync_info" | sed -n 's/^Offset áudio-vídeo: //p')"
+  [[ -z "$valor" ]] || SYNC_OFFSET="$valor"
+  valor="$(printf '%s\n' "$sync_info" | sed -n 's/^Período de frame: //p')"
+  [[ -z "$valor" ]] || SYNC_PERIODO="$valor"
 }
 
 verificar_video() {
@@ -168,6 +196,7 @@ verificar_video() {
   fi
   STATUS_VIDEO=0
   [[ "$VIDEO_INFO" == *"r_frame_rate=$taxa_esperada"* ]] || STATUS_VIDEO=1
+  [[ "$VIDEO_INFO" == *"avg_frame_rate=$taxa_esperada"* ]] || STATUS_VIDEO=1
   [[ "$VIDEO_INFO" == *"field_order=$field_esperado"* ]] || STATUS_VIDEO=1
   [[ "$VIDEO_INFO" == *"color_range=tv"* ]] || STATUS_VIDEO=1
   [[ "$VIDEO_INFO" == *"color_space=bt709"* ]] || STATUS_VIDEO=1
@@ -189,6 +218,8 @@ mostrar_resumo() {
   printf '  Motor/mux/EOS:     %s\n' "$(rotulo_status "$STATUS_MOTOR")"
   printf '  Identidade 16 ch:  %s\n' "$(rotulo_status "$STATUS_CANAIS")"
   printf '  Sync A/V:          %s\n' "$(rotulo_status "$STATUS_SYNC")"
+  printf '    Offset medido:   %s\n' "$SYNC_OFFSET"
+  printf '    Período medido:  %s\n' "$SYNC_PERIODO"
   printf '  Vídeo/cor/cadência: %s\n' "$(rotulo_status "$STATUS_VIDEO")"
 }
 

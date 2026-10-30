@@ -73,7 +73,19 @@ Lições registradas:
 - O remux do ffmpeg com `-c copy` para MPEG-TS **renumera os PIDs**. Capturas para análise por PID devem ser cruas (`srtsrc ! filesink`).
 - No PyGObject, buffers em pad probe não são graváveis. Os marcadores usam GstController (`videobalance.brightness`, `volume.volume`) por timestamp.
 
+Rodada de verificação após as correções (29/10, mesmo host):
+
+| Configuração | Rodadas | Sync na saída do motor | `r_frame_rate` |
+|---|---|---|---|
+| Caps fixas + VUI, **sem compensação** | 3 | **+22,3 ms** estável (variação < 0,3 ms) | ✅ 60000/1001 em 3/3 |
+| Caps fixas + VUI, **com compensação** via `Pad.set_offset(+21,3 ms)` no vídeo antes do mux | 3 | +22,0 / **+46,8** / +22,7 ms (instável) | ❌ 60/1 em 2/3 |
+| 1080i, com compensação | 2 | falha | ❌ 30/1 |
+
+Conclusões:
+- A cadência intermitente foi resolvida pelas caps fixas antes do `x264enc` + VUI (comprovado sem compensação).
+- **A compensação por `Pad.set_offset` foi rejeitada**: desestabiliza o mux. Ela continua no código só como opção experimental, com padrão 0.
+- O sync absoluto continua em +22,3 ms (≈ priming AAC de uma geração + 1 ms). O critério < 1 frame ainda **não** é atendido.
+
 Pendências da etapa 4:
-1. **Compensar o atraso do encoder AAC** (priming) no motor e no emissor de teste, para que o sync absoluto fique < 1 frame. Hoje o critério só passa de forma relativa.
-2. Investigar o `r_frame_rate=60/1` intermitente na saída do motor (suspeita: PTS irregular perto do religamento da PMT).
-3. Repetir em 1080i.
+1. Compensar o priming do AAC de outro jeito (ex.: reescrever o PTS do áudio na saída do encoder com um elemento próprio, ou um mux que use o `initial_padding` do encoder) e medir de novo.
+2. Repetir 1080i **sem** compensação.
