@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install numpy pytest
-      - run: pytest -q poc/tools
+      - run: pytest -q poc
 
   prova-01-cpu:
     name: prova 01 em CPU (gerar + analisar)
