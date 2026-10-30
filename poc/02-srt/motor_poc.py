@@ -23,7 +23,7 @@ from compensacao import (
     ATRASO_AAC_PADRAO_AMOSTRAS,
     CompensacaoAac,
     amostras_nao_negativas,
-    aplicar_compensacao_no_video,
+    instalar_compensacao_aac,
 )
 
 Formato = Literal["p", "i"]
@@ -210,7 +210,7 @@ def criar_parser() -> argparse.ArgumentParser:
         "--compensar-atraso-aac-amostras",
         type=amostras_nao_negativas,
         default=ATRASO_AAC_PADRAO_AMOSTRAS,
-        help="priming do AAC a compensar; 0 desliga (padrão: 0, experimental)",
+        help="priming do AAC a compensar; 0 desliga (padrão: 1024)",
     )
     return parser
 
@@ -523,6 +523,7 @@ class Motor:
             filtro,
             caps,
             encoder,
+            self._criar_compensacao_aac(par),
             criar_elemento("aacparse", f"aacparse_{par}"),
             criar_elemento("queue", f"fila_saida_par_{par}"),
         )
@@ -536,25 +537,26 @@ class Motor:
 
     def _ligar_bin_ao_mux(self, bin_origem: Gst.Element, pid: int) -> None:
         origem = exigir_pad_estatico(bin_origem, "src")
-        if pid == PID_VIDEO:
-            self._aplicar_compensacao_aac(origem)
         destino = solicitar_pad(self.mux, f"sink_{pid}")
         ligar_pad(origem, destino, f"ligar {bin_origem.name} ao PID 0x{pid:03x}")
 
-    def _aplicar_compensacao_aac(self, pad_video: Gst.Pad) -> None:
-        self.compensacao_aac = aplicar_compensacao_no_video(
-            pad_video,
+    def _criar_compensacao_aac(self, par: int) -> Gst.Element:
+        identidade = criar_elemento("identity", f"compensacao_aac_{par}")
+        self.compensacao_aac = instalar_compensacao_aac(
+            identidade,
             self.configuracao.compensar_atraso_aac_amostras,
         )
-        self.logger.emitir(
-            "INFO",
-            "aac_delay_compensation",
-            samples=self.compensacao_aac.amostras,
-            sample_rate_hz=self.compensacao_aac.taxa_audio_hz,
-            video_offset_ns=self.compensacao_aac.offset_video_ns,
-            enabled=self.compensacao_aac.habilitada,
-            applied_to="video_mux_source_pad",
-        )
+        if par == 0:
+            self.logger.emitir(
+                "INFO",
+                "aac_delay_compensation",
+                samples=self.compensacao_aac.amostras,
+                sample_rate_hz=self.compensacao_aac.taxa_audio_hz,
+                delay_ns=self.compensacao_aac.atraso_ns,
+                enabled=self.compensacao_aac.habilitada,
+                method="identity_handoff_pts_shift",
+            )
+        return identidade
 
     def _ao_descobrir_pad_demux(self, _demux: Gst.Element, pad: Gst.Pad) -> None:
         try:

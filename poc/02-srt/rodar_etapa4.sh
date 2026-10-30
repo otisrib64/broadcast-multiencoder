@@ -7,7 +7,7 @@ PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 IMAGE="broadcast-multiencoder:dev"
 DURACAO=12
 FORMATO=p
-ATRASO_AAC_AMOSTRAS=0
+ATRASO_AAC_AMOSTRAS=1024
 PORTA=9000
 RUN_ID="$$"
 REDE="etapa4_${RUN_ID}"
@@ -31,7 +31,7 @@ Uso: rodar_etapa4.sh [--duracao SEGUNDOS] [--formato p|i]
 
   p  1080p59,94
   i  1080i59,94 top-field-first
-  AMOSTRAS usa 0 por padrão (compensação experimental, ver docs/plano.md)
+  AMOSTRAS usa 1024 por padrão (priming do avenc_aac); 0 desliga
 EOF
 }
 
@@ -195,7 +195,9 @@ verificar_video() {
     field_esperado="tt"
   fi
   STATUS_VIDEO=0
-  [[ "$VIDEO_INFO" == *"r_frame_rate=$taxa_esperada"* ]] || STATUS_VIDEO=1
+  # r_frame_rate do ffprobe é heurística (vira 60/1 com 1 tick de jitter); a cadência
+  # real é conferida pelo VUI e pelos PTS.
+  docker_app python3 poc/tools/verificar_cadencia.py "out/etapa4_${FORMATO}.ts" "$taxa_esperada" || STATUS_VIDEO=1
   [[ "$VIDEO_INFO" == *"avg_frame_rate=$taxa_esperada"* ]] || STATUS_VIDEO=1
   [[ "$VIDEO_INFO" == *"field_order=$field_esperado"* ]] || STATUS_VIDEO=1
   [[ "$VIDEO_INFO" == *"color_range=tv"* ]] || STATUS_VIDEO=1

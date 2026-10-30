@@ -22,7 +22,7 @@ from compensacao import (  # noqa: E402
     ATRASO_AAC_PADRAO_AMOSTRAS,
     CompensacaoAac,
     amostras_nao_negativas,
-    aplicar_compensacao_no_video,
+    instalar_compensacao_aac,
 )
 
 Formato = Literal["p", "i"]
@@ -80,7 +80,7 @@ def criar_parser() -> argparse.ArgumentParser:
         "--compensar-atraso-aac-amostras",
         type=amostras_nao_negativas,
         default=ATRASO_AAC_PADRAO_AMOSTRAS,
-        help="priming do AAC a compensar; 0 desliga (padrão: 0, experimental)",
+        help="priming do AAC a compensar; 0 desliga (padrão: 1024)",
     )
     return parser
 
@@ -218,7 +218,8 @@ def descricao_saidas_audio() -> list[str]:
     return [
         f"audio_tee. ! {FILA_AUDIO} ! audioconvert "
         f'mix-matrix="{matriz_selecao_par(par)}" ! {caps} '
-        f"! avenc_aac bitrate=192000 ! aacparse ! queue ! ts_mux.sink_{257 + par}"
+        f"! avenc_aac bitrate=192000 ! identity name=compensacao_aac_{par} "
+        f"! aacparse ! queue ! ts_mux.sink_{257 + par}"
         for par in range(8)
     ]
 
@@ -271,11 +272,11 @@ def compensar_atraso_aac(
     pipeline: Gst.Pipeline,
     amostras: int,
 ) -> CompensacaoAac:
-    fila_video = obter_elemento(pipeline, "fila_video_saida")
-    pad_video = fila_video.get_static_pad("src")
-    if pad_video is None:
-        raise RuntimeError("pad de saída do vídeo ausente")
-    return aplicar_compensacao_no_video(pad_video, amostras)
+    compensacoes = [
+        instalar_compensacao_aac(obter_elemento(pipeline, f"compensacao_aac_{par}"), amostras)
+        for par in range(8)
+    ]
+    return compensacoes[0]
 
 
 def controlar_degrau(
@@ -301,15 +302,22 @@ def controlar_degrau(
         raise RuntimeError(f"vincular controle absoluto de {propriedade}")
 
 
+def duracao_flash_ns(formato: Formato) -> int:
+    # Em 1080i o flash cobre os dois campos de um quadro; com 1 frame de 59,94p ele
+    # viraria um único campo e não seria detectado na saída entrelaçada.
+    return FLASH_DURACAO_NS * (2 if formato == "i" else 1)
+
+
 def programar_marcadores(
     pipeline: Gst.Pipeline,
     marcadores_ns: tuple[int, ...],
+    formato: Formato,
 ) -> None:
     # Fontes is-live usam running-time e segmentos iniciados em zero. Portanto,
     # seus PTS têm a mesma origem do stream-time consumido pelos controllers.
     flash = obter_elemento(pipeline, "flash")
     bip = obter_elemento(pipeline, "bip_vol")
-    controlar_degrau(flash, "brightness", marcadores_ns, FLASH_DURACAO_NS)
+    controlar_degrau(flash, "brightness", marcadores_ns, duracao_flash_ns(formato))
     controlar_degrau(bip, "volume", marcadores_ns, BIP_DURACAO_NS)
 
 
@@ -368,13 +376,13 @@ def main() -> int:
             pipeline,
             configuracao.compensar_atraso_aac_amostras,
         )
-        programar_marcadores(pipeline, marcadores)
+        programar_marcadores(pipeline, marcadores, configuracao.formato)
         logar_marcadores(marcadores)
         print(
             f"emissor: {configuracao.formato=} destino={configuracao.destino} "
             f"duração={quantidades.duracao_real_segundos:.3f}s marcadores={len(marcadores)} "
             f"atraso_aac_amostras={compensacao.amostras} "
-            f"offset_video_ns={compensacao.offset_video_ns}",
+            f"atraso_aac_ns={compensacao.atraso_ns}",
             flush=True,
         )
         return executar_pipeline(pipeline)

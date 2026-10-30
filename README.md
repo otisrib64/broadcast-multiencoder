@@ -11,7 +11,7 @@ Encoder multicanal para Linux: recebe vários **programas de vídeo** independen
 | Requisitos consolidados | escrito: [docs/requisitos.md](docs/requisitos.md) |
 | Decisão de arquitetura | proposta: [ADR 0001](docs/adr/0001-motor-de-midia.md), aguardando provas |
 | Prova 3: fonte sintética + 16 canais (CPU/x264, Docker arm64) | ✅ comprovado: [docs/plano.md](docs/plano.md) |
-| Prova 4: entrada SRT 16 canais | 🟨 identidade ✅; sync absoluto (+22 ms) e 1080i pendentes |
+| Prova 4: entrada SRT com sync A/V | ✅ comprovado em CPU (1080p e 1080i): sync < 0,5 quadro |
 | NVENC / GPU NVIDIA | **pendente**: ainda não há host Linux com NVIDIA |
 | Entrada SDI (DeckLink) | planejada; a entrada prioritária agora é SRT |
 | Interface web / API | não iniciada (de propósito, só depois das provas) |
@@ -39,12 +39,11 @@ flowchart LR
 
 **Fase 1 (escopo atual):** estéreo com um mix comum a todos os destinos e keep-alive da entrada, sem "Voltamos já". Ver [docs/plano.md](docs/plano.md).
 
-1. Fechar a etapa 4: sync A/V < 1 frame (compensar o priming do AAC) e 1080i.
-2. Um encode compartilhado por vários destinos (RTMP + SRT).
-3. Destinos isolados com reconexão (o principal risco da fase 1).
-4. Keep-alive: a saída continua viva quando a entrada cai.
-5. Dois programas em containers; controle, API (Companion) e UI.
-6. NVENC, benchmark e teste de 24 h (exige host com GPU).
+1. Um encode compartilhado por vários destinos (RTMP + SRT).
+2. Destinos isolados com reconexão (o principal risco da fase 1).
+3. Keep-alive: a saída continua viva quando a entrada cai.
+4. Dois programas em containers; controle, API (Companion) e UI.
+5. NVENC, benchmark e teste de 24 h (exige host com GPU).
 
 **Fase 2 (metas):** 16 canais discretos com mix por destino, "Voltamos já", SDI/NDI/OMT, preview.
 

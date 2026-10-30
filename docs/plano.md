@@ -9,7 +9,7 @@ Legenda de estado: ⬜ não iniciado · 🟨 em andamento · ✅ comprovado (com
 | 1 | Inspeção do ambiente, repo, esqueleto da documentação | Mac | ✅ | Repo privado criado; sem segredos; README com o estado |
 | 2 | Pesquisa + ADR 0001 | Mac | ✅ (GStreamer mantido; ver adendo no ADR) | ADR com evidências; cada afirmação marcada C/E/A |
 | 3 | Fonte sintética 1080p/1080i59,94 + tons identificáveis → arquivo | Mac | ✅ CPU | ffprobe confirma cadência, `field_order`, cor; analisador OK |
-| 4 | Entrada SRT → saída, com sync A/V | Mac | 🟨 identidade ✅; sync absoluto (+22 ms) e 1080i pendentes | Sync < 1 frame; cadência nominal correta em p e i |
+| 4 | Entrada SRT → saída, com sync A/V | Mac | ✅ CPU (1080p 3/3, 1080i 2/2) | Sync < 1 frame; cadência nominal correta em p e i |
 | 5 | Um encode (vídeo + estéreo) compartilhado por N destinos (2 RTMP via MediaMTX + 1 SRT) | Mac | ⬜ | Os 3 destinos recebem o mesmo conteúdo; um único encode de vídeo e um de áudio |
 | 6 | **Destinos isolados**: queue limitada + bin por destino + reconexão com backoff | Mac | ⬜ | Derrubar/estrangular 1 destino: os outros sem drop; o destino volta sozinho no próximo keyframe |
 | 7 | **Keep-alive da entrada**: entrada some → saída continua (último frame/preto + silêncio); entrada volta → timestamps contínuos | Mac | ⬜ | Os destinos RTMP não caem durante 60 s sem entrada; sem salto de PTS na saída |
@@ -98,6 +98,17 @@ Conclusões:
 - **A compensação por `Pad.set_offset` foi rejeitada**: desestabiliza o mux. Ela continua no código só como opção experimental, com padrão 0.
 - O sync absoluto continua em +22,3 ms (≈ priming AAC de uma geração + 1 ms). O critério < 1 frame ainda **não** é atendido.
 
-Pendências da etapa 4:
-1. Compensar o priming do AAC de outro jeito (ex.: reescrever o PTS do áudio na saída do encoder com um elemento próprio, ou um mux que use o `initial_padding` do encoder) e medir de novo.
-2. 1080i sem compensação (1 rodada): identidade 16/16 ✅, `field_order=tt` ✅, cor ✅. Pendentes: `r_frame_rate=30/1` (nominal deveria ser 30000/1001; VUI entrelaçado a investigar) e sync sem medição, porque o flash de 1 frame a 59,94p vira **um campo** após o `interlace` e não passa no limiar do medidor. Fazer o flash durar 2 frames (um quadro entrelaçado inteiro) no modo `i`.
+Fechamento da etapa 4 (29/10, mesmo host, emissor e motor compensando 1024 amostras):
+
+| Formato | Rodadas | Identidade 16 ch | Sync A/V (saída do motor) | Cadência (VUI + jitter de PTS) | Cor / campos |
+|---|---|---|---|---|---|
+| 1080p59,94 | 3/3 ✅ | ✅ | +1,7 / +2,3 / +2,7 ms (≈ 0,1–0,17 frame) | ✅ VUI 60000/1001; desvio máx. 11,5–17,5 ticks | ✅ BT.709 limitado, progressivo |
+| 1080i59,94 | 2/2 ✅ | ✅ | −15,4 / +6,4 ms (≈ −0,46 / +0,19 quadro) | ✅ VUI 30000/1001; desvio máx. 53–65 ticks | ✅ BT.709 limitado, `tt` |
+
+Como foi resolvido:
+- **Priming do AAC:** um `identity` após cada `avenc_aac` adianta PTS/DTS em 1024 amostras (21,333 ms) no `handoff`, e um probe anterior, só de leitura, descarta os pacotes que contêm apenas priming. No gst-python 1.26, `buffer.pts` é imutável em pad probes (`NotWritableMiniObject`), mas gravável no `handoff`.
+- **Cadência:** o `r_frame_rate` do ffprobe é uma heurística que vira 60/1 com 1 tick de jitter. O critério passou a ser `poc/tools/verificar_cadencia.py`: timing do VUI + desvio máximo dos PTS ≤ 1 ms.
+
+Observações (não bloqueiam):
+- No início de uma entrada SRT ao vivo, alguns frames saem até ~0,3 ms (1080p) / ~0,7 ms (1080i) mais curtos. Hipótese: correção de skew de relógio do `tsdemux`. **Motor definitivo:** re-temporizar a saída em cadência exata, preservando a relação A/V.
+- Em 1080i, o offset varia cerca de um campo entre rodadas. Hipótese: alinhamento do marcador de 59,94p com o par de campos, que depende do frame em que a fonte ao vivo começa. Fica dentro de meio quadro.
