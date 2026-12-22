@@ -1,73 +1,73 @@
 # broadcast-multiencoder
 
-Encoder multicanal para Linux: recebe vários **programas de vídeo** independentes (um vídeo + até 16 canais discretos de áudio cada), monta uma **mixagem própria por destino** e transmite simultaneamente para destinos **SRT** e **RTMP**, com contingência de vídeo ("Voltamos já"), um container por programa e controle centralizado.
+Multichannel broadcast encoder for Linux: ingests multiple independent **video programs** (one video stream + up to 16 discrete audio channels each), builds a **custom mix per destination**, and streams simultaneously to **SRT** and **RTMP** destinations, with video contingency ("Be Right Back" slate), one container per program, and centralized control.
 
-## Estado atual
+## Current status
 
-**Versão atual: `v0.1.0` (pré-release, só CPU).** Provas de viabilidade validadas; ainda não há aplicação pronta para uso.
+**Current version: `v0.1.0` (pre-release, CPU only).** Feasibility proofs have been validated; there is no production-ready application yet.
 
-| Item | Estado |
+| Item | Status |
 |---|---|
-| Requisitos consolidados | escrito: [docs/requisitos.md](docs/requisitos.md) |
-| Decisão de arquitetura | proposta: [ADR 0001](docs/adr/0001-motor-de-midia.md), aguardando provas |
-| Prova 3: fonte sintética + 16 canais (CPU/x264, Docker arm64) | ✅ comprovado: [docs/plano.md](docs/plano.md) |
-| Prova 4: entrada SRT com sync A/V | ✅ comprovado em CPU (1080p e 1080i): sync < 0,5 quadro |
-| Prova 5: um encode → 2 RTMP + 1 SRT | ✅ comprovado em CPU: pacotes de vídeo 100 % idênticos entre os destinos |
-| Prova 6: destinos isolados com reconexão | ✅ comprovado em CPU: um destino cai, volta e congela; os outros não perdem nenhum frame |
-| NVENC / GPU NVIDIA | **pendente**: ainda não há host Linux com NVIDIA |
-| Entrada SDI (DeckLink) | planejada; a entrada prioritária agora é SRT |
-| Interface web / API | não iniciada (de propósito, só depois das provas) |
+| Consolidated requirements | written: [docs/requirements.md](docs/requirements.md) |
+| Architecture decision | proposed: [ADR 0001](docs/adr/0001-media-engine.md), pending hardware validation |
+| Stage 3 proof: synthetic source + 16 channels (CPU/x264, Docker arm64) | ✅ proven: [docs/plan.md](docs/plan.md) |
+| Stage 4 proof: SRT input with A/V sync | ✅ proven on CPU (1080p and 1080i): sync < 0.5 frame |
+| Stage 5 proof: single encode → 2 RTMP + 1 SRT | ✅ proven on CPU: 100% identical video packets across all destinations |
+| Stage 6 proof: isolated destinations with reconnection | ✅ proven on CPU: one destination drops, recovers, and freezes; others lose zero frames |
+| NVENC / NVIDIA GPU | **pending**: no Linux host with an NVIDIA GPU yet |
+| SDI input (DeckLink) | planned; current input priority is SRT |
+| Web UI / API | not started (intentionally deferred until after proofs) |
 
-O [plano](docs/plano.md) separa os resultados **comprovados** dos **esperados**. Nenhum recurso é declarado pronto sem a validação correspondente.
+The [development plan](docs/plan.md) clearly separates **proven** results from **expected** ones. No feature is declared ready without its corresponding validation.
 
-## Arquitetura (hipótese principal)
+## Architecture (primary hypothesis)
 
-Motor de mídia em **GStreamer**, com um processo/container por programa. A libobs foi avaliada e fica como **referência de qualidade**, não como base: ela limita a 6 mixes de até 8 canais com semântica de surround (veja [docs/pesquisa/libobs.md](docs/pesquisa/libobs.md)).
+Media engine built on **GStreamer**, running one process/container per program. `libobs` was evaluated and kept as a **quality reference** rather than the foundation: it is limited to 6 mixes of up to 8 channels with surround-sound speaker semantics (see [docs/research/libobs.md](docs/research/libobs.md)).
 
 ```mermaid
 flowchart LR
-  IN[Entrada SRT / SDI / NDI / OMT] --> FB{Contingência<br/>fallbackswitch}
-  SLATE[Slate 'Voltamos já' + silêncio] --> FB
-  FB --> V[Vídeo: conversões explícitas → encoder por perfil]
-  FB --> A[Áudio: 16 canais discretos]
-  V --> TEE((tee por perfil))
-  A --> MX1[Mix destino A] --> D1[RTMP A]
-  A --> MX2[Mix destino B] --> D2[RTMP B]
+  IN[SRT / SDI / NDI / OMT Input] --> FB{Contingency<br/>fallbackswitch}
+  SLATE['Be Right Back' slate + silence] --> FB
+  FB --> V[Video: explicit conversions → encoder per profile]
+  FB --> A[Audio: 16 discrete channels]
+  V --> TEE((tee per profile))
+  A --> MX1[Destination A mix] --> D1[RTMP A]
+  A --> MX2[Destination B mix] --> D2[RTMP B]
   A --> MX3[16ch / PIDs] --> D3[SRT]
   TEE --> D1 & D2 & D3
 ```
 
-## Próximos passos
+## Next steps
 
-**Fase 1 (escopo atual):** estéreo com um mix comum a todos os destinos e keep-alive da entrada, sem "Voltamos já". Ver [docs/plano.md](docs/plano.md).
+**Phase 1 (current scope):** stereo with a single common mix shared across all destinations and input keep-alive, without the "Be Right Back" slate. See [docs/plan.md](docs/plan.md).
 
-1. Keep-alive: a saída continua viva quando a entrada cai.
-2. Dois programas em containers; controle, API (Companion) e UI.
-3. NVENC, benchmark e teste de 24 h (exige host com GPU).
+1. Input keep-alive: output stays alive when the input drops.
+2. Two programs in containers; control service, API (Companion), and UI.
+3. NVENC, benchmarks, and 24-hour soak test (requires a GPU host).
 
-**Fase 2 (metas):** 16 canais discretos com mix por destino, "Voltamos já", SDI/NDI/OMT, preview.
+**Phase 2 (targets):** 16 discrete channels with per-destination mixing, "Be Right Back" slate, SDI/NDI/OMT inputs, and panel preview.
 
-### Decisões pendentes (dono do projeto)
+### Pending decisions (project owner)
 
-| Decisão | Bloqueia |
+| Decision | Blocks |
 |---|---|
-| Host Linux com GPU NVIDIA (GeForce: limite de 8 sessões NVENC por sistema; profissional: sem limite artificial) | NVENC e a release final |
-| Receptor SRT real dos 16 canais | Aceite da etapa 6 |
-| Modelo da placa DeckLink | Entrada SDI |
+| Linux host with NVIDIA GPU (GeForce: 8-session NVENC limit per system; workstation/datacenter GPUs: no artificial cap) | NVENC and the final release |
+| Real 16-channel SRT receiver | Stage 6 acceptance |
+| DeckLink capture card model | SDI input |
 
-## Documentação
+## Documentation
 
-- [Requisitos e glossário](docs/requisitos.md)
-- [Plano por etapas e critérios de aceitação](docs/plano.md)
-- [Arquitetura](docs/arquitetura.md) · [ADR 0001: motor de mídia](docs/adr/0001-motor-de-midia.md)
-- Pesquisa: [libobs](docs/pesquisa/libobs.md) · [entradas](docs/pesquisa/entradas.md) · [NVENC e Docker](docs/pesquisa/nvenc-docker.md) · [licenças](docs/pesquisa/licencas.md)
-- [Matriz de áudio](docs/matriz-de-audio.md) · [Saídas SRT/RTMP](docs/saidas-srt-rtmp.md) · [Contingência](docs/contingencia.md)
-- [Riscos e pendências](docs/riscos.md)
+- [Requirements and glossary](docs/requirements.md)
+- [Development plan and acceptance criteria](docs/plan.md)
+- [Architecture](docs/architecture.md) · [ADR 0001: media engine](docs/adr/0001-media-engine.md)
+- Research: [libobs](docs/research/libobs.md) · [inputs](docs/research/inputs.md) · [NVENC & Docker](docs/research/nvenc-docker.md) · [licenses](docs/research/licenses.md)
+- [Audio matrix](docs/audio-matrix.md) · [SRT/RTMP outputs](docs/outputs-srt-rtmp.md) · [Contingency](docs/contingency.md)
+- [Risks and open items](docs/risks.md)
 
-## Segurança
+## Security
 
-Chaves RTMP, passphrases SRT e qualquer `.env` **nunca** são versionados. Use [`.env.example`](.env.example) como modelo (só valores fictícios).
+RTMP stream keys, SRT passphrases, and any `.env` files are **never** committed to version control. Use [`.env.example`](.env.example) as a template (placeholder values only).
 
-## Versionamento
+## Versioning
 
-SemVer. A primeira versão (`v0.1.0`) só sai quando a primeira prova funcional estiver validada. Veja o [CHANGELOG](CHANGELOG.md).
+SemVer. The first pre-release (`v0.1.0`) is tagged only after the initial functional proofs pass validation. See the [CHANGELOG](CHANGELOG.md).

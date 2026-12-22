@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Experimento E1: rampa de sessões NVENC simultâneas + amostragem NVML (enc%, VRAM).
+# Experiment E1: concurrent NVENC session ramp + NVML sampling (enc%, VRAM).
 set -euo pipefail
 
 IMAGE="broadcast-multiencoder:engine"
@@ -17,13 +17,13 @@ while [[ $# -gt 0 ]]; do
     --codec)   CODEC="$2"; shift 2 ;;
     --gpu)     GPU_ID="$2"; shift 2 ;;
     --out)     OUT_DIR="$2"; shift 2 ;;
-    *) echo "Uso: $0 [--image IMG] [--sessions N] [--seconds S] [--codec h264|hevc] [--gpu ID] [--out DIR]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--image IMG] [--sessions N] [--seconds S] [--codec h264|hevc] [--gpu ID] [--out DIR]" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "$OUT_DIR"
-command -v docker >/dev/null 2>&1 || { echo "ERRO: docker não encontrado" >&2; exit 1; }
-command -v nvidia-smi >/dev/null 2>&1 || { echo "ERRO: nvidia-smi não encontrado (E1 exige GPU NVIDIA)" >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found" >&2; exit 1; }
+command -v nvidia-smi >/dev/null 2>&1 || { echo "ERROR: nvidia-smi not found (E1 requires an NVIDIA GPU)" >&2; exit 1; }
 
 if [[ "$CODEC" == "hevc" ]]; then
   ENC_PIPE="video/x-raw,format=P010_10LE,width=1920,height=1080,framerate=60000/1001 ! cudaupload ! nvh265enc preset=p4 bitrate=8000 gop-size=120 bframes=0 ! h265parse"
@@ -33,7 +33,7 @@ fi
 
 BUFFERS=$(( SECONDS_RUN * 60 ))
 DMON_LOG="${OUT_DIR}/dmon_${CODEC}_${SESSIONS}x.log"
-echo "=== E1: iniciando ${SESSIONS} sessões ${CODEC} (${SECONDS_RUN}s) na GPU ${GPU_ID} ==="
+echo "=== E1: starting ${SESSIONS} ${CODEC} sessions (${SECONDS_RUN}s) on GPU ${GPU_ID} ==="
 
 nvidia-smi dmon -i "$GPU_ID" -s pucm -d 1 -c $(( SECONDS_RUN + 5 )) > "$DMON_LOG" 2>&1 &
 DMON_PID=$!
@@ -54,7 +54,7 @@ done
 failed=0
 for idx in "${!pids[@]}"; do
   if ! wait "${pids[$idx]}"; then
-    echo "[FAIL] sessão $((idx + 1)) falhou — veja ${OUT_DIR}/session_$((idx + 1)).log" >&2
+    echo "[FAIL] session $((idx + 1)) failed — see ${OUT_DIR}/session_$((idx + 1)).log" >&2
     failed=$((failed + 1))
   fi
 done
@@ -63,14 +63,14 @@ kill "$DMON_PID" 2>/dev/null || true
 wait "$DMON_PID" 2>/dev/null || true
 
 max_enc=$(awk '!/^#/ && NF >= 6 { if ($6+0 > m) m = $6+0 } END { print m+0 }' "$DMON_LOG")
-echo "=== E1 Resultado: falhas=${failed}/${SESSIONS} | pico_enc_pct=${max_enc}% | log=${DMON_LOG} ==="
+echo "=== E1 Result: failed=${failed}/${SESSIONS} | peak_enc_pct=${max_enc}% | log=${DMON_LOG} ==="
 
 if (( failed > 0 )); then
-  echo "E1: FAIL (${failed} sessões falharam)" >&2
+  echo "E1: FAIL (${failed} sessions failed)" >&2
   exit 1
 fi
 if (( max_enc >= 80 )); then
-  echo "E1: WARN/NO-GO (pico NVENC ${max_enc}% >= 80% — margem insuficiente para 24/7)" >&2
+  echo "E1: WARN/NO-GO (peak NVENC ${max_enc}% >= 80% — insufficient headroom for 24/7 operation)" >&2
   exit 1
 fi
 echo "E1: PASS"

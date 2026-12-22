@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Experimento E3: validação DeckLink sem --privileged e soak de recursos (FDs, RSS, UDP drops).
+# Experiment E3: DeckLink validation without --privileged and resource soak (FDs, RSS, UDP drops).
 set -euo pipefail
 
 IMAGE="broadcast-multiencoder:qa"
@@ -15,17 +15,17 @@ while [[ $# -gt 0 ]]; do
     --decklink-device)  DECKLINK_DEV="$2"; shift 2 ;;
     --decklink-lib)     DECKLINK_LIB="$2"; shift 2 ;;
     --out)              OUT_DIR="$2"; shift 2 ;;
-    *) echo "Uso: $0 [--image IMG] [--seconds S] [--decklink-device /dev/blackmagic/io0] [--out DIR]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--image IMG] [--seconds S] [--decklink-device /dev/blackmagic/io0] [--out DIR]" >&2; exit 2 ;;
   esac
 done
 
 mkdir -p "$OUT_DIR"
-command -v docker >/dev/null 2>&1 || { echo "ERRO: docker não encontrado" >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found" >&2; exit 1; }
 
 if [[ -n "$DECKLINK_DEV" ]]; then
-  echo "=== E3.1: Teste DeckLink sem --privileged (${DECKLINK_DEV}) ==="
-  [[ -e "$DECKLINK_DEV" ]] || { echo "ERRO: ${DECKLINK_DEV} não existe" >&2; exit 1; }
-  [[ -r "$DECKLINK_LIB" ]] || { echo "ERRO: ${DECKLINK_LIB} não encontrado" >&2; exit 1; }
+  echo "=== E3.1: DeckLink test without --privileged (${DECKLINK_DEV}) ==="
+  [[ -e "$DECKLINK_DEV" ]] || { echo "ERROR: ${DECKLINK_DEV} does not exist" >&2; exit 1; }
+  [[ -r "$DECKLINK_LIB" ]] || { echo "ERROR: ${DECKLINK_LIB} not found" >&2; exit 1; }
   docker run --rm \
     --cap-drop=ALL \
     --security-opt no-new-privileges:true \
@@ -33,10 +33,10 @@ if [[ -n "$DECKLINK_DEV" ]]; then
     -v "${DECKLINK_LIB}:/usr/lib/libDeckLinkAPI.so:ro" \
     "$IMAGE" \
     gst-inspect-1.0 decklinkvideosrc >/dev/null
-  echo "[OK] decklinkvideosrc acessível sem --privileged"
+  echo "[OK] decklinkvideosrc accessible without --privileged"
 fi
 
-echo "=== E3.2: Soak sintético (${SECONDS_RUN}s) monitorando FDs, memória e UDP drops ==="
+echo "=== E3.2: Synthetic soak (${SECONDS_RUN}s) monitoring FDs, memory, and UDP drops ==="
 CNAME="bme-e3-soak-$$"
 METRICS_CSV="${OUT_DIR}/soak_metrics.csv"
 echo "ts_utc,mem_usage,pids,udp_rcvbuf_errors" > "$METRICS_CSV"
@@ -58,7 +58,7 @@ while (( elapsed < SECONDS_RUN )); do
   elapsed=$((elapsed + 10))
   state=$(docker inspect -f '{{.State.Running}}' "$CNAME" 2>/dev/null || echo false)
   if [[ "$state" != "true" ]]; then
-    echo "E3 FAIL: container parou inesperadamente aos ${elapsed}s" >&2
+    echo "E3 FAIL: container stopped unexpectedly at ${elapsed}s" >&2
     docker logs "$CNAME" >&2 || true
     exit 1
   fi
@@ -67,4 +67,4 @@ while (( elapsed < SECONDS_RUN )); do
   printf "%s,%s,%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$stats" "$((cur_udp_err - start_udp_err))" >> "$METRICS_CSV"
 done
 
-echo "=== E3: PASS (${SECONDS_RUN}s estável — métricas em ${METRICS_CSV}) ==="
+echo "=== E3: PASS (${SECONDS_RUN}s stable — metrics in ${METRICS_CSV}) ==="

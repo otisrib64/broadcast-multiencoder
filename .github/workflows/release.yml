@@ -9,26 +9,26 @@ permissions:
   packages: write
 
 jobs:
-  imagem:
-    name: imagem Docker com tags imutáveis
+  image:
+    name: Docker image with immutable tags
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # Login direto (sem action de terceiros): o token tem packages:write.
-      - name: login no GHCR
+      # Direct login (no third-party action): the token has packages:write.
+      - name: login to GHCR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: build e push (versão + sha; sem depender de latest)
+      - name: build and push (version + sha; never relying on latest)
         env:
           TAG: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
-          versao="${TAG#v}"
-          imagem="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="${TAG#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker build -f docker/Dockerfile.engine \
-            --build-arg GIT_REVISION="$SHA" --build-arg VERSION="$versao" \
-            -t "$imagem:$versao" -t "$imagem:sha-${SHA:0:12}" .
-          docker push "$imagem:$versao"
-          docker push "$imagem:sha-${SHA:0:12}"
+            --build-arg GIT_REVISION="$SHA" --build-arg VERSION="$version" \
+            -t "$image:$version" -t "$image:sha-${SHA:0:12}" .
+          docker push "$image:$version"
+          docker push "$image:sha-${SHA:0:12}"

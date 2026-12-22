@@ -1,7 +1,7 @@
-# Imagem de PRODUÇÃO do motor — Zero-GPL (sem plugins-ugly/x264enc/fdk-aac/libobs).
-# Base Ubuntu 26.04 LTS (GStreamer >= 1.28, correção de rollover PTS 33-bit).
-# SDKs proprietários (NVIDIA driver, Blackmagic DeckLink, NDI) NUNCA entram nesta imagem:
-# vêm do host via NVIDIA Container Toolkit ou mounts :ro em runtime.
+# PRODUCTION engine image — Zero-GPL (no plugins-ugly/x264enc/fdk-aac/libobs).
+# Ubuntu 26.04 LTS base (GStreamer >= 1.28, 33-bit PTS rollover fix).
+# Proprietary SDKs (NVIDIA driver, Blackmagic DeckLink, NDI) NEVER enter this image:
+# they are injected from the host via NVIDIA Container Toolkit or :ro runtime mounts.
 FROM ubuntu:26.04
 
 ARG GIT_REVISION=unknown
@@ -30,16 +30,16 @@ RUN apt-get update \
         python3-gst-1.0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Gate automatizado Zero-GPL / Zero-Nonfree no build:
-# falha imediatamente se algum plugin GPL (x264enc/x265enc/plugins-ugly) ou nonfree (fdkaacenc) entrar.
+# Automated Zero-GPL / Zero-Nonfree build gate:
+# fails immediately if any GPL (x264enc/x265enc/plugins-ugly) or nonfree (fdkaacenc) plugin is present.
 RUN set -e; \
     if dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE '^(gstreamer1\.0-plugins-ugly|libfdk-aac|obs-studio|libobs)'; then \
-      echo "ERRO: pacote proibido (GPL/nonfree) detectado na imagem de produção!" >&2; \
+      echo "ERROR: prohibited package (GPL/nonfree) detected in production image!" >&2; \
       exit 1; \
     fi; \
     for elem in x264enc x265enc fdkaacenc; do \
       if gst-inspect-1.0 "$elem" >/dev/null 2>&1; then \
-        echo "ERRO: elemento GStreamer proibido '$elem' presente na imagem de produção!" >&2; \
+        echo "ERROR: prohibited GStreamer element '$elem' present in production image!" >&2; \
         exit 1; \
       fi; \
     done; \

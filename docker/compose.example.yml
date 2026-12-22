@@ -1,14 +1,14 @@
-# Exemplo SEM segredos: um container por programa, GPU compartilhada.
-# Os valores reais ficam em .env (não versionado). Veja .env.example.
+# Secret-free example: one container per program, shared GPU.
+# Real values belong in .env (untracked by git). See .env.example.
 #
-# Pré-requisitos no host Linux (valide com bench/host_preflight.sh):
-#   1. NVIDIA Container Toolkit com Docker em cgroupfs (evita bug #48 pós daemon-reload)
-#   2. sysctl: net.core.rmem_max=104857600 e net.core.wmem_max=104857600 (100 MB)
-#   3. Para DeckLink SDI: montar apenas /dev/blackmagic/ioN + libDeckLinkAPI.so :ro (sem --privileged)
+# Linux host prerequisites (validate with bench/host_preflight.sh):
+#   1. NVIDIA Container Toolkit with Docker using cgroupfs (avoids bug #48 after daemon-reload)
+#   2. sysctl: net.core.rmem_max=104857600 and net.core.wmem_max=104857600 (100 MB)
+#   3. For DeckLink SDI: mount only /dev/blackmagic/ioN + libDeckLinkAPI.so :ro (no --privileged)
 name: broadcast-multiencoder
 
-x-motor: &motor
-  image: ghcr.io/otisrib64/broadcast-multiencoder:0.1.0   # use sempre uma tag imutável
+x-engine: &engine
+  image: ghcr.io/otisrib64/broadcast-multiencoder:0.1.0   # always pin an immutable tag
   restart: unless-stopped
   stop_grace_period: 15s
   env_file: .env
@@ -31,23 +31,23 @@ x-motor: &motor
 
 services:
   pgm1:
-    <<: *motor
+    <<: *engine
     volumes:
-      - ./programas/pgm1/config.yaml:/app/config/programa.yaml:ro
-      - ./programas/pgm1/estado:/app/estado
-    ports: ["9001:9001/udp"]   # entrada SRT
+      - ./programs/pgm1/config.yaml:/app/config/program.yaml:ro
+      - ./programs/pgm1/state:/app/state
+    ports: ["9001:9001/udp"]   # SRT input
 
   pgm2:
-    <<: *motor
+    <<: *engine
     volumes:
-      - ./programas/pgm2/config.yaml:/app/config/programa.yaml:ro
-      - ./programas/pgm2/estado:/app/estado
+      - ./programs/pgm2/config.yaml:/app/config/program.yaml:ro
+      - ./programs/pgm2/state:/app/state
     ports: ["9002:9001/udp"]
 
-  # Sidecar IP opcional/recomendado (MIT): fan-out isolado e alwaysAvailable (slate).
+  # Optional/recommended IP sidecar (MIT): isolated fan-out and alwaysAvailable (slate).
   mediamtx:
     image: bluenviron/mediamtx:1
-    profiles: [edge, teste]
+    profiles: [edge, test]
     restart: unless-stopped
     stop_grace_period: 10s
     ports: ["1935:1935", "8890:8890/udp", "9998:9998"]

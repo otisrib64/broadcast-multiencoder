@@ -1,27 +1,27 @@
 # Changelog
 
-Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/); versões seguem [SemVer](https://semver.org/lang/pt-BR/).
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
-## [Não publicado]
+## [Unreleased]
 
-## [0.1.0] - 2026-10-30 (pré-release)
+## [0.1.0] - 2026-10-30 (pre-release)
 
-Primeira prova funcional validada em CPU (etapas 3–6 da fase 1). Não é um produto: são provas reproduzíveis do motor de mídia.
+First functional proof validated on CPU (Phase 1, Stages 3–6). Not a finished product: reproducible feasibility proofs for the media engine.
 
-### Alterado
-- `medir_sync.py` mede por campo em vídeo entrelaçado; `verificar_cadencia.py` trata o wraparound de 33 bits do PTS e tem tolerância configurável.
-- Escopo dividido em fases: a fase 1 usa estéreo com um mix comum e keep-alive; 16 canais com mix por destino e "Voltamos já" viram metas da fase 2.
+### Changed
+- `measure_sync.py` now measures per field on interlaced video; `verify_cadence.py` handles 33-bit PTS wraparound and supports configurable tolerance.
+- Scope split into two phases: Phase 1 uses stereo with a common mix and input keep-alive; 16 discrete channels with per-destination mixing and the "Be Right Back" slate become Phase 2 targets.
 
-### Adicionado
-- Estrutura inicial do repositório, requisitos consolidados, plano por etapas, riscos e ADR 0001 (proposta).
-- Pesquisa técnica: limites de áudio da libobs 33.0.1, entradas, NVENC/Docker e licenças.
-- Prova 03 (etapa 6): cada destino num pipeline próprio, com reconexão exponencial, recomeço em keyframe e estado baseado nas estatísticas do sink; teste com queda, volta e congelamento de um servidor.
-- Prova 03: um encode compartilhado por 2 RTMP + 1 SRT, com verificação de bitstream idêntico entre destinos.
-- Prova 02: entrada SRT com mapa PID→canal, marcadores de sync e medidor de sync.
-- Prova 01: fonte sintética 1080p59,94/1080i59,94 com 16 tons identificáveis e analisador de canais.
+### Added
+- Initial repository structure, consolidated requirements, staged development plan, risk register, and ADR 0001 (proposal).
+- Technical research: `libobs` 33.0.1 audio limits, inputs, NVENC/Docker, and licensing.
+- PoC 03 (Stage 6): each destination in its own pipeline, with exponential-backoff reconnection, keyframe-aligned recovery, and state tracking based on sink statistics; tested against server drop, recovery, and freeze.
+- PoC 03 (Stage 5): single encode shared across 2 RTMP + 1 SRT destinations, with bit-exact video packet verification across outputs.
+- PoC 02: SRT ingest with explicit PID-to-channel mapping, sync markers, and A/V sync measurement tool.
+- PoC 01: synthetic 1080p59.94 / 1080i59.94 source with 16 identifiable tones and channel analyzer.
 
-### Limitações conhecidas (0.1.0)
-- Só CPU (x264). NVENC, sessões por GPU e qualidade vs. OBS **não validados** (não há host NVIDIA).
-- Sem keep-alive da entrada, sem API/UI, sem execução de 2 programas simultâneos.
-- Testes de até 30 s, numa máquina, sem perda de rede simulada.
-- 1080i: o offset A/V salta um campo em transmissões longas (dentro de 1 quadro); causa em verificação.
+### Known limitations (0.1.0)
+- CPU only (`x264`). NVENC, concurrent GPU sessions, and visual quality vs. OBS are **not yet validated** (no NVIDIA host available).
+- No input keep-alive, no API/UI, and no simultaneous 2-program execution yet.
+- Test runs up to 30 s, single host, without simulated packet loss.
+- 1080i: A/V offset shifts by one field during longer runs (still within 1 frame); root cause under investigation.

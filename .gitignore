@@ -1,4 +1,4 @@
-# Segredos — nunca versionar
+# Secrets — never commit
 .env
 .env.*
 !.env.example
@@ -6,7 +6,7 @@
 *.pem
 secrets/
 
-# Saídas de teste e mídia gerada
+# Test outputs and generated media
 out/
 *.ts
 *.mp4
@@ -14,7 +14,7 @@ out/
 *.wav
 *.mkv
 
-# Ambientes
+# Environments
 .venv/
 __pycache__/
 *.pyc

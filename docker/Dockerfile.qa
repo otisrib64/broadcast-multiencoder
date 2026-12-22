@@ -1,5 +1,5 @@
-# Imagem exclusiva de QA, CI e bancada em CPU.
-# NÃO REDISTRIBUIR COMO PRODUÇÃO: inclui gstreamer1.0-plugins-ugly (x264enc, GPL) e ffmpeg.
+# QA, CI, and CPU bench image only.
+# DO NOT REDISTRIBUTE FOR PRODUCTION: includes gstreamer1.0-plugins-ugly (x264enc, GPL) and ffmpeg.
 FROM ubuntu:26.04
 
 ARG GIT_REVISION=unknown

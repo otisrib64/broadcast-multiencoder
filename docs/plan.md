@@ -1,0 +1,150 @@
+# Development Plan
+
+Status legend: ⬜ not started · 🟨 in progress · ✅ proven (with evidence) · ⏸ blocked on hardware
+
+### Phase 1 (current scope: stereo, without "Be Right Back" slate)
+
+| # | Stage | Where | Status | Acceptance criteria |
+|---|---|---|---|---|
+| 1 | Environment inspection, repo setup, documentation skeleton | Mac | ✅ | Private repo created; no secrets; README reflects current status |
+| 2 | Research + ADR 0001 | Mac | ✅ (GStreamer retained; see ADR addenda) | ADR backed by evidence; every claim tagged P/E/O |
+| 3 | Synthetic 1080p/1080i59.94 source + identifiable tones → file | Mac | ✅ CPU | `ffprobe` confirms cadence, `field_order`, color; analyzer passes |
+| 4 | SRT input → output, with A/V sync | Mac | ✅ CPU (1080p 3/3, 1080i 2/2) | Sync < 1 frame; nominal cadence accurate in both p and i |
+| 5 | Single encode (video + stereo) shared across N destinations (2 RTMP via MediaMTX + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | All 3 destinations receive identical content; single video encode and single audio encode |
+| 6 | **Isolated destinations**: dedicated pipeline per destination + exponential-backoff reconnection | Mac | ✅ CPU (1080p 2/2, 1080i 1/1) | Dropping/throttling 1 destination causes zero drops on others; failed destination auto-recovers on next keyframe |
+| 7 | **Input keep-alive**: input drops → output continues (last frame/black + silence); input returns → continuous timestamps | Mac | ⬜ | RTMP destinations stay connected through a 60 s input outage; no PTS jumps on output |
+| 8 | Two programs running concurrently in separate containers | Mac (CPU) | ⬜ | 1 h with zero drops; restarting one does not affect the other |
+| 9 | Control service, API (Companion), minimal Web UI | Mac | ⬜ | Multiple browsers stay in sync; stream keys are never returned by the API |
+| 10 | NVENC + benchmarks + VMAF vs. OBS; 24-hour soak test; `v1.0.0` | GPU Host | ⏸ | Measured numbers; 24 h with zero drops or memory leaks |
+
+`v0.1.0` (pre-release) ships once Stages 3–6 are ✅ on CPU.
+
+### Phase 2 (targets, not started)
+
+| Target | Existing foundation |
+|---|---|
+| 16 discrete channels + per-destination mixing (`audiomixmatrix`) | Channel analyzer, PID-to-channel map, matrix via PyGObject (proven in Stages 3–4) |
+| "Be Right Back" slate (`fallbackswitch`, compiled into image) | `docs/contingency.md`; Phase 1 keep-alive occupies the exact same pipeline point |
+| SDI DeckLink (16 channels), NDI, OMT | `docs/research/inputs.md` |
+| Panel preview | `docs/architecture.md` (Future section) |
+
+## Test signals
+
+- **Channel identity:** channel *n* = a sine tone at a unique prime frequency (211…1709 Hz, −20 dBFS). No frequency is a harmonic of another, so summing, swapping, and crosstalk show up immediately in the FFT of each output. Single source of truth: `poc/01-synthetic/channels.py`.
+- **Gain:** the measured level of each tone in the output is compared against the expected matrix cell gain.
+- **A/V sync** (from Stage 4 onward): white flash + 40 ms beep once per second; offset between the flash frame and the beep onset is measured on the output (target: < 1 frame).
+
+## Versioning policy
+
+- `v0.1.0` (pre-release) once Stages 3–5 are ✅ on CPU, with NVENC explicitly marked as pending.
+- Every release includes a Git tag, a GitHub Release (changes, limitations, completed validations), a container image with the `org.opencontainers.image.revision` label, and an immutable tag (`0.1.0`, `sha-<short>`); `latest` is never the sole tag.
+- Configuration files include `config_version`; any breaking schema change increments it and documents the migration.
+
+## CI
+
+| Check | CI (GitHub Actions) | Requires hardware |
+|---|---|---|
+| Analyzer unit tests (`pytest`) | ✅ | — |
+| CPU image build | ✅ | — |
+| Full Stage 3 proof on CPU (generate + analyze) | ✅ (amd64) | — |
+| NVENC, session count, VMAF | — | NVIDIA GPU |
+| SDI input | — | DeckLink |
+| 24-hour soak / load test | — | Dedicated host |
+
+## Evidence
+
+### Stage 3 on CPU (2026-10-29, Mac arm64, OrbStack, GStreamer 1.26.2 / Debian trixie)
+
+| Check | 1080p59.94 | 1080i59.94 |
+|---|---|---|
+| `ffprobe` video | h264 1920×1080, `60000/1001`, `progressive` | h264 1920×1080, `30000/1001`, `field_order=tt` |
+| Color | bt709 / bt709 / bt709, `tv` range | same |
+| Reference MKV (1× 16-channel S24 PCM track) | 16/16 OK at −20.0 dBFS | 16/16 OK |
+| TS with 8 stereo 48 kHz AAC PIDs | 16/16 OK, every pair on the expected PID | 16/16 OK |
+| Negative test (channels 5↔6 swapped + channel 1 summed into 2) | analyzer flagged channel swap and unexpected sum, exit 1 | — |
+
+Notes:
+- `matroskamux` accepts 16-channel PCM with `channel-mask=0` (proven).
+- Under `gst-launch`, `audiomixmatrix` does not accept the `matrix` property (the parser cannot convert nested arrays into `GValueArray`). Pair selection used explicit `audioconvert mix-matrix`. The programmatic engine must use the direct API (confirmed in Stage 4).
+- Pending from this stage: NVENC (3N) and the A/V sync marker (added in Stage 4).
+
+### Stage 4 on CPU (2026-10-29): SRT sender → `poc/02-srt/engine_poc.py` → TS (x264 + 8×AAC)
+
+| Check | Result |
+|---|---|
+| Identity of all 16 channels after SRT + decode + `audiomixmatrix` + re-encode | ✅ 16/16 in 3 of 3 runs |
+| Explicit PID-to-channel map (independent of pad/PMT order) | ✅ sender PMT lists `0x106` before `0x105`; engine maps both correctly |
+| PMT version change (`tsdemux` recreates program pads) | ✅ PID is relinked to the same branch (`pid_relinked`) without crashing the engine |
+| `audiomixmatrix.matrix` via PyGObject (`Gst.ValueArray`, requires `python3-gst-1.0`) | ✅ proven; branch is assembled programmatically before linking |
+| A/V sync **at sender output** (1 AAC generation, raw capture) | constant +21.0 ms = AAC priming delay (1024 samples) |
+| A/V sync **at engine output** | +22.9 to +25.2 ms ⇒ engine adds **+1.9 to 4.2 ms** (< 1 frame) |
+| Output cadence (`r_frame_rate`) | ⚠️ `60000/1001` in 2 runs and **`60/1` in 2 runs** (average always `60000/1001`), under investigation |
+
+Lessons recorded:
+- `interleave` numbers channels by the **order pads are requested**, not by the `sink_N` pad name. Under `parse_launch`, this order varies; pads must be requested programmatically in fixed order (fixed in the sender; the engine already did this). PoC 01 (`gst-launch`) depends on pipeline description order.
+- FFmpeg remuxing with `-c copy` into MPEG-TS **renumbers PIDs**. Captures for PID-level analysis must be raw (`srtsrc ! filesink`).
+- In PyGObject, buffers inside pad probes are read-only. Sync markers use `GstController` (`videobalance.brightness`, `volume.volume`) keyed by timestamp.
+
+Verification round after fixes (2026-10-29, same host):
+
+| Configuration | Runs | Sync at engine output | `r_frame_rate` |
+|---|---|---|---|
+| Fixed caps + VUI, **no compensation** | 3 | stable **+22.3 ms** (spread < 0.3 ms) | ✅ `60000/1001` in 3/3 |
+| Fixed caps + VUI, **with compensation** via `Pad.set_offset(+21.3 ms)` on video pre-mux | 3 | +22.0 / **+46.8** / +22.7 ms (unstable) | ❌ `60/1` in 2/3 |
+| 1080i, with compensation | 2 | failed | ❌ `30/1` |
+
+Conclusions:
+- Intermittent cadence drift was fixed by placing fixed caps before `x264enc` + VUI signaling (proven without compensation).
+- **Compensation via `Pad.set_offset` was rejected**: it destabilizes the muxer. It remains in code only as an experimental option defaulting to 0.
+- Absolute sync remained at +22.3 ms (≈ one AAC generation of priming + 1 ms), so the < 1 frame criterion was **not** yet met.
+
+Stage 4 sign-off (2026-10-29, same host, both sender and engine compensating 1024 samples):
+
+| Format | Runs | 16ch identity | A/V sync (engine output) | Cadence (VUI + PTS jitter) | Color / fields |
+|---|---|---|---|---|---|
+| 1080p59.94 | 3/3 ✅ | ✅ | +1.7 / +2.3 / +2.7 ms (≈ 0.1–0.17 frame) | ✅ VUI `60000/1001`; max deviation 11.5–17.5 ticks | ✅ BT.709 limited, progressive |
+| 1080i59.94 | 2/2 ✅ | ✅ | −15.4 / +6.4 ms (≈ −0.46 / +0.19 frame) | ✅ VUI `30000/1001`; max deviation 53–65 ticks | ✅ BT.709 limited, `tt` |
+
+How it was solved:
+- **AAC priming:** an `identity` element after each `avenc_aac` advances PTS/DTS by 1024 samples (21.333 ms) inside the `handoff` callback, while a read-only probe upstream drops packets containing only priming samples. In `gst-python` 1.26, `buffer.pts` is immutable in pad probes (`NotWritableMiniObject`), but writable inside `handoff`.
+- **Cadence:** `ffprobe`'s `r_frame_rate` is a heuristic that flips to `60/1` on a 1-tick jitter. Acceptance moved to `poc/tools/verify_cadence.py`: VUI timing check + max PTS deviation ≤ 1 ms.
+
+Observations (non-blocking):
+- At the start of a live SRT stream, a few frames emerge ~0.3 ms (1080p) / ~0.7 ms (1080i) shorter. Hypothesis: `tsdemux` clock-skew correction. **Production engine:** re-time output to exact nominal cadence while preserving A/V alignment.
+- In 1080i, offset varies by roughly one field across runs. Hypothesis: alignment of the 59.94p marker with the interlaced field pair depends on which frame the live source starts on. Stays within half a frame.
+
+### Stage 5 on CPU (2026-10-30): single encode → 2 RTMP + 1 SRT (local MediaMTX recording received streams)
+
+| Check | 1080p59.94 (2 runs) | 1080i59.94 (2 runs) |
+|---|---|---|
+| Common stereo (channels 1–2) accurate across all 3 destinations | ✅ | ✅ |
+| A/V sync per destination | +1.0 to +2.0 ms | within 1 frame |
+| Cadence (VUI + PTS) | ✅ SRT ≤ 1 ms; RTMP ≤ 2 ms | ✅ (max 123 ticks = 1.37 ms on RTMP) |
+| **Single encode**: identical video packets across destinations | ✅ **100%** (≈ 700 packets per destination) | ✅ 100% |
+
+Findings:
+- `flvmux` requires H.264 `avc` / AAC `raw`, whereas `mpegtsmux` requires `byte-stream` / ADTS. A single parser before `tee` triggers `not-negotiated`; placing one parser **per destination** solves it (repacketization only, no re-encode).
+- `rtmp2sink` requires `rtmp://host/app/stream` (e.g., `live/dest_a`).
+- FLV timestamps have integer-millisecond precision: at 29.97 fps, 33.367 ms alternates between 33 and 34 ms. RTMP cadence tolerance is therefore 2 ms.
+- MPEG-TS PTS is 33-bit; combined with `x264enc`'s 1000-hour initial offset, PTS wraps around mid-file. `verify_cadence.py` now unwraps 33-bit PTS values.
+- **Intermittent failure (1 of 5 runs):** MediaMTX closed one destination's RTMP connection near the end, and the error **tore down the entire pipeline**. This directly motivated Stage 6 (isolated destinations).
+
+### Stage 6 on CPU (2026-10-30): isolated destinations with reconnection
+
+**Design:** each destination runs in its **own pipeline**. The encoding pipeline hands off samples via `appsink` (no sync, drops if full), and each destination ingests them via `appsrc` (max 2 s, `leaky-type=downstream`, `handle-segment-change=true`). Rationale: with `tee → queue → sink` inside one pipeline, a failing sink returns `FLOW_ERROR` to `tee`, taking down the encoder and every other destination (the intermittent failure seen in Stage 5). On failure, only that destination's pipeline is discarded and recreated with exponential backoff (1, 2, 4… up to 30 s, ±20% jitter). On recovery, nothing is sent until the first keyframe arrives, and an immediate keyframe is requested from the encoder. The `streaming` state is only declared once the sink proves active data transfer (RTMP: `in-bytes-total > 0`; SRT: `bytes-sent-total > 0`).
+
+**Test (30 s):** `dest_a` (RTMP) and `dest_c` (SRT) target one MediaMTX instance; `dest_b` (RTMP) targets a second instance. At `t=6 s`, `dest_b`'s server is stopped; at `t=14 s` it comes back up; from `t=20 s` to `t=24 s` it is frozen (`docker pause`).
+
+| Check | 1080p (2 runs) | 1080i (1 run) |
+|---|---|---|
+| `dest_a`/`dest_c`: recorded frames (minimum = duration − 1 s) | 1790–1792 / 1777–1778 (min 1738) ✅ | 895 / 889 (min 869) ✅ |
+| `dest_a`/`dest_c`: cadence with zero gaps during outage | ✅ | ✅ |
+| `dest_a`/`dest_c`: sync, channel identity, bit-exact video (100%) | ✅ | ✅ |
+| `dest_a`/`dest_c`: zero failures recorded | ✅ | ✅ |
+| `dest_b`: reconnecting → attempts 1–3 fail while server is down → attempt 4 connects | ✅ | ✅ |
+| `dest_b`: post-recovery recording starts on a keyframe with correct stereo | ✅ | ✅ |
+
+Findings:
+- `appsrc.push-sample` ignores the sample's segment by default. Without `handle-segment-change=true`, video (shifted +1000 h by `x264enc`) and audio end up hours apart at the destination muxer.
+- **1080i measurement tool:** measuring the white flash per interlaced frame is ambiguous (if field/frame phase shifts, the detector skips a frame). `poc/tools/measure_sync.py` now measures **per field** (`separatefields`) on interlaced video; the acceptance threshold remains 1 frame.
+- **Pending verification:** under per-field measurement, the 1080i offset jumps by **one field** (~16.7 ms) mid-way through 30 s runs, still staying within 1 frame. Hypothesis: the live test sender's `interlace` element slips field phase. Needs confirmation by measuring a raw capture directly from the sender.
