@@ -1,40 +1,60 @@
-FROM debian:trixie-slim
+# Imagem de PRODUÇÃO do motor — Zero-GPL (sem plugins-ugly/x264enc/fdk-aac/libobs).
+# Base Ubuntu 26.04 LTS (GStreamer >= 1.28, correção de rollover PTS 33-bit).
+# SDKs proprietários (NVIDIA driver, Blackmagic DeckLink, NDI) NUNCA entram nesta imagem:
+# vêm do host via NVIDIA Container Toolkit ou mounts :ro em runtime.
+FROM ubuntu:26.04
 
 ARG GIT_REVISION=unknown
 ARG VERSION=0.0.0-dev
 
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
-      org.opencontainers.image.version="${VERSION}"
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    GST_REGISTRY=/tmp/gst-registry.bin \
+    BME_REQUIRE_GPU=0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ffmpeg \
+        ca-certificates \
         gir1.2-gstreamer-1.0 \
         gstreamer1.0-libav \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-base \
-        gstreamer1.0-x \
         gstreamer1.0-plugins-good \
-        gstreamer1.0-plugins-ugly \
         gstreamer1.0-tools \
         python3 \
         python3-gi \
         python3-gst-1.0 \
-        python3-numpy \
-        python3-pytest \
     && rm -rf /var/lib/apt/lists/*
 
-RUN gst-inspect-1.0 --version \
-    && ffmpeg -version | head -n 1 \
-    && python3 --version
+# Gate automatizado Zero-GPL / Zero-Nonfree no build:
+# falha imediatamente se algum plugin GPL (x264enc/x265enc/plugins-ugly) ou nonfree (fdkaacenc) entrar.
+RUN set -e; \
+    if dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE '^(gstreamer1\.0-plugins-ugly|libfdk-aac|obs-studio|libobs)'; then \
+      echo "ERRO: pacote proibido (GPL/nonfree) detectado na imagem de produção!" >&2; \
+      exit 1; \
+    fi; \
+    for elem in x264enc x265enc fdkaacenc; do \
+      if gst-inspect-1.0 "$elem" >/dev/null 2>&1; then \
+        echo "ERRO: elemento GStreamer proibido '$elem' presente na imagem de produção!" >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    gst-inspect-1.0 --version; \
+    rm -f "${GST_REGISTRY}"
 
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app \
     && install -d --owner app --group app /app
 
 WORKDIR /app
+COPY --chown=app:app LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
+COPY --chown=app:app docker/entrypoint.sh /usr/local/bin/bme-entrypoint
 COPY --chown=app:app poc/ ./poc/
+RUN chmod 0755 /usr/local/bin/bme-entrypoint
 
 USER app
-
+ENTRYPOINT ["/usr/local/bin/bme-entrypoint"]

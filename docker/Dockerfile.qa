@@ -1,0 +1,48 @@
+# Imagem exclusiva de QA, CI e bancada em CPU.
+# NÃO REDISTRIBUIR COMO PRODUÇÃO: inclui gstreamer1.0-plugins-ugly (x264enc, GPL) e ffmpeg.
+FROM ubuntu:26.04
+
+ARG GIT_REVISION=unknown
+ARG VERSION=0.0.0-dev
+
+LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
+      org.opencontainers.image.revision="${GIT_REVISION}" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.title="broadcast-multiencoder-qa" \
+      org.opencontainers.image.description="QA and CPU CI image only (contains GPL test tools)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    GST_REGISTRY=/tmp/gst-registry.bin
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        ffmpeg \
+        gir1.2-gstreamer-1.0 \
+        gstreamer1.0-libav \
+        gstreamer1.0-plugins-bad \
+        gstreamer1.0-plugins-base \
+        gstreamer1.0-plugins-good \
+        gstreamer1.0-plugins-ugly \
+        gstreamer1.0-tools \
+        gstreamer1.0-x \
+        python3 \
+        python3-gi \
+        python3-gst-1.0 \
+        python3-numpy \
+        python3-pytest \
+    && rm -rf /var/lib/apt/lists/* \
+    && gst-inspect-1.0 --version \
+    && ffmpeg -version | head -n 1 \
+    && python3 --version \
+    && rm -f "${GST_REGISTRY}"
+
+RUN groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app \
+    && install -d --owner app --group app /app
+
+WORKDIR /app
+COPY --chown=app:app poc/ ./poc/
+COPY --chown=app:app bench/ ./bench/
+
+USER app

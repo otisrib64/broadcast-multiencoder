@@ -1,14 +1,21 @@
 # Exemplo SEM segredos: um container por programa, GPU compartilhada.
 # Os valores reais ficam em .env (não versionado). Veja .env.example.
-# Requer o NVIDIA Container Toolkit no host. Ainda NÃO validado em hardware.
+#
+# Pré-requisitos no host Linux (valide com bench/host_preflight.sh):
+#   1. NVIDIA Container Toolkit com Docker em cgroupfs (evita bug #48 pós daemon-reload)
+#   2. sysctl: net.core.rmem_max=104857600 e net.core.wmem_max=104857600 (100 MB)
+#   3. Para DeckLink SDI: montar apenas /dev/blackmagic/ioN + libDeckLinkAPI.so :ro (sem --privileged)
 name: broadcast-multiencoder
 
 x-motor: &motor
-  image: ghcr.io/otisrib64/broadcast-multiencoder:0.0.0-dev   # use sempre uma tag imutável
+  image: ghcr.io/otisrib64/broadcast-multiencoder:0.1.0   # use sempre uma tag imutável
   restart: unless-stopped
+  stop_grace_period: 15s
   env_file: .env
   environment:
     NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
+    BME_REQUIRE_GPU: "1"
+    GST_REGISTRY: /tmp/gst-registry.bin
   deploy:
     resources:
       reservations:
@@ -37,8 +44,10 @@ services:
       - ./programas/pgm2/estado:/app/estado
     ports: ["9002:9001/udp"]
 
-  # Opcional, para testes; o motor transmite direto aos destinos.
+  # Sidecar IP opcional/recomendado (MIT): fan-out isolado e alwaysAvailable (slate).
   mediamtx:
     image: bluenviron/mediamtx:1
-    profiles: [teste]
-    ports: ["1935:1935", "8890:8890/udp"]
+    profiles: [edge, teste]
+    restart: unless-stopped
+    stop_grace_period: 10s
+    ports: ["1935:1935", "8890:8890/udp", "9998:9998"]

@@ -51,3 +51,15 @@ A fase 1 passou a usar áudio estéreo com um mix comum e não tem "Voltamos já
 - os 16 canais com mix por destino continuam como meta (fase 2), e trocar de motor depois sairia mais caro;
 - o principal risco da fase 1 é o **isolamento de destinos e a recuperação**, que o GStreamer resolve melhor que o `tee` do FFmpeg (bin por destino, `queue` leaky, religar só o ramo afetado);
 - o que já foi provado (etapas 3–4) continua valendo.
+
+## Adendo 2 (22/12/2026): fechamento pós-pesquisa profunda (Degrau 0)
+
+Após a campanha de auditoria de código-fonte de 12 repositórios (`pesquisa-encoder-broadcast-utopico`, 355 documentos) e validação das etapas 3–6 em CPU, ficam fechadas as decisões pendentes deste ADR:
+
+- **Status:** **Aceito** para arquitetura capilar (Degraus 0 → 6), mantendo os gates de hardware **E1–E3** como pré-requisito para a release `v1.0.0`.
+- **Motor definitivo:** **Rust + `gstreamer-rs`** (GStreamer ≥ 1.28.5 em Ubuntu 26.04 LTS, CUDA headless puro sem X11/EGL). Elimina GC em 24/7, supera a limitação `NotWritableMiniObject` do `gst-python` em pad probes e permite implementar `StromBranchGuard` nativo sem overhead.
+- **Serviço de controle:** **Rust (`axum`)** no mesmo workspace do motor (compartilha tipos de configuração, estado e redação fail-closed).
+- **Suíte de QA / CI:** permanece em **Python (`pytest`, `numpy`) + `TSDuck`** na imagem dedicada `docker/Dockerfile.qa`.
+- **Licença oficial:** **Dual `Apache-2.0 OR MIT`** ([LICENSE-APACHE](../../LICENSE-APACHE), [LICENSE-MIT](../../LICENSE-MIT), [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)).
+- **Separação de imagens (Zero-GPL na produção):** `docker/Dockerfile.engine` proíbe `gstreamer1.0-plugins-ugly`/`libx264`/`fdk-aac`/`libobs` (validado em CI); `docker/Dockerfile.qa` concentra ferramentas de teste CPU/TSDuck/FFmpeg.
+- **Borda IP & HA:** 1 container por programa + sidecar opcional `MediaMTX` (MIT) + `keepalived` VRRP; para HA SDI sem SPOF, DA SDI físico (evitando `unixfdsink` em produção até validação/patch do leak de `memfd:gst-shm`).

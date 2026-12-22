@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   analisador:
-    name: testes do analisador de canais
+    name: testes de unidade (analisador + segurança de destinos)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -20,28 +20,50 @@ jobs:
           python-version: "3.12"
       - run: pip install numpy pytest
       - run: pytest -q poc
+      - name: validar sintaxe dos scripts de bancada e entrypoint
+        run: bash -n docker/entrypoint.sh bench/*.sh
+
+  engine-zero-gpl:
+    name: imagem de produção Zero-GPL (Ubuntu 26.04 + GStreamer >= 1.28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: analisador
+    steps:
+      - uses: actions/checkout@v4
+      - name: build da imagem de produção (gate Zero-GPL embutido)
+        run: >
+          docker build -f docker/Dockerfile.engine
+          -t broadcast-multiencoder:engine-ci
+          --build-arg GIT_REVISION=${{ github.sha }} .
+      - name: validar entrypoint (dry-run sem GPU + falha rápida com BME_REQUIRE_GPU=1)
+        run: |
+          docker run --rm -e BME_REQUIRE_GPU=0 broadcast-multiencoder:engine-ci gst-inspect-1.0 --version
+          if docker run --rm -e BME_REQUIRE_GPU=1 broadcast-multiencoder:engine-ci gst-inspect-1.0 --version; then
+            echo "ERRO: entrypoint deveria falhar com BME_REQUIRE_GPU=1 sem GPU!" >&2
+            exit 1
+          fi
 
   prova-01-cpu:
-    name: prova 01 em CPU (gerar + analisar)
+    name: prova 01 em CPU (imagem QA — gerar + analisar)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: analisador
     steps:
       - uses: actions/checkout@v4
-      - name: build da imagem (perfil CPU)
+      - name: build da imagem de QA (perfil CPU)
         run: >
-          docker build -f docker/Dockerfile.engine
-          -t broadcast-multiencoder:ci
+          docker build -f docker/Dockerfile.qa
+          -t broadcast-multiencoder:qa-ci
           --build-arg GIT_REVISION=${{ github.sha }} .
-      - name: testes de unidade dentro da imagem (inclui os que exigem GStreamer)
-        run: docker run --rm -v "$PWD:/app" -w /app broadcast-multiencoder:ci python3 -m pytest -q -p no:cacheprovider poc
+      - name: testes de unidade dentro da imagem QA (inclui os que exigem GStreamer)
+        run: docker run --rm -v "$PWD:/app" -w /app broadcast-multiencoder:qa-ci python3 -m pytest -q -p no:cacheprovider poc
       - name: gerar e analisar 1080p e 1080i
         run: |
           mkdir -p out && chmod 777 out
           for f in p i; do
-            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:ci \
+            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:qa-ci \
               poc/01-sintetica/gerar.sh --formato "$f" --duracao 4
-            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:ci \
+            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:qa-ci \
               python3 poc/tools/analisar_canais.py "out/ts_8x2_$f.ts" out/expected_ts.json
           done
-# NVENC, DeckLink e testes de carga exigem hardware e não rodam aqui (veja docs/plano.md).
+# NVENC, DeckLink e testes de carga exigem hardware e rodam via bench/e1..e3 (veja bench/README.md).

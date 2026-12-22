@@ -18,7 +18,12 @@ import gi
 gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gst  # noqa: E402
 
-Protocolo = Literal["rtmp", "srt", "arquivo"]
+from destino_seguranca import (  # noqa: E402
+    Protocolo,
+    montar_descricao_pipeline,
+    redigir_segredos,
+)
+
 Estado = Literal["conectando", "transmitindo", "reconectando", "encerrando", "encerrado"]
 TipoAmostra = Literal["video", "audio"]
 
@@ -59,17 +64,7 @@ def proximo_backoff_s(tentativa: int, sorteio: float) -> float:
 
 
 def descricao_pipeline(destino: Destino) -> str:
-    fontes = (
-        "appsrc name=video format=time is-live=true ! h264parse ! mux.{pad_video} "
-        "appsrc name=audio format=time is-live=true ! aacparse ! mux.{pad_audio} "
-    )
-    if destino.protocolo == "rtmp":
-        saida = f"flvmux name=mux streamable=true ! rtmp2sink name=sink sync=false location={destino.endereco}"
-        return fontes.format(pad_video="video", pad_audio="audio") + saida
-    sink = (f'srtsink name=sink sync=false uri="{destino.endereco}"' if destino.protocolo == "srt"
-            else f"filesink name=sink sync=false location={destino.endereco}")
-    saida = f"mpegtsmux name=mux alignment=7 ! {sink}"
-    return fontes.format(pad_video="sink_256", pad_audio="sink_257") + saida
+    return montar_descricao_pipeline(destino.protocolo, destino.endereco)
 
 
 class SaidaDestino:
@@ -188,7 +183,7 @@ class SaidaDestino:
     def _ao_receber_mensagem(self, _bus: Gst.Bus, mensagem: Gst.Message) -> None:
         if mensagem.type == Gst.MessageType.ERROR:
             erro, _debug = mensagem.parse_error()
-            self._falhar(f"{mensagem.src.get_name()}: {erro.message}")
+            self._falhar(f"{mensagem.src.get_name()}: {redigir_segredos(erro.message)}")
         elif mensagem.type == Gst.MessageType.EOS:
             self._derrubar_pipeline()
             with self.trava:
@@ -204,7 +199,11 @@ class SaidaDestino:
             self.tentativa += 1
             self.contadores.falhas += 1
             espera = proximo_backoff_s(self.tentativa, random.random())
-            self._mudar_estado("reconectando", motivo=motivo, espera_s=round(espera, 2))
+            self._mudar_estado(
+                "reconectando",
+                motivo=redigir_segredos(motivo),
+                espera_s=round(espera, 2),
+            )
         GLib.timeout_add(int(espera * 1000), self._tentar_reconectar)
 
     def _tentar_reconectar(self) -> bool:
