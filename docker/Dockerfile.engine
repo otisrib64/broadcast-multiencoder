@@ -28,7 +28,9 @@ RUN apt-get update \
         python3 \
         python3-gi \
         python3-gst-1.0 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    # Ubuntu's gstreamer1.0-plugins-bad bundles libgstx265.so (GPL); strip it before the gate.
+    && rm -f /usr/lib/*/gstreamer-1.0/libgstx265.so /usr/lib/*/gstreamer-1.0/libgstx264.so /usr/lib/*/gstreamer-1.0/libgstfdkaac.so
 
 # Automated Zero-GPL / Zero-Nonfree build gate:
 # fails immediately if any GPL (x264enc/x265enc/plugins-ugly) or nonfree (fdkaacenc) plugin is present.
