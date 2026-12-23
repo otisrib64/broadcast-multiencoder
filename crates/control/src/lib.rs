@@ -1,10 +1,19 @@
-//! Control-plane API DTOs for Bitfocus Companion and Web UI clients.
+//! Control-plane HTTP/WebSocket API, state store, and Prometheus metrics for
+//! Bitfocus Companion and Web UI clients.
 //!
 //! Security invariant: DTOs expose destination IDs, protocols, and redacted
 //! lifecycle states only — never stream keys, passphrases, or raw credentials.
 
-use bme_core::{ContingencyMode, DestinationState, IngestHealth, LivenessMetrics};
+pub mod api;
+pub mod metrics;
+pub mod state;
+
+use bme_core::{AudioGainMatrix, ContingencyMode, DestinationState, IngestHealth, LivenessMetrics};
 use serde::{Deserialize, Serialize};
+
+pub use api::build_router;
+pub use metrics::render_prometheus;
+pub use state::{ControlError, ControlStore};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationSummary {
@@ -17,6 +26,7 @@ pub struct DestinationSummary {
 pub struct ProgramSummary {
     pub id: String,
     pub name: String,
+    pub running: bool,
     pub ingest_health: IngestHealth,
     pub contingency_mode: ContingencyMode,
     pub liveness: LivenessMetrics,
@@ -36,15 +46,22 @@ pub enum DestinationAction {
     Reconnect,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ControlEvent {
+    Snapshot {
+        programs: Vec<ProgramSummary>,
+    },
     ProgramUpdated {
         program: ProgramSummary,
     },
     DestinationChanged {
         program_id: String,
         destination: DestinationSummary,
+    },
+    AudioMatrixUpdated {
+        program_id: String,
+        update: AudioGainMatrix,
     },
 }
 
