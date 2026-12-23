@@ -3,7 +3,7 @@
 FROM ubuntu:26.04
 
 ARG GIT_REVISION=unknown
-ARG VERSION=0.0.0-dev
+ARG VERSION=0.2.0-dev
 
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
@@ -19,6 +19,7 @@ RUN apt-get update \
         ca-certificates \
         ffmpeg \
         gir1.2-gstreamer-1.0 \
+        gstreamer1.0-fallbackswitch \
         gstreamer1.0-libav \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-base \
@@ -32,6 +33,7 @@ RUN apt-get update \
         python3-numpy \
         python3-pytest \
     && rm -rf /var/lib/apt/lists/* \
+    && gst-inspect-1.0 fallbackswitch >/dev/null \
     && gst-inspect-1.0 --version \
     && ffmpeg -version | head -n 1 \
     && python3 --version \

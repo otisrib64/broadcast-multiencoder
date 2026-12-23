@@ -1,11 +1,23 @@
 # PRODUCTION engine image — Zero-GPL (no plugins-ugly/x264enc/fdk-aac/libobs).
-# Ubuntu 26.04 LTS base (GStreamer >= 1.28, 33-bit PTS rollover fix).
+# Multi-stage build:
+#   1. rust-builder compiles bme-engine and bme-control in release mode.
+#   2. Ubuntu 26.04 LTS runtime (GStreamer >= 1.28, 33-bit PTS rollover fix, fallbackswitch).
 # Proprietary SDKs (NVIDIA driver, Blackmagic DeckLink, NDI) NEVER enter this image:
 # they are injected from the host via NVIDIA Container Toolkit or :ro runtime mounts.
+
+FROM rust:1-slim-bookworm AS rust-builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+COPY config/examples/ ./config/examples/
+
+RUN cargo build --release --locked --bin bme-engine --bin bme-control
+
 FROM ubuntu:26.04
 
 ARG GIT_REVISION=unknown
-ARG VERSION=0.0.0-dev
+ARG VERSION=0.2.0-dev
 
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
@@ -20,6 +32,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         gir1.2-gstreamer-1.0 \
+        gstreamer1.0-fallbackswitch \
         gstreamer1.0-libav \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-base \
@@ -32,7 +45,7 @@ RUN apt-get update \
     # Ubuntu's gstreamer1.0-plugins-bad bundles libgstx265.so (GPL); strip it before the gate.
     && rm -f /usr/lib/*/gstreamer-1.0/libgstx265.so /usr/lib/*/gstreamer-1.0/libgstx264.so /usr/lib/*/gstreamer-1.0/libgstfdkaac.so
 
-# Automated Zero-GPL / Zero-Nonfree build gate:
+# Automated Zero-GPL / Zero-Nonfree build gate + required keep-alive plugin check:
 # fails immediately if any GPL (x264enc/x265enc/plugins-ugly) or nonfree (fdkaacenc) plugin is present.
 RUN set -e; \
     if dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE '^(gstreamer1\.0-plugins-ugly|libfdk-aac|obs-studio|libobs)'; then \
@@ -45,6 +58,7 @@ RUN set -e; \
         exit 1; \
       fi; \
     done; \
+    gst-inspect-1.0 fallbackswitch >/dev/null; \
     gst-inspect-1.0 --version; \
     rm -f "${GST_REGISTRY}"
 
@@ -53,10 +67,13 @@ RUN groupadd --gid 10001 app \
     && install -d --owner app --group app /app
 
 WORKDIR /app
+COPY --from=rust-builder /src/target/release/bme-engine /usr/local/bin/bme-engine
+COPY --from=rust-builder /src/target/release/bme-control /usr/local/bin/bme-control
 COPY --chown=app:app LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
+COPY --chown=app:app config/examples/ ./config/examples/
 COPY --chown=app:app docker/entrypoint.sh /usr/local/bin/bme-entrypoint
 COPY --chown=app:app poc/ ./poc/
-RUN chmod 0755 /usr/local/bin/bme-entrypoint
+RUN chmod 0755 /usr/local/bin/bme-entrypoint /usr/local/bin/bme-engine /usr/local/bin/bme-control
 
 USER app
 ENTRYPOINT ["/usr/local/bin/bme-entrypoint"]
