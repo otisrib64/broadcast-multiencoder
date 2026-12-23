@@ -188,20 +188,21 @@ def build_audio_branch(
         timeout=cfg.timeout_ms * NS_PER_MS,
         auto_switch=True,
     )
-    # tolerance=0 is required: audiorate defaults to 40 ms tolerance, which lets
-    # fallbackswitch's ~16 ms recovery overlap (gst-plugins-rs imp.rs:1112) leak as a backward PTS jump.
-    arate = make_element("audiorate", "a_rate", tolerance=0)
+    # audiomixer (GstAudioAggregator) maps every fallbackswitch pad switch into a single
+    # continuous running-time sample grid and emits ONE output SEGMENT, preventing avenc_aac
+    # from draining and re-emitting a -21.3 ms AAC priming frame on pad switches.
+    amix = make_element("audiomixer", "a_mix", latency=40 * NS_PER_MS)
     out_caps = make_element("capsfilter", "a_out_caps", caps=audio_caps)
     enc = make_element("avenc_aac", "a_enc", bitrate=128000)
     parse = make_element("aacparse", "a_parse")
     enc_q = make_element("queue", "a_enc_q")
 
-    for elem in (prim_src, prim_caps, prim_q, fb_src, fb_caps, fb_q, aswitch, arate, out_caps, enc, parse, enc_q):
+    for elem in (prim_src, prim_caps, prim_q, fb_src, fb_caps, fb_q, aswitch, amix, out_caps, enc, parse, enc_q):
         pipeline.add(elem)
 
     link_elements(prim_src, prim_caps, prim_q)
     link_elements(fb_src, fb_caps, fb_q)
-    link_elements(aswitch, arate, out_caps, enc, parse, enc_q)
+    link_elements(aswitch, amix, out_caps, enc, parse, enc_q)
 
     prim_pad = request_fallback_pad(aswitch, "primary", priority=0)
     fb_pad = request_fallback_pad(aswitch, "fallback", priority=1)
@@ -214,7 +215,7 @@ def build_audio_branch(
     if enc_q.get_static_pad("src").link(mux.request_pad_simple("sink_%d")) != Gst.PadLinkReturn.OK:
         raise RuntimeError("failed to link audio branch to mpegtsmux")
 
-    return aswitch, {prim_pad.get_name(): "primary", fb_pad.get_name(): "fallback"}, arate
+    return aswitch, {prim_pad.get_name(): "primary", fb_pad.get_name(): "fallback"}, amix
 
 
 def attach_active_pad_logger(switch: Gst.Element, stream: str, pad_roles: dict[str, str]) -> None:
@@ -246,7 +247,7 @@ def run_keepalive(cfg: KeepAliveConfig) -> int:
 
     gate = DropGate(cfg.drop_start_s, cfg.drop_end_s)
     vswitch, v_roles, vrate = build_video_branch(pipeline, cfg, gate, mux)
-    aswitch, a_roles, arate = build_audio_branch(pipeline, cfg, gate, mux)
+    aswitch, a_roles, _amix = build_audio_branch(pipeline, cfg, gate, mux)
     attach_active_pad_logger(vswitch, "video", v_roles)
     attach_active_pad_logger(aswitch, "audio", a_roles)
 
@@ -314,8 +315,6 @@ def run_keepalive(cfg: KeepAliveConfig) -> int:
         dropped_audio=gate.dropped_counts["audio"],
         videorate_duplicate=vrate.get_property("duplicate"),
         videorate_drop=vrate.get_property("drop"),
-        audiorate_add=arate.get_property("add"),
-        audiorate_drop=arate.get_property("drop"),
         exit_code=outcome["code"],
     )
     return outcome["code"]

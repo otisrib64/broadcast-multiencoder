@@ -35,6 +35,7 @@ class StreamContinuity:
     max_gap_ms: float
     backward_jumps: int
     worst_backward_ms: float
+    backward_samples: tuple[tuple[int, float], ...] = ()
 
     def passes(self, max_allowed_gap_ms: float, min_duration_ms: float) -> bool:
         return (
@@ -87,6 +88,11 @@ def analyze_pts_series(stream: str, raw_pts: list[int], timebase_hz: int = TICKS
     ticks_to_ms = 1000.0 / timebase_hz
 
     backward_deltas = [d for d in deltas if d < 0]
+    backward_samples = tuple(
+        (idx + 1, round(delta * ticks_to_ms, 2))
+        for idx, delta in enumerate(deltas)
+        if delta < 0
+    )[:5]
     positive_deltas = [d for d in deltas if d >= 0]
     worst_backward_ms = abs(min(backward_deltas)) * ticks_to_ms if backward_deltas else 0.0
     max_gap_ms = max(positive_deltas, default=0) * ticks_to_ms
@@ -99,6 +105,7 @@ def analyze_pts_series(stream: str, raw_pts: list[int], timebase_hz: int = TICKS
         max_gap_ms=max_gap_ms,
         backward_jumps=len(backward_deltas),
         worst_backward_ms=worst_backward_ms,
+        backward_samples=backward_samples,
     )
 
 
@@ -152,12 +159,16 @@ def parse_transition_events(log_lines: list[str]) -> dict[str, TransitionReport]
 
 def _print_stream_report(report: StreamContinuity, ok: bool) -> None:
     status = "OK" if ok else "FAIL"
+    detail = ""
+    if report.backward_samples:
+        sample_str = ", ".join(f"pkt#{idx}:{delta:+.2f}ms" for idx, delta in report.backward_samples)
+        detail = f" jumps=[{sample_str}]"
     print(
         f"[{status}] {report.stream}: packets={report.packet_count} "
         f"duration={report.duration_ms / 1000.0:.2f}s "
         f"max_gap={report.max_gap_ms:.1f}ms "
         f"backward_jumps={report.backward_jumps} "
-        f"(worst={report.worst_backward_ms:.2f}ms)"
+        f"(worst={report.worst_backward_ms:.2f}ms){detail}"
     )
 
 
