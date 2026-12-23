@@ -24,8 +24,10 @@ use crate::encoder;
 use crate::mixer::TrackMixer;
 use crate::timeline::{FrameLock, Stamp};
 
-/// Time budget for demux + decode on top of the SRT latency.
-const INGEST_PROCESSING_MS: u64 = 300;
+/// How long after its timestamp a frame may still arrive: demux plus four frames of decoder
+/// delay at 1080i. The SRT window is not part of it, because srtsrc stamps packets as they leave
+/// that window (measured: arrival minus timestamp is the same at 120 and 600 ms).
+const INGEST_PROCESSING_MS: u64 = 150;
 /// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
 const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
@@ -257,8 +259,7 @@ impl ProgramPipeline {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("program");
         clock.attach(&pipeline);
-        let latency_ms = u64::from(cfg.input.latency_ms) + INGEST_PROCESSING_MS;
-        let latency_ns = (latency_ms * 1_000_000) as i64;
+        let latency_ns = (INGEST_PROCESSING_MS * 1_000_000) as i64;
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
