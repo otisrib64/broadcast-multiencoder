@@ -2,31 +2,32 @@
 
 Status legend: ⬜ not started · 🟨 in progress · ✅ proven (with evidence) · ⏸ blocked on hardware
 
-### Phase 1 (current scope: stereo, without "Be Right Back" slate)
+### Operational Milestone (updated 2026-12-23)
+
+Target baseline: **4 simultaneous independent encoders** (1 container/program), **8 discrete audio channels/program** (expandable to 16–64), **1080i and 1080p** without mandatory conversions, **independent configurable A/V delays**, **CBR** distinguishing video vs. transport bitrate, **OBS quality parity**, **SRT + RTMP** with auto-reconnect and isolation. Reference hardware: **Ubuntu Server 26.04 LTS** on a **Proxmox VM** with **RTX 4070 Ti 12 GB (Ada Lovelace)** GPU passthrough and **Blackmagic DeckLink Duo 2** (future expansion: **Blackwell** + **DeckLink Quad 2**). HDR, 4K, and ST 2110 are preserved architecturally but deprioritized.
 
 | # | Stage | Where | Status | Acceptance criteria |
 |---|---|---|---|---|
-| 1 | Environment inspection, repo setup, documentation skeleton | Mac | ✅ | Private repo created; no secrets; README reflects current status |
-| 2 | Research + ADR 0001 | Mac | ✅ (GStreamer retained; see ADR addenda) | ADR backed by evidence; every claim tagged P/E/O |
-| 3 | Synthetic 1080p/1080i59.94 source + identifiable tones → file | Mac | ✅ CPU | `ffprobe` confirms cadence, `field_order`, color; analyzer passes |
+| 1 | Environment inspection, repo setup, documentation skeleton | Mac | ✅ | Repo created; no secrets; dual-licensed `Apache-2.0 OR MIT`; Zero-GPL gates active |
+| 2 | Research + ADR 0001 (+ Ada vs. Blackwell & DeckLink analysis) | Mac | ✅ (GStreamer + Rust accepted; hardware gates open) | ADR backed by evidence; every claim tagged `[P]`/`[E]`/`[O]` |
+| 3 | Synthetic 1080p/1080i59.94 source + 16 identifiable tones → file | CI / Mac | ✅ CPU | `ffprobe` confirms cadence, `field_order`, color; 16ch FFT analyzer passes |
 | 4 | SRT input → output, with A/V sync | Mac | ✅ CPU (1080p 3/3, 1080i 2/2) | Sync < 1 frame; nominal cadence accurate in both p and i |
-| 5 | Single encode (video + stereo) shared across N destinations (2 RTMP via MediaMTX + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | All 3 destinations receive identical content; single video encode and single audio encode |
+| 5 | Single encode (video + stereo) shared across N destinations (2 RTMP + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | All 3 destinations receive 100% identical video packets; single encode |
 | 6 | **Isolated destinations**: dedicated pipeline per destination + exponential-backoff reconnection | Mac | ✅ CPU (1080p 2/2, 1080i 1/1) | Dropping/throttling 1 destination causes zero drops on others; failed destination auto-recovers on next keyframe |
-| 7 | **Input keep-alive**: input drops → output continues (last frame/black + silence); input returns → continuous timestamps | CI (CPU) | ✅ CPU (5 s CI + 15 s periodic) | `fallbackswitch` + `audiomixer` keeps output alive across outages; zero backward PTS jumps and exact nominal cadence on video and audio |
-| 8 | Two programs running concurrently in separate containers | Mac (CPU) | ⬜ | 1 h with zero drops; restarting one does not affect the other |
-| 9 | Control service, API (Companion), minimal Web UI | CI / Mac | 🟨 (`bme-control` API/WS/Prometheus ready; Web UI pending) | Multiple browsers stay in sync; stream keys are never returned by the API |
-| 10 | NVENC + benchmarks + VMAF vs. OBS; 24-hour soak test; `v1.0.0` | GPU Host | ⏸ | Measured numbers; 24 h with zero drops or memory leaks |
+| 7 | **Input keep-alive**: input drops → output continues (black + silence); input returns → continuous timestamps | CI (CPU) | ✅ CPU (5 s CI + 15 s periodic) | `fallbackswitch` + `audiomixer` keeps output alive across outages; zero backward PTS jumps and exact nominal cadence on video and audio |
+| 8 | **Rust engine ↔ GStreamer runtime wiring + 4 concurrent isolated containers** (delays, 8ch audio, CBR video/transport split) | CI / Linux | 🟨 (`bme-core` config/delay/CBR & `bme-control` API/telemetry done; live GStreamer wiring pending) | `bme-engine` runs real GStreamer pipeline controlled by `bme-control`; 4 containers run concurrently and restart independently |
+| 9 | Control service (`bme-control`), Companion API, Prometheus, minimal Web UI | CI / Mac | 🟨 (REST/WS/Prometheus/delay/telemetry API proven in 9 tests; Web UI pending) | Multiple clients stay in sync; stream keys are never returned by the API |
+| 10 | **Hardware qualification (Proxmox VM + RTX 4070 Ti + DeckLink Duo 2)**: E1 (4×/8× NVENC + interlace probe), E2 (CUDA/VUI), E3 (DeckLink + 27 h soak), E4 (CBR VMAF/PSNR vs. OBS); `v1.0.0` | GPU Host | ⏸ blocked on hardware | Measured numbers; 24–27 h with zero drops/leaks; empirical Ada 1080i decision + OBS quality parity |
 
-`v0.1.0` (pre-release) ships once Stages 3–6 are ✅ on CPU.
-
-### Phase 2 (targets, not started)
+### Preserved Expansion Targets (Architecture Ready, Deprioritized for Initial Milestone)
 
 | Target | Existing foundation |
 |---|---|
-| 16 discrete channels + per-destination mixing (`audiomixmatrix`) | Channel analyzer, PID-to-channel map, matrix via PyGObject (proven in Stages 3–4) |
-| "Be Right Back" slate (`fallbackswitch`, compiled into image) | `docs/contingency.md`; Phase 1 keep-alive occupies the exact same pipeline point |
-| SDI DeckLink (16 channels), NDI, OMT | `docs/research/inputs.md` |
-| Panel preview | `docs/architecture.md` (Future section) |
+| 16–64 discrete channels per program | `AudioBusSpec` (up to 64ch), `poc/tools/analyze_channels.py`, `audiomixmatrix` proven in Stages 3–4 |
+| 8+ simultaneous programs (DeckLink Quad 2 / multi-GPU) | 1-container-per-program Compose template + central `bme-control` |
+| Blackwell native 4:2:2 + H.264 interlaced NVENC | `VideoProfile.chroma` (`yuv422`) + `VideoProfile.interlaced` (`preserve`) in `bme-core`; `docs/research/ada-vs-blackwell-decklink.md` |
+| HDR (`BT.2100 HLG/PQ`), 4K, eRTMP, ST 2110, NDI, OMT | `ColorSpace`, `DestinationProtocol::Ertmp`, `InputType::St2110`/`Ndi` already modeled in `bme-core`; `bench/e2_hdr_color_vui.sh` |
+| Custom "Be Right Back" slate & panel preview | `docs/contingency.md`, `docs/architecture.md`; Stage 7 `fallbackswitch` occupies the exact same pipeline point |
 
 ## Test signals
 
