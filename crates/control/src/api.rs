@@ -4,7 +4,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use bme_core::AudioGainMatrix;
+use bme_core::{AudioGainMatrix, DelayConfig, ProgramTelemetryReport};
 use serde_json::json;
 
 use crate::metrics::render_prometheus;
@@ -16,10 +16,20 @@ fn map_error(err: ControlError) -> Response {
         ControlError::ProgramNotFound(_) | ControlError::DestinationNotFound { .. } => {
             StatusCode::NOT_FOUND
         }
-        ControlError::InvalidChannel { .. } => StatusCode::BAD_REQUEST,
+        ControlError::InvalidChannel { .. } | ControlError::InvalidDelay { .. } => {
+            StatusCode::BAD_REQUEST
+        }
     };
     let body = json!({ "error": bme_core::redact_secrets(&err.to_string()) });
     (status, Json(body)).into_response()
+}
+
+async fn healthz(State(store): State<ControlStore>) -> impl IntoResponse {
+    let programs = store.list_programs();
+    Json(json!({
+        "status": "ok",
+        "programs": programs.len(),
+    }))
 }
 
 async fn list_programs(State(store): State<ControlStore>) -> impl IntoResponse {
@@ -53,6 +63,28 @@ async fn set_contingency(
     Json(cmd): Json<ContingencyCommand>,
 ) -> Response {
     match store.set_contingency(&id, cmd.mode) {
+        Ok(program) => Json(program).into_response(),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn patch_delays(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    Json(delays): Json<DelayConfig>,
+) -> Response {
+    match store.set_delays(&id, delays) {
+        Ok(program) => Json(program).into_response(),
+        Err(err) => map_error(err),
+    }
+}
+
+async fn ingest_telemetry(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    Json(report): Json<ProgramTelemetryReport>,
+) -> Response {
+    match store.apply_telemetry(&id, report) {
         Ok(program) => Json(program).into_response(),
         Err(err) => map_error(err),
     }
@@ -116,14 +148,16 @@ async fn stream_events(mut socket: WebSocket, store: ControlStore) {
     }
 }
 
-/// Builds the Companion & Web UI HTTP/WebSocket router.
+/// Builds the Companion, Web UI, and engine-telemetry HTTP/WebSocket router.
 pub fn build_router(store: ControlStore) -> Router {
     Router::new()
+        .route("/healthz", get(healthz))
         .route("/api/v1/programs", get(list_programs))
         .route("/api/v1/programs/{id}", get(get_program))
         .route("/api/v1/programs/{id}/start", post(start_program))
         .route("/api/v1/programs/{id}/stop", post(stop_program))
         .route("/api/v1/programs/{id}/contingency", post(set_contingency))
+        .route("/api/v1/programs/{id}/delays", patch(patch_delays))
         .route(
             "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
             post(destination_action),
@@ -131,6 +165,10 @@ pub fn build_router(store: ControlStore) -> Router {
         .route(
             "/api/v1/programs/{id}/audio/matrix",
             patch(patch_audio_matrix),
+        )
+        .route(
+            "/api/v1/internal/programs/{id}/telemetry",
+            post(ingest_telemetry),
         )
         .route("/api/v1/events", get(ws_events))
         .route("/metrics", get(prometheus_metrics))
