@@ -73,6 +73,59 @@ impl Contingency {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Medium {
+    Video,
+    Audio,
+}
+
+/// Makes picture and sound change over at the same media time.
+///
+/// The video and audio mixers run ahead of the clock by different amounts, which depend on how
+/// early the sender delivers each medium. Switching both "now" would cut them apart.
+pub struct AirSwitch {
+    before: OnAir,
+    after: OnAir,
+    at_ns: i64,
+    video_ns: i64,
+    audio_ns: i64,
+}
+
+impl AirSwitch {
+    pub fn new(on_air: OnAir) -> Self {
+        Self {
+            before: on_air,
+            after: on_air,
+            at_ns: 0,
+            video_ns: 0,
+            audio_ns: 0,
+        }
+    }
+
+    /// Schedules the change for the first instant that neither mixer has produced yet.
+    pub fn request(&mut self, on_air: OnAir) {
+        if on_air == self.after {
+            return;
+        }
+        self.before = self.after;
+        self.after = on_air;
+        self.at_ns = self.video_ns.max(self.audio_ns) + 1;
+    }
+
+    /// Records that a mixer is about to produce `position_ns` and returns what it must show.
+    pub fn advance(&mut self, medium: Medium, position_ns: i64) -> OnAir {
+        match medium {
+            Medium::Video => self.video_ns = position_ns,
+            Medium::Audio => self.audio_ns = position_ns,
+        }
+        if position_ns < self.at_ns {
+            self.before
+        } else {
+            self.after
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +191,28 @@ mod tests {
         assert_eq!(m.tick(4000, Some(4000)), OnAir::Slate);
         m.set_mode(ContingencyMode::Auto);
         assert_eq!(m.tick(4020, Some(4020)), OnAir::Live);
+    }
+
+    #[test]
+    fn switches_picture_and_sound_at_the_same_media_time() {
+        let mut switch = AirSwitch::new(OnAir::Slate);
+        switch.advance(Medium::Video, 1_000);
+        switch.advance(Medium::Audio, 1_170);
+        switch.request(OnAir::Live);
+
+        assert_eq!(switch.advance(Medium::Video, 1_100), OnAir::Slate);
+        assert_eq!(switch.advance(Medium::Audio, 1_191), OnAir::Live);
+        assert_eq!(switch.advance(Medium::Video, 1_170), OnAir::Slate);
+        assert_eq!(switch.advance(Medium::Video, 1_187), OnAir::Live);
+    }
+
+    #[test]
+    fn repeated_requests_do_not_postpone_the_switch() {
+        let mut switch = AirSwitch::new(OnAir::Live);
+        switch.advance(Medium::Video, 1_000);
+        switch.request(OnAir::Slate);
+        switch.advance(Medium::Audio, 2_000);
+        switch.request(OnAir::Slate);
+        assert_eq!(switch.advance(Medium::Video, 1_017), OnAir::Slate);
     }
 }

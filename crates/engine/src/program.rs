@@ -19,7 +19,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
 use crate::clock::{running_time_ns, ProgramClock};
-use crate::contingency::OnAir;
+use crate::contingency::{AirSwitch, Medium, OnAir};
 use crate::encoder;
 use crate::mixer::TrackMixer;
 use crate::timeline::{FrameLock, Stamp};
@@ -133,8 +133,7 @@ pub fn read_f32(buffer: &gst::BufferRef) -> Option<Vec<f32>> {
 pub struct ProgramPipeline {
     pipeline: gst::Pipeline,
     pub feed: Arc<ProgramFeed>,
-    live_video_pad: gst::Pad,
-    live_audio_pads: Vec<gst::Pad>,
+    air_switch: Arc<Mutex<AirSwitch>>,
     video_sinks: Vec<gst_app::AppSink>,
     tracks: Arc<Vec<TrackChain>>,
     clipped_samples: Arc<AtomicU64>,
@@ -295,6 +294,9 @@ impl ProgramPipeline {
             .max();
         let (live_audio, live_audio_pads, bus_sink) =
             build_audio_bus(&pipeline, channels, input_tracks.unwrap_or(0), latency_ns)?;
+        let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
+        follow_switch(&[live_video_pad], Medium::Video, &air_switch);
+        follow_switch(&live_audio_pads, Medium::Audio, &air_switch);
         mix_bus_into_tracks(&bus_sink, channels, tracks.clone(), clipped_samples.clone());
 
         let feed = Arc::new(ProgramFeed {
@@ -305,19 +307,16 @@ impl ProgramPipeline {
             late_frames: AtomicU64::new(0),
             frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
         });
-        let program = Self {
+        Ok(Self {
             pipeline,
             feed,
-            live_video_pad,
-            live_audio_pads,
+            air_switch,
             video_sinks,
             tracks,
             clipped_samples,
             last_keyframe_request_ms: AtomicU64::new(0),
             clock,
-        };
-        program.set_on_air(OnAir::Slate);
-        Ok(program)
+        })
     }
 
     pub fn play(&self) -> Result<()> {
@@ -342,12 +341,7 @@ impl ProgramPipeline {
     }
 
     pub fn set_on_air(&self, on_air: OnAir) {
-        let is_live = on_air == OnAir::Live;
-        self.live_video_pad
-            .set_property("alpha", if is_live { 1.0f64 } else { 0.0 });
-        for pad in &self.live_audio_pads {
-            pad.set_property("mute", !is_live);
-        }
+        lock(&self.air_switch).request(on_air);
     }
 
     /// Asks every encoder for an IDR. Rate limited: simultaneous reconnects must not break CBR.
@@ -525,6 +519,38 @@ fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
         stamp: Stamp { pts, dts },
         is_keyframe,
     })
+}
+
+/// Applies the switch to a mixer's live pads right before each output block is mixed.
+fn follow_switch(live_pads: &[gst::Pad], medium: Medium, air_switch: &Arc<Mutex<AirSwitch>>) {
+    let show = move |pads: &[gst::Pad], on_air: OnAir| {
+        let is_live = on_air == OnAir::Live;
+        for pad in pads {
+            match medium {
+                Medium::Video => pad.set_property("alpha", if is_live { 1.0f64 } else { 0.0 }),
+                Medium::Audio => pad.set_property("mute", !is_live),
+            }
+        }
+    };
+    let Some(mixer) = live_pads.first().and_then(|pad| pad.parent_element()) else {
+        return;
+    };
+    show(live_pads, OnAir::Slate);
+    mixer.set_property("emit-signals", true);
+    let pads: Vec<_> = live_pads.iter().map(|pad| pad.downgrade()).collect();
+    let air_switch = air_switch.clone();
+    let shown = Mutex::new(OnAir::Slate);
+    mixer.connect("samples-selected", false, move |args| {
+        let position_ns = i64::try_from(args.get(2)?.get::<u64>().ok()?).ok()?;
+        let wanted = lock(&air_switch).advance(medium, position_ns);
+        let mut shown = lock(&shown);
+        if *shown != wanted {
+            let pads: Vec<_> = pads.iter().filter_map(|pad| pad.upgrade()).collect();
+            show(&pads, wanted);
+            *shown = wanted;
+        }
+        None
+    });
 }
 
 fn build_audio_bus(
