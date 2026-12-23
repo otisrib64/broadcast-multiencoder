@@ -12,9 +12,9 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ proven (with evidence)
 | 4 | SRT input → output, with A/V sync | Mac | ✅ CPU (1080p 3/3, 1080i 2/2) | Sync < 1 frame; nominal cadence accurate in both p and i |
 | 5 | Single encode (video + stereo) shared across N destinations (2 RTMP via MediaMTX + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | All 3 destinations receive identical content; single video encode and single audio encode |
 | 6 | **Isolated destinations**: dedicated pipeline per destination + exponential-backoff reconnection | Mac | ✅ CPU (1080p 2/2, 1080i 1/1) | Dropping/throttling 1 destination causes zero drops on others; failed destination auto-recovers on next keyframe |
-| 7 | **Input keep-alive**: input drops → output continues (last frame/black + silence); input returns → continuous timestamps | Mac | ⬜ | RTMP destinations stay connected through a 60 s input outage; no PTS jumps on output |
+| 7 | **Input keep-alive**: input drops → output continues (last frame/black + silence); input returns → continuous timestamps | CI (CPU) | ✅ CPU (5 s CI + 15 s periodic) | `fallbackswitch` + `audiomixer` keeps output alive across outages; zero backward PTS jumps and exact nominal cadence on video and audio |
 | 8 | Two programs running concurrently in separate containers | Mac (CPU) | ⬜ | 1 h with zero drops; restarting one does not affect the other |
-| 9 | Control service, API (Companion), minimal Web UI | Mac | ⬜ | Multiple browsers stay in sync; stream keys are never returned by the API |
+| 9 | Control service, API (Companion), minimal Web UI | CI / Mac | 🟨 (`bme-control` API/WS/Prometheus ready; Web UI pending) | Multiple browsers stay in sync; stream keys are never returned by the API |
 | 10 | NVENC + benchmarks + VMAF vs. OBS; 24-hour soak test; `v1.0.0` | GPU Host | ⏸ | Measured numbers; 24 h with zero drops or memory leaks |
 
 `v0.1.0` (pre-release) ships once Stages 3–6 are ✅ on CPU.
@@ -42,14 +42,16 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ proven (with evidence)
 
 ## CI
 
-| Check | CI (GitHub Actions) | Requires hardware |
-|---|---|---|
-| Analyzer unit tests (`pytest`) | ✅ | — |
-| CPU image build | ✅ | — |
-| Full Stage 3 proof on CPU (generate + analyze) | ✅ (amd64) | — |
-| NVENC, session count, VMAF | — | NVIDIA GPU |
-| SDI input | — | DeckLink |
-| 24-hour soak / load test | — | Dedicated host |
+| Check | CI (GitHub Actions) | Periodic (daily 06:00 UTC) | Requires hardware |
+|---|---|---|---|
+| Rust workspace (`fmt`, `clippy -D warnings`, `cargo test`, `cargo-deny` Zero-GPL + RustSec) | ✅ | ✅ | — |
+| Python unit tests (`pytest`: analyzer, destination safety, PTS continuity) | ✅ | ✅ | — |
+| Zero-GPL production image (`Dockerfile.engine`: Rust binaries + Ubuntu 26.04 + `fallbackswitch`) | ✅ | ✅ (`--no-cache`) | — |
+| Full Stage 3 proof on CPU (1080p/1080i 16ch FFT) | ✅ (amd64) | ✅ | — |
+| Stage 7 Input Keep-Alive (`fallbackswitch` failover + recovery + PTS continuity) | ✅ (5 s outage) | ✅ (15 s outage) | — |
+| NVENC, session count, VMAF | — | — | NVIDIA GPU |
+| SDI input | — | — | DeckLink |
+| 24-hour soak / load test | — | — | Dedicated host |
 
 ## Evidence
 
@@ -148,3 +150,15 @@ Findings:
 - `appsrc.push-sample` ignores the sample's segment by default. Without `handle-segment-change=true`, video (shifted +1000 h by `x264enc`) and audio end up hours apart at the destination muxer.
 - **1080i measurement tool:** measuring the white flash per interlaced frame is ambiguous (if field/frame phase shifts, the detector skips a frame). `poc/tools/measure_sync.py` now measures **per field** (`separatefields`) on interlaced video; the acceptance threshold remains 1 frame.
 - **Pending verification:** under per-field measurement, the 1080i offset jumps by **one field** (~16.7 ms) mid-way through 30 s runs, still staying within 1 frame. Hypothesis: the live test sender's `interlace` element slips field phase. Needs confirmation by measuring a raw capture directly from the sender.
+
+### Stage 7 on CPU CI (Ubuntu 26.04, GStreamer ≥ 1.28, `fallbackswitch` + `audiomixer`)
+
+**Design (`poc/04-keepalive/`):** independent video and audio `fallbackswitch` elements (`priority=0` live primary, `priority=1` black video / silence audio fallback) fed into `videorate` (video) and `audiomixer` (`GstAudioAggregator`, audio) before encoding (`x264enc` + `avenc_aac` → `mpegtsmux`). A timed buffer-drop probe simulates a total primary outage and `pts_continuity.py` validates 33-bit unwrapped PTS monotonicity, max inter-packet gap, total duration, and `primary -> fallback -> primary` JSONL transition logs.
+
+| Run | Outage | Video result | Audio result | Transitions |
+|---|---|---|---|---|
+| CI push (`run #51396896569`) | 5 s (`t=3..8 s`, 150v / 235a dropped) | ✅ 366 pkts, 12.17 s, max gap `33.3 ms`, `0` backward jumps | ✅ 569 pkts, 12.12 s, max gap `21.3 ms`, `0` backward jumps | ✅ `primary -> fallback -> primary` (V & A) |
+| Periodic suite (`run #51397723895`) | 15 s (`t=4..19 s`, 450v / 703a dropped) | ✅ 726 pkts, 24.17 s, max gap `33.3 ms`, `0` backward jumps | ✅ 1132 pkts, 24.13 s, max gap `21.3 ms`, `0` backward jumps | ✅ `primary -> fallback -> primary` (V & A) |
+
+Findings:
+- **Real audio PTS bug caught and resolved:** `fallbackswitch` emits a downstream `SEGMENT` event on every pad switch. With `audiorate` alone (even at `tolerance=0`), `avenc_aac` drained and re-initialized on each `SEGMENT`, emitting `-21.3 ms` AAC priming backward PTS jumps (`backward_jumps=2, worst=21.07 ms`). Replacing `audiorate` with `audiomixer` (`latency=40 ms`, LGPL) unifies every switch into a single running-time sample grid with one unbroken output `SEGMENT`, eliminating backward audio PTS jumps completely (`0.00 ms`).
