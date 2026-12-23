@@ -1,9 +1,19 @@
 # QA, CI, and CPU bench image only.
-# DO NOT REDISTRIBUTE FOR PRODUCTION: includes gstreamer1.0-plugins-ugly (x264enc, GPL) and ffmpeg.
+# DO NOT REDISTRIBUTE: includes GPL test tools (x264enc from plugins-ugly, ffmpeg).
+#
+# Takes the engine binary from the production image, so both run the same build:
+#   docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
+#   docker build -f docker/Dockerfile.qa --build-arg ENGINE_IMAGE=broadcast-multiencoder:engine .
+ARG ENGINE_IMAGE=broadcast-multiencoder:engine
+FROM ${ENGINE_IMAGE} AS engine
+
 FROM ubuntu:26.04
 
 ARG GIT_REVISION=unknown
 ARG VERSION=0.2.0-dev
+ARG MEDIAMTX_VERSION=1.23.0
+ARG MEDIAMTX_SHA256_AMD64=cd82c51ba450f2a495a54e3a2780c63cfe06fc2686ef453171b71759f1c30bbc
+ARG MEDIAMTX_SHA256_ARM64=012019f4a4b63f3b6a0fded157ec849b0731e16a650e074ce0111f6769dbb8ef
 
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
@@ -12,12 +22,15 @@ LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-mu
       org.opencontainers.image.description="QA and CPU CI image only (contains GPL test tools)"
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    GST_REGISTRY=/tmp/gst-registry.bin
+    GST_REGISTRY=/tmp/gst-registry.bin \
+    PYTHONDONTWRITEBYTECODE=1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         ffmpeg \
+        gir1.2-gst-plugins-base-1.0 \
         gir1.2-gstreamer-1.0 \
         gstreamer1.0-fallbackswitch \
         gstreamer1.0-libav \
@@ -39,6 +52,21 @@ RUN apt-get update \
     && python3 --version \
     && rm -f "${GST_REGISTRY}"
 
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) sha="$MEDIAMTX_SHA256_AMD64" ;; \
+      arm64) sha="$MEDIAMTX_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --max-time 120 --retry 3 -o /tmp/mediamtx.tar.gz \
+      "https://github.com/bluenviron/mediamtx/releases/download/v${MEDIAMTX_VERSION}/mediamtx_v${MEDIAMTX_VERSION}_linux_${arch}.tar.gz"; \
+    echo "$sha  /tmp/mediamtx.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/mediamtx.tar.gz -C /usr/local/bin mediamtx; \
+    rm /tmp/mediamtx.tar.gz
+
+COPY --from=engine /usr/local/bin/bme-engine /usr/local/bin/bme-engine
+
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app \
     && install -d --owner app --group app /app
@@ -46,5 +74,6 @@ RUN groupadd --gid 10001 app \
 WORKDIR /app
 COPY --chown=app:app poc/ ./poc/
 COPY --chown=app:app bench/ ./bench/
+COPY --chown=app:app tests/ ./tests/
 
 USER app

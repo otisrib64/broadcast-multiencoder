@@ -1,0 +1,55 @@
+package	license
+broadcast-multiencoder	Apache-2.0 OR MIT
+ffmpeg-lgpl	LGPL-2.1-or-later
+glib-networking	LGPL-2.1-or-later
+gstreamer1.0-libav	LGPL-2.0-or-later
+gstreamer1.0-plugins-bad	LGPL-2.0-or-later
+gstreamer1.0-plugins-base	LGPL-2.0-or-later
+gstreamer1.0-plugins-good	LGPL-2.0-or-later
+gstreamer1.0-tools	LGPL-2.0-or-later
+libatomic1	GPL-3.0-or-later WITH GCC-exception-3.1
+libblkid1	LGPL-2.1-or-later
+libc6	LGPL-2.1-or-later
+libdrm2	MIT
+libegl1	MIT
+libexpat1	MIT
+libffi8	MIT
+libgbm1	MIT
+libgcc-s1	GPL-3.0-or-later WITH GCC-exception-3.1
+libgl1	MIT
+libglib2.0-0t64	LGPL-2.1-or-later
+libglvnd0	MIT
+libglx0	MIT
+libgmp10	LGPL-3.0-or-later OR GPL-2.0-or-later
+libgnutls30t64	LGPL-2.1-or-later
+libgstreamer-gl1.0-0	LGPL-2.0-or-later
+libgstreamer-plugins-bad1.0-0	LGPL-2.0-or-later
+libgstreamer-plugins-base1.0-0	LGPL-2.0-or-later
+libgstreamer-plugins-extra1.0-0	LGPL-2.0-or-later
+libgstreamer1.0-0	LGPL-2.0-or-later
+libgudev-1.0-0	LGPL-2.0-or-later
+libhogweed6t64	LGPL-3.0-or-later OR GPL-2.0-or-later
+libidn2-0	LGPL-3.0-or-later OR GPL-2.0-or-later
+libmount1	LGPL-2.1-or-later
+libmpg123-0t64	LGPL-2.1-only
+libnettle8t64	LGPL-3.0-or-later OR GPL-2.0-or-later
+libopenh264-8	BSD-2-Clause
+liborc-0.4-0t64	BSD-3-Clause
+libp11-kit0	BSD-3-Clause
+libpcre2-8-0	BSD-3-Clause
+libpng16-16t64	libpng-2.0
+libselinux1	LicenseRef-public-domain
+libsrt1.5-gnutls	MPL-2.0
+libstdc++6	GPL-3.0-or-later WITH GCC-exception-3.1
+libtasn1-6	LGPL-2.1-or-later
+libudev1	LGPL-2.1-or-later
+libunistring5	LGPL-3.0-or-later OR GPL-2.0-or-later
+libwayland-client0	MIT
+libwayland-cursor0	MIT
+libwayland-egl1	MIT
+libx11-6	MIT
+libx11-xcb1	MIT
+libxau6	MIT
+libxcb1	MIT
+libxdmcp6	MIT
+zlib1g	Zlib
