@@ -42,6 +42,7 @@ flowchart LR
 |---|---|---|
 | Ingest | `ingest.rs`, `psi.rs` | Connection lifetime, PID order from the PMT, decode |
 | Program | `program.rs`, `encoder.rs`, `mixer.rs` | Compositing, encoders, audio matrix |
+| Audio clock servo | `servo.rs` | Resamples decoded audio to stay on its timestamps (pure, unit tested) |
 | Timeline | `timeline.rs` | Frame lock, retiming, GOP-aware gate (pure, unit tested) |
 | Contingency | `contingency.rs` | What is on air (pure, unit tested) |
 | Fan-out | `fanout.rs` | Delay line and delivery |
@@ -50,6 +51,7 @@ flowchart LR
 ## Clock, sync, and latency
 
 - All pipelines share one clock and base time, so a timestamp means the same instant everywhere.
+- Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`servo.rs`).
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
 - A frame may arrive up to **150 ms** after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
 - The SRT window is not added to that budget: `srtsrc` stamps packets as they leave the window.

@@ -23,7 +23,7 @@ Updated 2026-12-23.
 | **Ubuntu media packages pull GPL code into the engine** (`libavcodec` with `--enable-gpl`, `libgstx265.so`) | Certain | High | **Fixed & enforced in CI:** allowlist, LGPL FFmpeg build, and `docker/zero-gpl-gate.sh` |
 | **Docker `systemd` cgroup driver revokes GPU devices** on `systemctl daemon-reload` (`nvidia-container-toolkit#48`) | High on default Ubuntu | High | Enforce Docker `cgroupfs` in `bench/host_preflight.sh` and `docker/compose.example.yml` |
 | **Destination failure disrupts the program** | Low | High | **Mitigated & tested:** one pipeline per destination behind a GOP-aware gate; killed and frozen servers in `tests/e2e` |
-| **Audio drift between sender and engine clocks** | High in long events | Medium | **Open:** video slips single frames cleanly, but `audiomixer` resyncs after about 40 ms of drift, which clicks (every 13 min at 50 ppm). Roadmap step 3 |
+| **Audio drift between sender and engine clocks** | High in long events | Medium | **Mitigated:** the audio servo resamples to follow the timestamps (unit tests, ±100 ppm). To be confirmed with a real drifting sender in the soak |
 | **Proprietary SDK licenses (NVIDIA, DeckLink, NDI)** prohibit bundling | Certain | Low | **Enforced:** bind-mount `:ro` from host / NVIDIA Container Toolkit; never bundled in `Dockerfile.engine` |
 
 ## Known limitations (by design or current milestone)

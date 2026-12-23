@@ -37,7 +37,7 @@ In order. Each step has a condition to move on.
 |---|---|---|---|
 | 1 | **NVENC on the lab GPU**: one engine, then four | Access to the Proxmox GPU | E2E passes with `encoder: nvenc`; sessions, VRAM, and latency recorded (`bench/e1`) |
 | 2 | **1080i decision on Ada**: deinterlace, or change GPU | Step 1 | `--probe-interlaced` result recorded and an ADR written |
-| 3 | **Clock drift compensation for audio** (resample instead of resync) | — | One hour with a sender 100 ppm off and no audible click |
+| 3 | **Clock drift with a real sender** (the servo is proven in unit tests) | A sender on another machine | One hour with a sender about 100 ppm off: no click, sync unchanged |
 | 4 | **24–27 h soak** with input and destination failures | Steps 1 and 3 | No growth in RSS or descriptors, no unexplained drop (`bench/e3`) |
 | 5 | **Impaired network**: loss, jitter, and reordering on SRT | Linux `netem` | Limits documented per latency window |
 | 6 | **Picture quality vs. OBS** | Step 1 | VMAF/PSNR recorded (`bench/e4`) |
