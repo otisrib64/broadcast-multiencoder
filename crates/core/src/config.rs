@@ -4,10 +4,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::delay::{validate_delays, DelayConfig};
 use crate::error::CoreError;
 
 const SUPPORTED_CONFIG_VERSION: u32 = 1;
 const MAX_DISCRETE_CHANNELS: u16 = 64;
+const MIN_VBV_BUFFER_MS: u32 = 100;
+const MAX_VBV_BUFFER_MS: u32 = 10_000;
+const DEFAULT_STEREO_AUDIO_KBPS: u32 = 192;
 const BACKOFF_JITTER: f64 = 0.2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,6 +21,8 @@ pub struct ProgramConfig {
     pub input: InputConfig,
     #[serde(default)]
     pub channels: BTreeMap<u16, String>,
+    #[serde(default)]
+    pub delays: DelayConfig,
     pub contingency: ContingencyConfig,
     pub video_profiles: BTreeMap<String, VideoProfile>,
     pub destinations: Vec<DestinationConfig>,
@@ -138,6 +144,23 @@ pub enum InterlacePolicy {
     Deinterlace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateControlMode {
+    Cbr,
+    Vbr,
+    Cqp,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaSubsampling {
+    #[default]
+    Yuv420,
+    Yuv422,
+    Yuv444,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoProfile {
     pub codec: VideoCodec,
@@ -145,8 +168,12 @@ pub struct VideoProfile {
     pub resolution: String,
     pub fps: String,
     pub interlaced: InterlacePolicy,
-    pub rate_control: String,
+    #[serde(default)]
+    pub chroma: ChromaSubsampling,
+    pub rate_control: RateControlMode,
     pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub vbv_buffer_ms: Option<u32>,
     pub gop_frames: u32,
     pub preset: String,
     pub tune: String,
@@ -166,6 +193,16 @@ pub enum DestinationProtocol {
     Srt,
 }
 
+impl DestinationProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rtmp => "rtmp",
+            Self::Ertmp => "ertmp",
+            Self::Srt => "srt",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DestinationConfig {
     pub id: String,
@@ -178,6 +215,8 @@ pub struct DestinationConfig {
     pub video_profile: String,
     #[serde(default)]
     pub audio_format: Option<String>,
+    #[serde(default)]
+    pub transport_bitrate_kbps: Option<u32>,
     #[serde(default)]
     pub tracks: Vec<AudioTrackMix>,
     #[serde(default)]
@@ -249,6 +288,13 @@ fn validate_channel(channel: u16) -> Result<(), CoreError> {
     })
 }
 
+fn min_transport_bitrate_kbps(video_kbps: u32, audio_kbps: u32) -> u32 {
+    let elementary = u64::from(video_kbps) + u64::from(audio_kbps);
+    // Reserve at least 5% MPEG-TS packetization, PAT/PMT/PCR, and null-packet CBR headroom.
+    let required = (elementary.saturating_mul(105)).div_ceil(100);
+    u32::try_from(required).unwrap_or(u32::MAX)
+}
+
 impl ProgramConfig {
     /// Parses and validates a program YAML string at the boundary (parse, don't validate).
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
@@ -268,6 +314,34 @@ impl ProgramConfig {
         Self::from_yaml_str(&raw)
     }
 
+    /// Highest declared discrete audio channel index (minimum 2; expands up to 64).
+    pub fn declared_channel_count(&self) -> u16 {
+        let max_named = self.channels.keys().copied().max().unwrap_or(0);
+        let max_mapped = self
+            .input
+            .audio_map
+            .iter()
+            .map(|entry| entry.to)
+            .max()
+            .unwrap_or(0);
+        max_named.max(max_mapped).max(2)
+    }
+
+    /// Total elementary audio bitrate (kbps) carried by a destination.
+    pub fn destination_audio_bitrate_kbps(&self, dest: &DestinationConfig) -> u32 {
+        if !dest.tracks.is_empty() {
+            return dest
+                .tracks
+                .iter()
+                .fold(0u32, |acc, t| acc.saturating_add(t.bitrate_kbps));
+        }
+        match dest.audio_format.as_deref() {
+            Some("aac-4x2") => 4 * DEFAULT_STEREO_AUDIO_KBPS,
+            Some("aac-8x2") => 8 * DEFAULT_STEREO_AUDIO_KBPS,
+            _ => DEFAULT_STEREO_AUDIO_KBPS,
+        }
+    }
+
     fn validate(&self) -> Result<(), CoreError> {
         if self.config_version != SUPPORTED_CONFIG_VERSION {
             return Err(CoreError::UnsupportedConfigVersion(self.config_version));
@@ -278,6 +352,7 @@ impl ProgramConfig {
                 color: self.input.video.color.as_str().to_string(),
             });
         }
+        validate_delays(self.delays)?;
         if let Some(port_env) = &self.input.port_env {
             validate_env_var("input.port_env", port_env)?;
         }
@@ -287,10 +362,31 @@ impl ProgramConfig {
         for &ch in self.channels.keys() {
             validate_channel(ch)?;
         }
+        self.validate_video_profiles()?;
         if self.destinations.is_empty() {
             return Err(CoreError::EmptyDestinations);
         }
         self.validate_destinations()
+    }
+
+    fn validate_video_profiles(&self) -> Result<(), CoreError> {
+        for (name, profile) in &self.video_profiles {
+            if profile.bitrate_kbps == 0 {
+                return Err(CoreError::InvalidBitrate {
+                    profile: name.clone(),
+                    bitrate_kbps: profile.bitrate_kbps,
+                });
+            }
+            if let Some(vbv_ms) = profile.vbv_buffer_ms {
+                if !(MIN_VBV_BUFFER_MS..=MAX_VBV_BUFFER_MS).contains(&vbv_ms) {
+                    return Err(CoreError::InvalidVbvBufferMs {
+                        profile: name.clone(),
+                        vbv_buffer_ms: vbv_ms,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_destinations(&self) -> Result<(), CoreError> {
@@ -312,7 +408,34 @@ impl ProgramConfig {
                     color: effective_color.as_str().to_string(),
                 });
             }
+            self.validate_transport_bitrate(dest, profile)?;
             self.validate_destination_fields(dest)?;
+        }
+        Ok(())
+    }
+
+    fn validate_transport_bitrate(
+        &self,
+        dest: &DestinationConfig,
+        profile: &VideoProfile,
+    ) -> Result<(), CoreError> {
+        let Some(transport_kbps) = dest.transport_bitrate_kbps else {
+            return Ok(());
+        };
+        if dest.protocol != DestinationProtocol::Srt {
+            return Err(CoreError::UnsupportedTransportBitrate {
+                destination: dest.id.clone(),
+                protocol: dest.protocol.as_str().to_string(),
+            });
+        }
+        let audio_kbps = self.destination_audio_bitrate_kbps(dest);
+        let min_required = min_transport_bitrate_kbps(profile.bitrate_kbps, audio_kbps);
+        if transport_kbps < min_required {
+            return Err(CoreError::TransportBitrateTooLow {
+                destination: dest.id.clone(),
+                transport_kbps,
+                min_required_kbps: min_required,
+            });
         }
         Ok(())
     }
@@ -353,6 +476,8 @@ mod tests {
     use super::*;
 
     const EXAMPLE_YAML: &str = include_str!("../../../config/examples/program-example.yaml");
+    const BASELINE_8CH_YAML: &str =
+        include_str!("../../../config/examples/program-4x-8ch-cbr.yaml");
 
     #[test]
     fn parses_repository_program_example_yaml() {
@@ -361,7 +486,30 @@ mod tests {
         assert_eq!(cfg.config_version, 1);
         assert_eq!(cfg.program.id, "pgm1");
         assert_eq!(cfg.destinations.len(), 3);
+        assert_eq!(cfg.delays, DelayConfig::default());
         assert!(cfg.video_profiles.contains_key("hd-6m"));
+    }
+
+    #[test]
+    fn parses_8ch_cbr_baseline_with_delays_and_transport_bitrate() {
+        let cfg = ProgramConfig::from_yaml_str(BASELINE_8CH_YAML)
+            .expect("8ch CBR baseline YAML must parse cleanly");
+        assert_eq!(cfg.declared_channel_count(), 8);
+        assert_eq!(cfg.delays.video_ms, 0);
+        assert_eq!(cfg.delays.audio_ms, 40);
+        let profile = cfg.video_profiles.get("hd-cbr-6m").unwrap();
+        assert_eq!(profile.rate_control, RateControlMode::Cbr);
+        assert_eq!(profile.bitrate_kbps, 6000);
+        assert_eq!(profile.vbv_buffer_ms, Some(1000));
+        assert_eq!(profile.chroma, ChromaSubsampling::Yuv420);
+
+        let srt = cfg
+            .destinations
+            .iter()
+            .find(|d| d.id == "srt-8ch-cbr")
+            .unwrap();
+        assert_eq!(srt.transport_bitrate_kbps, Some(8000));
+        assert_eq!(cfg.destination_audio_bitrate_kbps(srt), 768);
     }
 
     #[test]
@@ -402,6 +550,46 @@ mod tests {
         );
         let err = ProgramConfig::from_yaml_str(&yaml).expect_err("inverted backoff must fail");
         assert!(matches!(err, CoreError::InvalidBackoffRange { .. }));
+    }
+
+    #[test]
+    fn rejects_undersized_srt_transport_bitrate() {
+        let yaml = BASELINE_8CH_YAML.replace(
+            "transport_bitrate_kbps: 8000",
+            "transport_bitrate_kbps: 6200",
+        );
+        let err = ProgramConfig::from_yaml_str(&yaml)
+            .expect_err("transport bitrate below video+audio+overhead must fail");
+        assert!(matches!(err, CoreError::TransportBitrateTooLow { .. }));
+    }
+
+    #[test]
+    fn rejects_transport_bitrate_on_rtmp_destination() {
+        let yaml = BASELINE_8CH_YAML.replace(
+            "video_profile: hd-cbr-6m\n    tracks:",
+            "video_profile: hd-cbr-6m\n    transport_bitrate_kbps: 8000\n    tracks:",
+        );
+        let err = ProgramConfig::from_yaml_str(&yaml)
+            .expect_err("transport_bitrate_kbps on RTMP must fail");
+        assert!(matches!(err, CoreError::UnsupportedTransportBitrate { .. }));
+    }
+
+    #[test]
+    fn rejects_excessive_audio_delay_and_zero_video_bitrate() {
+        let bad_delay = BASELINE_8CH_YAML.replace("audio_ms: 40", "audio_ms: 25000");
+        assert!(matches!(
+            ProgramConfig::from_yaml_str(&bad_delay),
+            Err(CoreError::InvalidDelayMs {
+                stream: "audio",
+                ..
+            })
+        ));
+
+        let zero_bitrate = BASELINE_8CH_YAML.replace("bitrate_kbps: 6000", "bitrate_kbps: 0");
+        assert!(matches!(
+            ProgramConfig::from_yaml_str(&zero_bitrate),
+            Err(CoreError::InvalidBitrate { .. })
+        ));
     }
 
     #[test]

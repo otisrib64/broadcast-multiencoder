@@ -1,12 +1,22 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::ColorSpace;
+use crate::delay::{DelayConfig, DelayPlan};
 use crate::error::CoreError;
 
 /// Default AAC priming delay (1024 samples @ 48 kHz = 21.333 ms).
 pub const DEFAULT_AAC_PRIMING_SAMPLES: u32 = 1024;
 /// Canonical internal audio sample rate across all buses (Hz).
 pub const CANONICAL_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
+
+/// Distinguishes simulated control-store state from live engine telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Simulated,
+    LiveEngine,
+}
 
 /// Explicit media health for an ingest source (never inferred from black/silence).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +107,23 @@ pub struct LivenessMetrics {
     pub process_open_fds: u64,
 }
 
+/// Telemetry heartbeat pushed by a live `bme-engine` container into `bme-control`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramTelemetryReport {
+    pub running: bool,
+    pub ingest_health: IngestHealth,
+    pub liveness: LivenessMetrics,
+    #[serde(default)]
+    pub destination_states: Vec<DestinationTelemetry>,
+}
+
+/// Per-destination state snapshot inside a live telemetry heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationTelemetry {
+    pub id: String,
+    pub state: DestinationState,
+}
+
 /// Contract 1 (Socket 1): pluggable ingest source (SRT -> DeckLink -> NDI / ST 2110).
 pub trait IngestAdapter {
     fn id(&self) -> &str;
@@ -124,4 +151,10 @@ pub trait DestinationSink {
     fn start(&mut self) -> Result<(), CoreError>;
     fn stop(&mut self) -> Result<(), CoreError>;
     fn reconnect(&mut self) -> Result<(), CoreError>;
+}
+
+/// Independent video/audio delay control contract (implemented by GStreamer queue/offset nodes).
+pub trait DelayController {
+    fn current_plan(&self) -> DelayPlan;
+    fn set_delays(&mut self, delays: DelayConfig) -> Result<DelayPlan, CoreError>;
 }

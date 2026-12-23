@@ -30,6 +30,34 @@ pub enum CoreError {
     #[error("invalid channel number {channel}: must be in 1..={max}")]
     InvalidChannelNumber { channel: u16, max: u16 },
 
+    #[error("invalid {stream} delay {delay_ms}ms: must be in 0..={max_ms}ms")]
+    InvalidDelayMs {
+        stream: &'static str,
+        delay_ms: u32,
+        max_ms: u32,
+    },
+
+    #[error("invalid video bitrate {bitrate_kbps} kbps in profile '{profile}': must be > 0")]
+    InvalidBitrate { profile: String, bitrate_kbps: u32 },
+
+    #[error(
+        "invalid VBV buffer {vbv_buffer_ms}ms in profile '{profile}': must be in 100..=10000ms"
+    )]
+    InvalidVbvBufferMs { profile: String, vbv_buffer_ms: u32 },
+
+    #[error("transport_bitrate_kbps is only supported on MPEG-TS (srt) destinations, not '{protocol}' in '{destination}'")]
+    UnsupportedTransportBitrate {
+        destination: String,
+        protocol: String,
+    },
+
+    #[error("transport_bitrate_kbps ({transport_kbps} kbps) in '{destination}' is below minimum {min_required_kbps} kbps (video + audio + 5% MPEG-TS overhead)")]
+    TransportBitrateTooLow {
+        destination: String,
+        transport_kbps: u32,
+        min_required_kbps: u32,
+    },
+
     #[error("invalid env var reference in '{field}': must be uppercase ASCII identifier, never a literal URL or secret")]
     InvalidEnvVarRef { field: String },
 

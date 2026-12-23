@@ -1,14 +1,17 @@
 //! Control-plane HTTP/WebSocket API, state store, and Prometheus metrics for
 //! Bitfocus Companion and Web UI clients.
 //!
-//! Security invariant: DTOs expose destination IDs, protocols, and redacted
-//! lifecycle states only — never stream keys, passphrases, or raw credentials.
+//! Security invariant: DTOs expose destination IDs, protocols, bitrates, and
+//! redacted lifecycle states only — never stream keys, passphrases, or raw credentials.
 
 pub mod api;
 pub mod metrics;
 pub mod state;
 
-use bme_core::{AudioGainMatrix, ContingencyMode, DestinationState, IngestHealth, LivenessMetrics};
+use bme_core::{
+    AudioGainMatrix, ContingencyMode, DelayConfig, DestinationState, ExecutionMode, IngestHealth,
+    LivenessMetrics, ProgramTelemetryReport,
+};
 use serde::{Deserialize, Serialize};
 
 pub use api::build_router;
@@ -19,6 +22,8 @@ pub use state::{ControlError, ControlStore};
 pub struct DestinationSummary {
     pub id: String,
     pub protocol: String,
+    pub video_bitrate_kbps: u32,
+    pub transport_bitrate_kbps: Option<u32>,
     pub state: DestinationState,
 }
 
@@ -26,7 +31,10 @@ pub struct DestinationSummary {
 pub struct ProgramSummary {
     pub id: String,
     pub name: String,
+    pub execution_mode: ExecutionMode,
     pub running: bool,
+    pub channel_count: u16,
+    pub delays: DelayConfig,
     pub ingest_health: IngestHealth,
     pub contingency_mode: ContingencyMode,
     pub liveness: LivenessMetrics,
@@ -59,11 +67,17 @@ pub enum ControlEvent {
         program_id: String,
         destination: DestinationSummary,
     },
+    DelaysUpdated {
+        program_id: String,
+        delays: DelayConfig,
+    },
     AudioMatrixUpdated {
         program_id: String,
         update: AudioGainMatrix,
     },
 }
+
+pub type TelemetryIngest = ProgramTelemetryReport;
 
 #[cfg(test)]
 mod tests {
@@ -77,6 +91,8 @@ mod tests {
             destination: DestinationSummary {
                 id: "rtmp-a".to_string(),
                 protocol: "rtmp".to_string(),
+                video_bitrate_kbps: 6000,
+                transport_bitrate_kbps: None,
                 state: DestinationState::Reconnecting {
                     attempt: 2,
                     next_retry_ms: 2000,

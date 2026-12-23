@@ -1,7 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use bme_core::{AudioBusSpec, ProgramConfig};
+use bme_core::{validate_delays, AudioBusSpec, ProgramConfig};
 use serde_json::json;
 
 fn print_usage() {
@@ -9,17 +9,43 @@ fn print_usage() {
 }
 
 fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
-    let discrete_channels = cfg.channels.keys().copied().max().unwrap_or(2).max(2);
-    let audio = AudioBusSpec::discrete(discrete_channels);
-    let profiles: Vec<&str> = cfg.video_profiles.keys().map(String::as_str).collect();
+    let audio = AudioBusSpec::discrete(cfg.declared_channel_count());
+    let delay_plan = validate_delays(cfg.delays).expect("validated config always has valid delays");
+    let profiles: serde_json::Map<String, serde_json::Value> = cfg
+        .video_profiles
+        .iter()
+        .map(|(name, p)| {
+            (
+                name.clone(),
+                json!({
+                    "codec": p.codec,
+                    "encoder": p.encoder,
+                    "resolution": p.resolution,
+                    "fps": p.fps,
+                    "interlaced": p.interlaced,
+                    "chroma": p.chroma,
+                    "rate_control": p.rate_control,
+                    "video_bitrate_kbps": p.bitrate_kbps,
+                    "vbv_buffer_ms": p.vbv_buffer_ms,
+                }),
+            )
+        })
+        .collect();
     let destinations: Vec<serde_json::Value> = cfg
         .destinations
         .iter()
         .map(|d| {
+            let video_bitrate_kbps = cfg
+                .video_profiles
+                .get(&d.video_profile)
+                .map_or(0, |p| p.bitrate_kbps);
             json!({
                 "id": d.id,
                 "protocol": d.protocol,
                 "video_profile": d.video_profile,
+                "video_bitrate_kbps": video_bitrate_kbps,
+                "audio_bitrate_kbps": cfg.destination_audio_bitrate_kbps(d),
+                "transport_bitrate_kbps": d.transport_bitrate_kbps,
                 "url_env": d.url_env,
                 "isolated_pipeline": true,
             })
@@ -35,6 +61,7 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
             "color": cfg.input.video.color.as_str(),
             "latency_ms": cfg.input.latency_ms,
         },
+        "delays": delay_plan,
         "video_profiles": profiles,
         "audio_bus": audio,
         "destinations": destinations,
@@ -59,6 +86,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "operation": "config_validate",
                     "status": "ok",
                     "program_id": cfg.program.id,
+                    "channels": cfg.declared_channel_count(),
                     "destinations": cfg.destinations.len(),
                 })
             );
@@ -112,5 +140,20 @@ mod tests {
         assert_eq!(summary["audio_bus"]["sample_rate_hz"], 48_000);
         assert_eq!(summary["audio_bus"]["unpositioned_mask"], true);
         assert_eq!(summary["destinations"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn summarizes_8ch_cbr_baseline_with_delays_and_separate_transport_bitrate() {
+        let cfg = ProgramConfig::from_yaml_str(include_str!(
+            "../../../config/examples/program-4x-8ch-cbr.yaml"
+        ))
+        .expect("valid 8ch CBR config");
+        let summary = summarize_plan(&cfg);
+        assert_eq!(summary["audio_bus"]["channel_count"], 8);
+        assert_eq!(summary["delays"]["audio_ms"], 40);
+        assert_eq!(summary["delays"]["net_av_offset_ms"], 40);
+        assert_eq!(summary["destinations"][1]["video_bitrate_kbps"], 6000);
+        assert_eq!(summary["destinations"][1]["audio_bitrate_kbps"], 768);
+        assert_eq!(summary["destinations"][1]["transport_bitrate_kbps"], 8000);
     }
 }
