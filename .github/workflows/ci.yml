@@ -4,94 +4,145 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Called by periodic-tests.yml and release.yml, so every path runs exactly the same gates.
+  workflow_call:
+    inputs:
+      version:
+        description: Version label of the production image; also hands the tested image over
+        type: string
 
 permissions:
   contents: read
 
+env:
+  RUST_VERSION: "1.100.1"
+  ENGINE_IMAGE: broadcast-multiencoder:engine-ci
+  QA_IMAGE: broadcast-multiencoder:qa-ci
+
 jobs:
-  rust-core:
-    name: Rust workspace (fmt, clippy, tests, cargo-deny Zero-GPL)
+  rust:
+    name: Rust workspace (fmt, clippy, tests, cargo-deny)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - name: validate example program configs via bme-engine
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install the pinned toolchain and GStreamer headers
         run: |
-          cargo run -p bme-engine -- validate config/examples/program-example.yaml
-          cargo run -p bme-engine -- validate config/examples/program-4x-8ch-cbr.yaml
-      - name: enforce Zero-GPL license & advisory gate (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: validate example program configs
+        run: |
+          for config in config/examples/*.yaml; do
+            cargo run --locked -p bme-engine -- validate "$config"
+          done
+      - name: license, advisory, and source gate (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check licenses advisories sources
 
-  analyzer:
-    name: unit tests (analyzer + security + keep-alive PTS)
+  tooling:
+    name: Test tooling, shell scripts, and compose file
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install numpy pytest
-      - run: pytest -q poc
-      - name: validate syntax of shell scripts and entrypoint
-        run: bash -n docker/entrypoint.sh bench/*.sh poc/*/*.sh
-
-  engine-zero-gpl:
-    name: Zero-GPL production image (Rust + GStreamer >= 1.28 + fallbackswitch)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    needs: [rust-core, analyzer]
-    steps:
-      - uses: actions/checkout@v4
-      - name: build production image (multi-stage Rust + built-in Zero-GPL gate)
-        run: >
-          docker build -f docker/Dockerfile.engine
-          -t broadcast-multiencoder:engine-ci
-          --build-arg GIT_REVISION=${{ github.sha }} .
-      - name: validate binaries, fallbackswitch, and GPU hard-gate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: unit tests of the media analyzers
         run: |
-          docker run --rm -e BME_REQUIRE_GPU=0 broadcast-multiencoder:engine-ci gst-inspect-1.0 fallbackswitch >/dev/null
-          docker run --rm -e BME_REQUIRE_GPU=0 broadcast-multiencoder:engine-ci bme-engine validate config/examples/program-example.yaml
-          docker run --rm -e BME_REQUIRE_GPU=0 broadcast-multiencoder:engine-ci bme-control --help
-          if docker run --rm -e BME_REQUIRE_GPU=1 broadcast-multiencoder:engine-ci gst-inspect-1.0 --version; then
-            echo "ERROR: entrypoint should fail with BME_REQUIRE_GPU=1 without GPU!" >&2
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet numpy pytest
+          /tmp/venv/bin/pytest -q poc tests
+      - run: bash -n docker/*.sh bench/*.sh poc/*/*.sh
+      - run: shellcheck docker/*.sh
+      - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
+
+  images:
+    name: Production image (Zero-GPL gate + E2E) and QA E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [rust, tooling]
+    env:
+      # The runner has too few cores for 1080p59.94 in real time.
+      BME_E2E_HEIGHT: "720"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build production image (runs the Zero-GPL gate)
+        run: >
+          docker build -f docker/Dockerfile.engine -t "$ENGINE_IMAGE"
+          --build-arg GIT_REVISION=${{ github.sha }}
+          --build-arg VERSION=${{ inputs.version || '0.2.0-dev' }} .
+      - name: build QA image
+        run: >
+          docker build -f docker/Dockerfile.qa -t "$QA_IMAGE"
+          --build-arg ENGINE_IMAGE="$ENGINE_IMAGE"
+          --build-arg GIT_REVISION=${{ github.sha }} .
+      - name: Zero-GPL gate accepts the image and rejects injected GPL codecs
+        run: |
+          docker run --rm "$ENGINE_IMAGE" bme-zero-gpl-gate
+          lib=/usr/lib/x86_64-linux-gnu
+          mkdir -p /tmp/gpl
+          docker run --rm --user "$(id -u):$(id -g)" -v /tmp/gpl:/gpl "$QA_IMAGE" \
+            cp -L "$lib/libavcodec.so.62" "$lib/gstreamer-1.0/libgstx264.so" /gpl/
+          for target in "libavcodec.so.62:$lib/libavcodec.so.62" "libgstx264.so:$lib/gstreamer-1.0/libgstx264.so"; do
+            if docker run --rm -v "/tmp/gpl/${target%%:*}:${target#*:}:ro" "$ENGINE_IMAGE" bme-zero-gpl-gate; then
+              echo "::error::the gate accepted ${target%%:*}"
+              exit 1
+            fi
+          done
+      - name: binaries run and the GPU hard gate refuses a host without GPU
+        run: |
+          docker run --rm "$ENGINE_IMAGE" bme-engine validate config/examples/program-example.yaml
+          docker run --rm "$ENGINE_IMAGE" bme-control --help
+          if docker run --rm -e BME_REQUIRE_GPU=1 "$ENGINE_IMAGE" bme-engine --help; then
+            echo "::error::started without GPU"
             exit 1
           fi
-
-  poc-qa-cpu:
-    name: QA E2E on CPU (PoC 01 16ch + Stage 7 Keep-Alive)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    needs: analyzer
-    steps:
-      - uses: actions/checkout@v4
-      - name: build QA image (CPU profile)
+      - name: E2E of the production image itself (OpenH264)
+        run: |
+          mkdir -p /tmp/e2e
+          engine="docker run --rm --network host -v /tmp/e2e:/tmp/e2e:ro"
+          for name in IN_PORT IN_PASS SRT_URL SRT_PASS RTMP_URL RTMP_KEY BME_API_TOKEN; do engine+=" -e $name"; done
+          docker run --rm --network host --user 0 \
+            -v /var/run/docker.sock:/var/run/docker.sock -v "$(command -v docker):/usr/bin/docker:ro" \
+            -v /tmp/e2e:/tmp/e2e -e BME_E2E_OUT=/tmp/e2e/production -e BME_E2E_HEIGHT \
+            -e BME_ENGINE="$engine $ENGINE_IMAGE bme-engine" \
+            "$QA_IMAGE" python3 tests/e2e/run.py --encoder openh264
+      - name: E2E with B-frames and 1080i (x264, QA image)
         run: >
-          docker build -f docker/Dockerfile.qa
-          -t broadcast-multiencoder:qa-ci
-          --build-arg GIT_REVISION=${{ github.sha }} .
-      - name: unit tests inside QA image (includes tests requiring GStreamer)
-        run: docker run --rm -v "$PWD:/app" -w /app broadcast-multiencoder:qa-ci python3 -m pytest -q -p no:cacheprovider poc
-      - name: PoC 01 generate and analyze 1080p and 1080i
+          docker run --rm --network host --user 0 -v /tmp/e2e:/tmp/e2e
+          -e BME_E2E_OUT=/tmp/e2e/qa -e BME_E2E_HEIGHT "$QA_IMAGE"
+          python3 tests/e2e/run.py --encoder x264 baseline_progressive baseline_interlaced input_loss
+      - name: PoC regression (16-channel identity and input keep-alive)
         run: |
-          mkdir -p out && chmod 777 out
+          mkdir -p out
+          run() { docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/out:/app/out" "$QA_IMAGE" "$@"; }
+          run python3 -m pytest -q -p no:cacheprovider poc
           for f in p i; do
-            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:qa-ci \
-              poc/01-synthetic/generate.sh --format "$f" --duration 4
-            docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:qa-ci \
-              python3 poc/tools/analyze_channels.py "out/ts_8x2_$f.ts" out/expected_ts.json
+            run poc/01-synthetic/generate.sh --format "$f" --duration 4
+            run python3 poc/tools/analyze_channels.py "out/ts_8x2_$f.ts" out/expected_ts.json
           done
-      - name: Stage 7 input keep-alive (fallbackswitch failover + recovery + PTS continuity)
-        run: |
-          mkdir -p out && chmod 777 out
-          docker run --rm -v "$PWD/out:/app/out" broadcast-multiencoder:qa-ci \
-            poc/04-keepalive/run_stage7.sh --duration 12 --drop-start 3 --drop-end 8 --timeout-ms 500
-# NVENC, DeckLink, and load tests require hardware and run via bench/e1..e3 (see bench/README.md).
+          run poc/04-keepalive/run_stage7.sh --duration 12 --drop-start 3 --drop-end 8 --timeout-ms 500
+      - name: keep E2E logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs
+          path: |
+            /tmp/e2e/**/*.log
+            /tmp/e2e/**/*.json
+          retention-days: 7
+      - name: export the tested production image
+        if: inputs.version
+        run: docker save "$ENGINE_IMAGE" | gzip > /tmp/engine-image.tar.gz
+      - name: hand the tested image to the release
+        if: inputs.version
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-image
+          path: /tmp/engine-image.tar.gz
+          retention-days: 1
+# NVENC, DeckLink, and long load tests require hardware and run via bench/ (see bench/README.md).
