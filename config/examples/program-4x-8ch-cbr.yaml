@@ -1,0 +1,90 @@
+# Reference configuration for the operational baseline:
+# - 1 container per program (4 simultaneous independent encoders share GPU)
+# - 8 discrete audio channels per program (expandable to 16..64 without schema changes)
+# - 1080p59.94 or 1080i59.94 with explicit interlace policy (no mandatory conversion)
+# - Independent configurable video and audio delays
+# - Strict CBR with distinct elementary video bitrate (6000 kbps) and MPEG-TS transport muxrate (8000 kbps)
+# - Isolated RTMP and SRT destinations with exponential-backoff reconnection
+# NO secrets: all endpoints/keys/passphrases reference env vars via `*_env`.
+config_version: 1
+
+program:
+  id: pgm1
+  name: "Program 1 (8ch CBR Baseline)"
+
+input:
+  type: srt
+  mode: listener
+  port_env: PGM1_SRT_IN_PORT
+  latency_ms: 200
+  video: { format: 1080p5994, color: bt709-limited }
+  audio_map:
+    - { track: 0, channel: 0, to: 1 }
+    - { track: 0, channel: 1, to: 2 }
+    - { track: 1, channel: 0, to: 3 }
+    - { track: 1, channel: 1, to: 4 }
+    - { track: 2, channel: 0, to: 5 }
+    - { track: 2, channel: 1, to: 6 }
+    - { track: 3, channel: 0, to: 7 }
+    - { track: 3, channel: 1, to: 8 }
+
+channels:
+  1: "Program Mix L"
+  2: "Program Mix R"
+  3: "Clean Feed L"
+  4: "Clean Feed R"
+  5: "Commentary PT"
+  6: "Commentary EN"
+  7: "Ambience L"
+  8: "Ambience R"
+
+delays:
+  video_ms: 0
+  audio_ms: 40
+
+contingency:
+  slate: /app/assets/be-right-back.png
+  failover_confirm_ms: 1000
+  recovery_confirm_ms: 3000
+  recovery: automatic
+  audio: silence
+
+video_profiles:
+  hd-cbr-6m:
+    codec: h264
+    encoder: nvenc
+    resolution: 1920x1080
+    fps: 60000/1001
+    interlaced: preserve
+    chroma: yuv420          # yuv420 on Ada Lovelace; yuv422 reserved for Blackwell validation
+    rate_control: cbr
+    bitrate_kbps: 6000
+    vbv_buffer_ms: 1000
+    gop_frames: 120
+    preset: p5
+    tune: hq
+    bframes: 2
+    lookahead: 0
+
+destinations:
+  - id: rtmp-primary
+    protocol: rtmp
+    url_env: PGM1_RTMP_A_URL
+    key_env: PGM1_RTMP_A_KEY
+    video_profile: hd-cbr-6m
+    tracks:
+      - name: "Broadcast Stereo PT"
+        codec: aac
+        bitrate_kbps: 192
+        L: [ { channel: 1, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
+        R: [ { channel: 2, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
+    reconnect: { initial_backoff_ms: 1000, max_backoff_ms: 30000 }
+
+  - id: srt-8ch-cbr
+    protocol: srt
+    url_env: PGM1_SRT_OUT_URL
+    passphrase_env: PGM1_SRT_OUT_PASSPHRASE
+    video_profile: hd-cbr-6m
+    audio_format: aac-4x2     # 4 stereo AAC PIDs = 8 discrete channels
+    transport_bitrate_kbps: 8000  # MPEG-TS CBR muxrate (> 6000 video + 768 audio + TS overhead)
+    reconnect: { initial_backoff_ms: 1000, max_backoff_ms: 30000 }
