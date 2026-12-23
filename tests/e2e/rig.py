@@ -1,0 +1,250 @@
+"""Test rig: real SRT sender, real bme-engine process, real SRT/RTMP receivers."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Final
+
+ROOT: Final[Path] = Path(__file__).resolve().parents[2]
+TOKEN: Final[str] = "e2e-test-token-0123456789"
+PASSPHRASE: Final[str] = "e2e-passphrase-42"
+STREAM_KEY: Final[str] = "e2e-secret-key"
+ENGINE_BIN: Final[str] = os.environ.get("BME_ENGINE", "bme-engine")
+
+sys.path.insert(0, str(ROOT / "poc" / "01-synthetic"))
+from channels import create_channel  # noqa: E402
+
+
+class CheckFailed(AssertionError):
+    pass
+
+
+def program_yaml(encoder: str, interlaced: bool, bframes: int, recovery_ms: int) -> str:
+    scan, fps, gop = ("1080i5994", "30000/1001", 30) if interlaced else ("1080p5994", "60000/1001", 60)
+    audio_map = "\n".join(
+        f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(8)
+    )
+    return f"""
+config_version: 1
+program: {{ id: pgm1, name: E2E }}
+input:
+  type: srt
+  mode: listener
+  port_env: IN_PORT
+  passphrase_env: IN_PASS
+  latency_ms: 200
+  video: {{ format: {scan}, field_order: tff, color: bt709-limited }}
+  audio_map:
+{audio_map}
+contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, recovery: automatic, audio: silence }}
+video_profiles:
+  main:
+    codec: h264
+    encoder: {encoder}
+    resolution: 1920x1080
+    fps: {fps}
+    interlaced: preserve
+    rate_control: cbr
+    bitrate_kbps: 6000
+    vbv_buffer_ms: 1000
+    gop_frames: {gop}
+    preset: p5
+    tune: hq
+    bframes: {bframes}
+destinations:
+  - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: main,
+      audio_format: aac-4x2, transport_bitrate_kbps: 8000,
+      reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }} }}
+  - id: rtmp
+    protocol: rtmp
+    url_env: RTMP_URL
+    key_env: RTMP_KEY
+    video_profile: main
+    reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }}
+    tracks:
+      - {{ name: mix, codec: aac, bitrate_kbps: 192,
+          L: [ {{ channel: 1, gain_db: 0 }}, {{ channel: 5, gain_db: -6 }} ], R: [ {{ channel: 2, gain_db: 0 }} ] }}
+"""
+
+
+class Rig:
+    def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False,
+                 bframes: int = 0, recovery_ms: int = 500) -> None:
+        self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for stale in self.dir.rglob("*.*"):
+            if stale.is_file():
+                stale.unlink()
+        self.in_port, self.srt_port, self.api_port, self.rtmp_port = port, port + 1, port + 2, port + 3
+        self.interlaced = interlaced
+        self.config = self.dir / "program.yaml"
+        self.config.write_text(program_yaml(encoder, interlaced, bframes, recovery_ms))
+        self.processes: dict[str, subprocess.Popen[bytes]] = {}
+        self.engine_log = self.dir / "engine.log"
+
+    def __enter__(self) -> "Rig":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for process in self.processes.values():
+            if process.poll() is None:
+                process.send_signal(signal.SIGCONT)
+                process.kill()
+                process.wait(timeout=10)
+
+    def _spawn(self, name: str, command: list[str], env: dict[str, str] | None = None) -> None:
+        with open(self.dir / f"{name}.log", "ab") as log:
+            self.processes[name] = subprocess.Popen(
+                command, stdout=log, stderr=log, cwd=ROOT, env={**os.environ, **(env or {})}
+            )
+
+    def start_engine(self, *options: str) -> None:
+        env = {
+            "IN_PORT": str(self.in_port), "IN_PASS": PASSPHRASE,
+            "SRT_URL": f"srt://127.0.0.1:{self.srt_port}?mode=caller&latency=120",
+            "SRT_PASS": PASSPHRASE,
+            "RTMP_URL": f"rtmp://127.0.0.1:{self.rtmp_port}/live", "RTMP_KEY": STREAM_KEY,
+            "BME_API_TOKEN": TOKEN,
+        }
+        command = [ENGINE_BIN, "run", str(self.config), "--api-bind", f"127.0.0.1:{self.api_port}", *options]
+        self._spawn("engine", command, env)
+        self.wait_for(lambda: self.status() is not None, 10, "engine API up")
+
+    def start_srt_receiver(self, capture: str = "srt.ts") -> Path:
+        path = self.dir / capture
+        self._spawn("srt_receiver", [
+            "gst-launch-1.0", "-q", "srtsrc", f"uri=srt://127.0.0.1:{self.srt_port}?mode=listener",
+            f"passphrase={PASSPHRASE}", "latency=120", "!", "filesink", f"location={path}", "buffer-mode=unbuffered",
+        ])
+        return path
+
+    def start_rtmp_server(self) -> None:
+        config = self.dir / "mediamtx.yml"
+        config.write_text(f"""
+rtmpAddress: 127.0.0.1:{self.rtmp_port}
+rtsp: no
+hls: no
+webrtc: no
+srt: no
+moq: no
+pathDefaults:
+  record: yes
+  recordFormat: mpegts
+  recordPath: {self.dir}/rtmp/%path/%Y-%m-%d_%H-%M-%S-%f
+  recordPartDuration: 200ms
+paths:
+  all_others:
+""")
+        self._spawn("rtmp_server", ["mediamtx", str(config)])
+
+    def rtmp_recordings(self) -> list[Path]:
+        return sorted(self.dir.glob("rtmp/**/*.ts"))
+
+    def start_sender(self, seconds: float) -> None:
+        destination = f"srt://127.0.0.1:{self.in_port}?mode=caller&passphrase={PASSPHRASE}"
+        self._spawn("sender", [
+            sys.executable, "poc/02-srt/sender.py", "--destination", destination,
+            "--duration", str(seconds), "--format", "i" if self.interlaced else "p",
+        ])
+
+    def signal(self, name: str, signum: int) -> None:
+        self.processes[name].send_signal(signum)
+
+    def wait_exit(self, name: str, timeout: float) -> int:
+        return self.processes[name].wait(timeout=timeout)
+
+    def request(self, method: str, path: str, body: object = None, token: str = TOKEN) -> tuple[int, dict]:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.api_port}{path}", method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read() or b"{}")
+
+    def status(self) -> dict | None:
+        try:
+            return self.request("GET", "/v1/status")[1]
+        except OSError:
+            return None
+
+    def destination(self, name: str) -> dict:
+        status = self.status() or {"destinations": []}
+        return next((d for d in status["destinations"] if d["id"] == name), {"state": {"state": "unknown"}})
+
+    def command(self, command: str, **fields: object) -> dict:
+        code, body = self.request("POST", "/v1/command", {"command": command, **fields})
+        if code != 200:
+            raise CheckFailed(f"command {command}: HTTP {code} {body}")
+        return body
+
+    def wait_for(self, condition: Callable[[], bool], timeout: float, label: str) -> float:
+        started = time.monotonic()
+        while time.monotonic() - started < timeout:
+            engine = self.processes.get("engine")
+            if engine is not None and engine.poll() is not None:
+                raise CheckFailed(f"{label}: engine exited with {engine.returncode}")
+            if condition():
+                return time.monotonic() - started
+            time.sleep(0.05)
+        raise CheckFailed(f"timeout after {timeout}s waiting for: {label}; status={self.status()}")
+
+    def wait_streaming(self, *names: str, timeout: float = 8) -> None:
+        for name in names:
+            self.wait_for(lambda n=name: self.destination(n)["state"]["state"] == "streaming",
+                          timeout, f"{name} streaming")
+
+    def wait_live(self, timeout: float = 15) -> float:
+        return self.wait_for(
+            lambda: not (self.status() or {}).get("liveness", {}).get("contingency_slate_active", True),
+            timeout, "live on air")
+
+    def stop_engine(self) -> int:
+        self.signal("engine", signal.SIGTERM)
+        return self.wait_exit("engine", 10)
+
+    def events(self, operation: str) -> list[dict]:
+        lines = self.engine_log.read_text().splitlines()
+        parsed = [json.loads(line) for line in lines if line.startswith("{")]
+        return [event for event in parsed if event.get("operation") == operation]
+
+
+def expected_tracks(pairs: int) -> dict:
+    return {"tracks": [
+        {"index": n, "channels": [create_channel(2 * n + 1), create_channel(2 * n + 2)]} for n in range(pairs)
+    ]}
+
+
+def expected_mix() -> dict:
+    left = create_channel(1)
+    fifth = create_channel(5)["contributions"][0]
+    left["contributions"].append({"freq_hz": fifth["freq_hz"], "gain_db": fifth["gain_db"] - 6})
+    return {"tracks": [{"index": 0, "channels": [left, create_channel(2)]}]}
+
+
+def run_tool(script: str, *args: str) -> tuple[bool, str]:
+    command = [sys.executable, f"poc/tools/{script}", *args]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, cwd=ROOT)
+    return result.returncode == 0, (result.stdout + result.stderr).strip()
+
+
+def cut(source: Path, start_s: float, seconds: float, name: str) -> Path:
+    """Copies a window (relative to the first packet) for tools that need steady live content.
+
+    Stream copy starts at the previous keyframe: the result may begin up to one GOP early.
+    """
+    target = source.with_name(name)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start_s), "-i", str(source),
+                    "-t", str(seconds), "-map", "0", "-c", "copy", str(target)], check=True, timeout=60)
+    return target
