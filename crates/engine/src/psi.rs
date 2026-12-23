@@ -1,0 +1,247 @@
+//! Minimal MPEG-TS PAT/PMT reader used to number audio tracks deterministically.
+//!
+//! Tracks are ranked over the *declared* audio PIDs (PMT), not over pads that
+//! happened to appear: a silent or missing PID must never shift the others and
+//! put the wrong language on air.
+
+const PACKET_LEN: usize = 188;
+const SYNC_BYTE: u8 = 0x47;
+const PAT_PID: u16 = 0;
+const PAT_TABLE_ID: u8 = 0x00;
+const PMT_TABLE_ID: u8 = 0x02;
+const MAX_SECTION_LEN: usize = 1024;
+const CRC_LEN: usize = 4;
+/// MPEG-1/2 audio, ADTS AAC, LATM AAC, AC-3, E-AC-3.
+const AUDIO_STREAM_TYPES: [u8; 6] = [0x03, 0x04, 0x0F, 0x11, 0x81, 0x87];
+
+/// CRC-32/MPEG-2; zero over a whole section means it is intact.
+fn crc32_mpeg(data: &[u8]) -> u32 {
+    data.iter().fold(u32::MAX, |crc, &byte| {
+        (0..8).fold(crc ^ (u32::from(byte) << 24), |c, _| {
+            if c & 0x8000_0000 != 0 {
+                (c << 1) ^ 0x04C1_1DB7
+            } else {
+                c << 1
+            }
+        })
+    })
+}
+
+fn be16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// Reassembles one PSI section spread over several TS packets.
+#[derive(Default)]
+struct SectionAssembler {
+    buffer: Vec<u8>,
+    collecting: bool,
+}
+
+impl SectionAssembler {
+    fn push(&mut self, payload: &[u8], starts_section: bool) -> Option<Vec<u8>> {
+        let mut body = payload;
+        if starts_section {
+            let pointer = usize::from(*payload.first()?);
+            body = payload.get(1 + pointer..)?;
+            self.buffer.clear();
+            self.collecting = true;
+        }
+        if !self.collecting {
+            return None;
+        }
+        self.buffer.extend_from_slice(body);
+        if self.buffer.len() < 3 {
+            return None;
+        }
+        let total = 3 + usize::from(be16(&self.buffer, 1) & 0x0FFF);
+        if total > MAX_SECTION_LEN {
+            self.collecting = false;
+            return None;
+        }
+        if self.buffer.len() < total {
+            return None;
+        }
+        self.collecting = false;
+        let section = self.buffer[..total].to_vec();
+        (total >= 8 + CRC_LEN && crc32_mpeg(&section) == 0).then_some(section)
+    }
+}
+
+fn first_pmt_pid(pat: &[u8]) -> Option<u16> {
+    pat[8..pat.len() - CRC_LEN]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .find(|entry| be16(*entry, 0) != 0)
+        .map(|entry| be16(entry, 2) & 0x1FFF)
+}
+
+fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
+    let end = pmt.len() - CRC_LEN;
+    if end < 12 {
+        return None;
+    }
+    let mut at = 12 + usize::from(be16(pmt, 10) & 0x0FFF);
+    let mut pids = Vec::new();
+    while at + 5 <= end {
+        if AUDIO_STREAM_TYPES.contains(&pmt[at]) {
+            pids.push(be16(pmt, at + 1) & 0x1FFF);
+        }
+        at += 5 + usize::from(be16(pmt, at + 3) & 0x0FFF);
+    }
+    pids.sort_unstable();
+    Some(pids)
+}
+
+/// Streaming reader: feed raw TS bytes, get the audio PID list whenever a PMT completes.
+#[derive(Default)]
+pub struct ProgramMapReader {
+    pending: Vec<u8>,
+    pat: SectionAssembler,
+    pmt: SectionAssembler,
+    pmt_pid: Option<u16>,
+}
+
+impl ProgramMapReader {
+    /// Returns the latest declared audio PIDs (ascending) found in `bytes`.
+    pub fn push(&mut self, bytes: &[u8]) -> Option<Vec<u16>> {
+        self.pending.extend_from_slice(bytes);
+        let mut latest = None;
+        let mut at = 0;
+        while at + PACKET_LEN <= self.pending.len() {
+            if self.pending[at] != SYNC_BYTE {
+                at += 1;
+                continue;
+            }
+            let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
+            latest = self.read_packet(&packet).or(latest);
+            at += PACKET_LEN;
+        }
+        self.pending.drain(..at);
+        latest
+    }
+
+    fn read_packet(&mut self, packet: &[u8]) -> Option<Vec<u16>> {
+        let pid = be16(packet, 1) & 0x1FFF;
+        if pid != PAT_PID && Some(pid) != self.pmt_pid {
+            return None;
+        }
+        let starts_section = packet[1] & 0x40 != 0;
+        let payload = match (packet[3] >> 4) & 0b11 {
+            0b01 => &packet[4..],
+            0b11 => packet.get(5 + usize::from(packet[4])..)?,
+            _ => return None,
+        };
+        if pid == PAT_PID {
+            let section = self.pat.push(payload, starts_section)?;
+            if section[0] == PAT_TABLE_ID {
+                self.pmt_pid = first_pmt_pid(&section);
+            }
+            return None;
+        }
+        let section = self.pmt.push(payload, starts_section)?;
+        if section[0] != PMT_TABLE_ID {
+            return None;
+        }
+        audio_pids(&section)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PMT_PID: u16 = 0x20;
+
+    fn section(table_id: u8, body: &[u8]) -> Vec<u8> {
+        let length = (5 + body.len() + CRC_LEN) as u16;
+        let mut out = vec![table_id];
+        out.extend((0xB000 | length).to_be_bytes());
+        out.extend([0, 1, 0xC1, 0, 0]);
+        out.extend(body);
+        let crc = crc32_mpeg(&out);
+        out.extend(crc.to_be_bytes());
+        out
+    }
+
+    fn packets(pid: u16, section: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0u8];
+        payload.extend(section);
+        let mut out = Vec::new();
+        for (index, chunk) in payload.chunks(184).enumerate() {
+            let start = if index == 0 { 0x4000 } else { 0 };
+            out.push(SYNC_BYTE);
+            out.extend((start | pid).to_be_bytes());
+            out.push(0x10 | index as u8);
+            out.extend(chunk);
+            out.resize(out.len() + 184 - chunk.len(), 0xFF);
+        }
+        out
+    }
+
+    fn pat() -> Vec<u8> {
+        packets(
+            PAT_PID,
+            &section(PAT_TABLE_ID, &[0, 1, 0xE0, PMT_PID as u8]),
+        )
+    }
+
+    fn pmt(streams: &[(u8, u16)], descriptor_len: usize) -> Vec<u8> {
+        let mut body = vec![0xE1, 0x00, 0xF0, 0x00];
+        for &(stream_type, pid) in streams {
+            body.push(stream_type);
+            body.extend((0xE000 | pid).to_be_bytes());
+            body.extend((0xF000 | descriptor_len as u16).to_be_bytes());
+            body.extend(vec![0xAA; descriptor_len]);
+        }
+        packets(PMT_PID, &section(PMT_TABLE_ID, &body))
+    }
+
+    #[test]
+    fn ranks_declared_audio_pids_regardless_of_pmt_order() {
+        let mut reader = ProgramMapReader::default();
+        assert_eq!(reader.push(&pat()), None);
+        let map = pmt(
+            &[(0x1B, 0x100), (0x0F, 0x106), (0x0F, 0x105), (0x04, 0x101)],
+            0,
+        );
+        assert_eq!(reader.push(&map), Some(vec![0x101, 0x105, 0x106]));
+    }
+
+    #[test]
+    fn reassembles_multi_packet_pmt_from_misaligned_chunks() {
+        let streams: Vec<(u8, u16)> = (0..16).map(|n| (0x0F, 0x200 + n)).collect();
+        let map = pmt(&streams, 20);
+        assert!(map.len() > PACKET_LEN);
+        let mut stream = vec![0x00, 0x12];
+        stream.extend(pat());
+        stream.extend(map);
+        let mut reader = ProgramMapReader::default();
+        let found = stream.chunks(77).filter_map(|c| reader.push(c)).last();
+        assert_eq!(found.map(|pids| pids.len()), Some(16));
+    }
+
+    #[test]
+    fn ignores_corrupted_sections_and_survives_garbage() {
+        let mut reader = ProgramMapReader::default();
+        reader.push(&pat());
+        let mut map = pmt(&[(0x0F, 0x101)], 0);
+        map[25] ^= 0xFF;
+        assert_eq!(reader.push(&map), None);
+        let mut seed = 7u32;
+        let noise: Vec<u8> = (0..200_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if seed.is_multiple_of(9) {
+                    SYNC_BYTE
+                } else {
+                    (seed >> 24) as u8
+                }
+            })
+            .collect();
+        for chunk in noise.chunks(1316) {
+            reader.push(chunk);
+        }
+    }
+}

@@ -1,22 +1,20 @@
+//! Wire contract between `bme-engine` (source of truth) and `bme-control`.
+
 use serde::{Deserialize, Serialize};
 
-use crate::config::ColorSpace;
-use crate::delay::{DelayConfig, DelayPlan};
+use crate::delay::DelayConfig;
 use crate::error::CoreError;
 
-/// Default AAC priming delay (1024 samples @ 48 kHz = 21.333 ms).
-pub const DEFAULT_AAC_PRIMING_SAMPLES: u32 = 1024;
 /// Canonical internal audio sample rate across all buses (Hz).
 pub const CANONICAL_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
-
-/// Distinguishes simulated control-store state from live engine telemetry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionMode {
-    #[default]
-    Simulated,
-    LiveEngine,
-}
+/// AAC frame length; also the FFmpeg AAC encoder priming delay (21.333 ms at 48 kHz).
+pub const AAC_FRAME_SAMPLES: u32 = 1024;
+/// Highest discrete channel index supported by the audio bus.
+pub const MAX_DISCRETE_CHANNELS: u16 = 64;
+/// Matrix gain ceiling: anything above is an operator typo, not a mix.
+pub const MAX_GAIN_DB: f64 = 24.0;
+/// Longest click-free gain ramp accepted.
+pub const MAX_RAMP_MS: u32 = 5_000;
 
 /// Explicit media health for an ingest source (never inferred from black/silence).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,68 +25,75 @@ pub enum IngestHealth {
     Lost { since_ms: u64 },
 }
 
-/// Canonical video caps contract crossing ingest, contingency, and video graph boundaries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VideoCaps {
-    pub width: u32,
-    pub height: u32,
-    pub fps_num: u32,
-    pub fps_den: u32,
-    pub interlaced: bool,
-    pub color: ColorSpace,
-    pub bit_depth: u8,
-}
-
 /// Contingency switching mode exposed to Bitfocus Companion and Web UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContingencyMode {
+    #[default]
     Auto,
     ForceSlate,
     ForceLive,
 }
 
-/// Canonical discrete audio bus specification (`channel-mask=0`, 48 kHz F32LE).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioBusSpec {
-    pub sample_rate_hz: u32,
-    pub channel_count: u16,
-    pub unpositioned_mask: bool,
-    pub aac_priming_samples: u32,
-}
-
-impl AudioBusSpec {
-    /// Creates a canonical 48 kHz unpositioned discrete bus for `channel_count` channels.
-    pub fn discrete(channel_count: u16) -> Self {
-        Self {
-            sample_rate_hz: CANONICAL_AUDIO_SAMPLE_RATE_HZ,
-            channel_count,
-            unpositioned_mask: true,
-            aac_priming_samples: DEFAULT_AAC_PRIMING_SAMPLES,
-        }
-    }
-}
-
-/// Sparse gain/mute update for a live audio matrix cell (Step 4 click-free ramp).
+/// Gain/mute update for one live mix cell of a destination track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioGainMatrix {
     pub destination_id: String,
+    /// Zero-based index into the destination's `tracks`.
+    #[serde(default)]
+    pub track: usize,
+    /// One-based program channel.
     pub input_channel: u16,
+    /// 1 = left, 2 = right.
     pub output_channel: u16,
     pub gain_db: f64,
     pub muted: bool,
     pub ramp_ms: u32,
 }
 
-/// Discriminated union for isolated destination lifecycle states (zero boolean flags).
+impl AudioGainMatrix {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !(1..=MAX_DISCRETE_CHANNELS).contains(&self.input_channel) {
+            return Err(CoreError::InvalidChannelNumber {
+                channel: self.input_channel,
+                max: MAX_DISCRETE_CHANNELS,
+            });
+        }
+        if !(1..=2).contains(&self.output_channel) {
+            return Err(CoreError::InvalidChannelNumber {
+                channel: self.output_channel,
+                max: 2,
+            });
+        }
+        validate_gain_db("gain_db", self.gain_db)?;
+        if self.ramp_ms > MAX_RAMP_MS {
+            return Err(CoreError::invalid_field(
+                "ramp_ms",
+                format!("{} exceeds {MAX_RAMP_MS}", self.ramp_ms),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_gain_db(field: &str, gain_db: f64) -> Result<(), CoreError> {
+    if gain_db.is_finite() && gain_db <= MAX_GAIN_DB {
+        return Ok(());
+    }
+    Err(CoreError::invalid_field(
+        field,
+        format!("{gain_db} dB must be finite and <= {MAX_GAIN_DB} dB"),
+    ))
+}
+
+/// Isolated destination lifecycle states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum DestinationState {
     Stopped,
     Connecting,
-    Streaming {
-        bytes_sent: u64,
-    },
+    Streaming,
     Reconnecting {
         attempt: u32,
         next_retry_ms: u64,
@@ -97,64 +102,117 @@ pub enum DestinationState {
     Stopping,
 }
 
-/// Real media-progress liveness snapshot (HTTP 200 OK alone is never liveness).
+/// Operator command on one destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationAction {
+    Start,
+    Stop,
+    Reconnect,
+}
+
+/// Media-progress liveness snapshot (HTTP 200 OK alone is never liveness).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivenessMetrics {
-    pub input_last_frame_age_ms: u64,
-    pub encoded_last_packet_age_ms: u64,
+    /// `None` until the first frame ever arrives.
+    pub input_last_frame_age_ms: Option<u64>,
+    pub encoded_last_packet_age_ms: Option<u64>,
     pub contingency_slate_active: bool,
-    pub nvenc_active_sessions: u32,
+    pub ingest_sessions_total: u64,
+    pub ingest_frames_dropped_total: u64,
+    pub audio_clipped_samples_total: u64,
     pub process_open_fds: u64,
+    pub process_rss_bytes: u64,
 }
 
-/// Telemetry heartbeat pushed by a live `bme-engine` container into `bme-control`.
+/// Cumulative destination snapshot; counters never reset on reconnect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProgramTelemetryReport {
-    pub running: bool,
-    pub ingest_health: IngestHealth,
-    pub liveness: LivenessMetrics,
-    #[serde(default)]
-    pub destination_states: Vec<DestinationTelemetry>,
-}
-
-/// Per-destination state snapshot inside a live telemetry heartbeat.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DestinationTelemetry {
+pub struct DestinationStatus {
     pub id: String,
     pub state: DestinationState,
+    pub bytes_sent_total: u64,
+    pub failures_total: u64,
+    /// Access units discarded while congested (always whole GOP tails, never mid-GOP holes).
+    pub dropped_units_total: u64,
 }
 
-/// Contract 1 (Socket 1): pluggable ingest source (SRT -> DeckLink -> NDI / ST 2110).
-pub trait IngestAdapter {
-    fn id(&self) -> &str;
-    fn video_caps(&self) -> &VideoCaps;
-    fn audio_spec(&self) -> AudioBusSpec;
-    fn health(&self) -> IngestHealth;
+/// Full status served by `bme-engine` at `GET /v1/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub program_id: String,
+    pub uptime_ms: u64,
+    pub delays: DelayConfig,
+    pub contingency_mode: ContingencyMode,
+    pub ingest_health: IngestHealth,
+    pub liveness: LivenessMetrics,
+    pub destinations: Vec<DestinationStatus>,
 }
 
-/// Contract 2 (Socket 2): GPU-first video graph with pre-encode tee for SDR / dual HDR+SDR.
-pub trait VideoGraph {
-    fn profile_ids(&self) -> Vec<&str>;
-    fn request_keyframe(&self, profile_id: &str) -> Result<(), CoreError>;
+/// Command accepted by `bme-engine` at `POST /v1/command`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum EngineCommand {
+    /// Puts every destination on air.
+    Start,
+    /// Takes every destination off air; ingest and encoding keep running.
+    Stop,
+    SetContingency {
+        mode: ContingencyMode,
+    },
+    SetDelays {
+        delays: DelayConfig,
+    },
+    SetGain {
+        update: AudioGainMatrix,
+    },
+    Destination {
+        id: String,
+        action: DestinationAction,
+    },
 }
 
-/// Contract 3 (Socket 3): unpositioned discrete audio bus (`channel-mask=0`, 48 kHz F32LE).
-pub trait AudioBus {
-    fn spec(&self) -> AudioBusSpec;
-    fn apply_matrix_update(&mut self, update: AudioGainMatrix) -> Result<(), CoreError>;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Contract 4 (Socket 4): isolated per-destination pipeline (`appsink -> appsrc`, leaky, backoff).
-pub trait DestinationSink {
-    fn id(&self) -> &str;
-    fn state(&self) -> DestinationState;
-    fn start(&mut self) -> Result<(), CoreError>;
-    fn stop(&mut self) -> Result<(), CoreError>;
-    fn reconnect(&mut self) -> Result<(), CoreError>;
-}
+    fn gain(input: u16, output: u16, gain_db: f64, ramp_ms: u32) -> AudioGainMatrix {
+        AudioGainMatrix {
+            destination_id: "d".into(),
+            track: 0,
+            input_channel: input,
+            output_channel: output,
+            gain_db,
+            muted: false,
+            ramp_ms,
+        }
+    }
 
-/// Independent video/audio delay control contract (implemented by GStreamer queue/offset nodes).
-pub trait DelayController {
-    fn current_plan(&self) -> DelayPlan;
-    fn set_delays(&mut self, delays: DelayConfig) -> Result<DelayPlan, CoreError>;
+    #[test]
+    fn validates_gain_updates() {
+        assert!(gain(1, 2, -3.0, 20).validate().is_ok());
+        let rejected = [
+            gain(0, 1, 0.0, 0),
+            gain(65, 1, 0.0, 0),
+            gain(1, 3, 0.0, 0),
+            gain(1, 1, f64::INFINITY, 0),
+            gain(1, 1, 60.0, 0),
+            gain(1, 1, 0.0, 60_000),
+        ];
+        for update in rejected {
+            assert!(update.validate().is_err(), "{update:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_engine_command_wire_format_stable() {
+        let command = EngineCommand::Destination {
+            id: "srt".into(),
+            action: DestinationAction::Reconnect,
+        };
+        let json = serde_json::to_value(&command).expect("serialize command");
+        assert_eq!(
+            json,
+            serde_json::json!({"command": "destination", "id": "srt", "action": "reconnect"})
+        );
+    }
 }

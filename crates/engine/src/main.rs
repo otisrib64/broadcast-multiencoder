@@ -1,16 +1,27 @@
 use std::env;
+use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use bme_core::{validate_delays, AudioBusSpec, ProgramConfig};
+use anyhow::{anyhow, bail, Context, Result};
+use bme_core::{redact_secrets, EngineCommand, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
+use bme_engine::api::router;
+use bme_engine::engine::Engine;
+use bme_service::{check_exposure, log_event, shutdown_signal, ApiToken, Level};
 use serde_json::json;
+use tokio::net::TcpListener;
 
-fn print_usage() {
-    eprintln!("Usage: bme-engine <validate|plan> <config.yaml>");
-}
+const USAGE: &str = "Usage:
+  bme-engine validate <config.yaml>
+  bme-engine plan <config.yaml>
+  bme-engine run <config.yaml> [--api-bind 127.0.0.1:9100] [--off-air]
+
+  --off-air   start with every destination stopped, waiting for an API command
+  BME_API_TOKEN is required to bind the API beyond loopback";
+const DEFAULT_API_BIND: &str = "127.0.0.1:9100";
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
-    let audio = AudioBusSpec::discrete(cfg.declared_channel_count());
-    let delay_plan = validate_delays(cfg.delays).expect("validated config always has valid delays");
     let profiles: serde_json::Map<String, serde_json::Value> = cfg
         .video_profiles
         .iter()
@@ -45,9 +56,9 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
                 "video_profile": d.video_profile,
                 "video_bitrate_kbps": video_bitrate_kbps,
                 "audio_bitrate_kbps": cfg.destination_audio_bitrate_kbps(d),
+                "audio_tracks": cfg.destination_tracks(d).len(),
                 "transport_bitrate_kbps": d.transport_bitrate_kbps,
                 "url_env": d.url_env,
-                "isolated_pipeline": true,
             })
         })
         .collect();
@@ -61,65 +72,126 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
             "color": cfg.input.video.color.as_str(),
             "latency_ms": cfg.input.latency_ms,
         },
-        "delays": delay_plan,
+        "delays": {
+            "video_ms": cfg.delays.video_ms,
+            "audio_ms": cfg.delays.audio_ms,
+            "net_av_offset_ms": cfg.delays.net_av_offset_ms(),
+        },
         "video_profiles": profiles,
-        "audio_bus": audio,
+        "audio_bus": {
+            "sample_rate_hz": CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+            "channel_count": cfg.declared_channel_count(),
+        },
         "destinations": destinations,
     })
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    if args.len() != 3 {
-        print_usage();
-        return Err("expected subcommand and config path".to_string());
-    }
-    let cmd = args[1].as_str();
-    let path = args[2].as_str();
-    let cfg = ProgramConfig::from_file(path).map_err(|e| e.to_string())?;
+struct RunOptions {
+    api_bind: SocketAddr,
+    on_air: bool,
+}
 
-    match cmd {
-        "validate" => {
-            println!(
-                "{}",
-                json!({
-                    "level": "INFO",
-                    "operation": "config_validate",
-                    "status": "ok",
-                    "program_id": cfg.program.id,
-                    "channels": cfg.declared_channel_count(),
-                    "destinations": cfg.destinations.len(),
-                })
-            );
+fn parse_run_options(args: &[String]) -> Result<RunOptions> {
+    let mut options = RunOptions {
+        api_bind: DEFAULT_API_BIND.parse()?,
+        on_air: true,
+    };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--off-air" => options.on_air = false,
+            "--api-bind" => {
+                let value = rest.next().context("missing value for --api-bind")?;
+                options.api_bind = value
+                    .parse()
+                    .with_context(|| format!("invalid --api-bind '{value}'"))?;
+            }
+            other => bail!("unknown option '{other}'\n{USAGE}"),
+        }
+    }
+    Ok(options)
+}
+
+fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
+    let token = ApiToken::from_env().map_err(|e| anyhow!(e))?;
+    check_exposure(options.api_bind, token.as_ref()).map_err(|e| anyhow!(e))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    // Bind first: a taken port must fail before anything goes on air.
+    let listener = runtime
+        .block_on(TcpListener::bind(options.api_bind))
+        .with_context(|| format!("bind engine API on {}", options.api_bind))?;
+
+    let engine = Engine::start(cfg, &|name| env::var(name).ok())?;
+    log_event(
+        Level::Info,
+        "engine_started",
+        json!({ "program": cfg.program.id, "api": options.api_bind.to_string() }),
+    );
+    if options.on_air {
+        engine.execute(EngineCommand::Start)?;
+    }
+    let app = router(engine.clone(), token);
+    let supervised = engine.clone();
+    let outcome = runtime.block_on(async move {
+        let supervisor = tokio::task::spawn_blocking(move || supervised.supervise());
+        tokio::select! {
+            result = supervisor => result.context("supervisor thread").and_then(|r| r),
+            result = async { axum::serve(listener, app).await } => {
+                result.context("engine API")
+            }
+            () = shutdown_signal() => Ok(()),
+        }
+    });
+    engine.stop(SHUTDOWN_GRACE);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    log_event(
+        Level::Info,
+        "engine_stopped",
+        json!({ "program": cfg.program.id }),
+    );
+    outcome
+}
+
+fn dispatch(args: &[String]) -> Result<()> {
+    let [command, path, options @ ..] = args else {
+        bail!("expected a subcommand and a config path\n{USAGE}");
+    };
+    let cfg = ProgramConfig::from_file(path)?;
+    match (command.as_str(), options) {
+        ("validate", []) => {
+            let summary = json!({
+                "operation": "config_validate",
+                "status": "ok",
+                "program_id": cfg.program.id,
+                "channels": cfg.declared_channel_count(),
+                "destinations": cfg.destinations.len(),
+            });
+            println!("{summary}");
             Ok(())
         }
-        "plan" => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&summarize_plan(&cfg))
-                    .map_err(|e| format!("serialize plan: {e}"))?
-            );
+        ("plan", []) => {
+            println!("{}", serde_json::to_string_pretty(&summarize_plan(&cfg))?);
             Ok(())
         }
-        other => {
-            print_usage();
-            Err(format!("unknown subcommand '{other}'"))
-        }
+        ("run", options) => run_program(&cfg, &parse_run_options(options)?),
+        _ => bail!("unknown subcommand '{command}'\n{USAGE}"),
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    match run(&args) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!(
-                "{}",
-                json!({
-                    "level": "ERROR",
-                    "operation": "bme_engine",
-                    "error": bme_core::redact_secrets(&msg),
-                })
-            );
+        Err(err) => {
+            let error = redact_secrets(&format!("{err:#}"));
+            log_event(Level::Error, "bme_engine", json!({ "error": error }));
             ExitCode::FAILURE
         }
     }
@@ -138,7 +210,6 @@ mod tests {
         let summary = summarize_plan(&cfg);
         assert_eq!(summary["program_id"], "pgm1");
         assert_eq!(summary["audio_bus"]["sample_rate_hz"], 48_000);
-        assert_eq!(summary["audio_bus"]["unpositioned_mask"], true);
         assert_eq!(summary["destinations"].as_array().map(Vec::len), Some(3));
     }
 

@@ -7,19 +7,22 @@ pub mod config;
 pub mod contracts;
 pub mod delay;
 pub mod error;
+pub mod media;
 pub mod redaction;
 pub mod srt_uri;
 
 pub use config::{
-    ChromaSubsampling, ColorSpace, DestinationConfig, DestinationProtocol, InterlacePolicy,
-    ProgramConfig, RateControlMode, ReconnectPolicy, VideoCodec, VideoEncoder, VideoProfile,
+    AudioLayout, ChannelContribution, ChromaSubsampling, ColorSpace, DestinationConfig,
+    DestinationProtocol, InterlacePolicy, ProgramConfig, RateControlMode, ReconnectPolicy, SrtMode,
+    VideoCodec, VideoEncoder, VideoProfile,
 };
 pub use contracts::{
-    AudioBus, AudioBusSpec, AudioGainMatrix, ContingencyMode, DelayController, DestinationSink,
-    DestinationState, ExecutionMode, IngestAdapter, IngestHealth, LivenessMetrics,
-    ProgramTelemetryReport, VideoCaps, VideoGraph,
+    AudioGainMatrix, ContingencyMode, DestinationAction, DestinationState, DestinationStatus,
+    EngineCommand, EngineStatus, IngestHealth, LivenessMetrics, AAC_FRAME_SAMPLES,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ, MAX_DISCRETE_CHANNELS,
 };
-pub use delay::{validate_delays, DelayConfig, DelayPlan, DELAY_QUEUE_HEADROOM_MS, MAX_DELAY_MS};
+pub use delay::{validate_delays, DelayConfig, MAX_DELAY_MS};
 pub use error::CoreError;
+pub use media::{FrameRate, Resolution, VideoFormat};
 pub use redaction::redact_secrets;
 pub use srt_uri::{validate_rtmp_uri, validate_srt_uri};

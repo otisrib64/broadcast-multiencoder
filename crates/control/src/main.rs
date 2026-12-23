@@ -2,150 +2,111 @@ use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use bme_control::{build_router, ControlStore};
-use bme_core::ProgramConfig;
+use anyhow::{anyhow, bail, Context, Result};
+use bme_control::{build_router, ControlStore, EngineClient};
+use bme_core::{redact_secrets, ProgramConfig};
+use bme_service::{check_exposure, log_event, shutdown_signal, ApiToken, Level};
 use serde_json::json;
 use tokio::net::TcpListener;
+
+const USAGE: &str = "Usage:
+  bme-control [--bind 127.0.0.1:8080] --config <program.yaml>... --engine <program-id>=http://host:port...
+
+  BME_API_TOKEN is required to bind beyond loopback and is also presented to the engines";
+const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
 struct CliArgs {
     bind: SocketAddr,
     config_paths: Vec<String>,
+    engines: Vec<(String, String)>,
 }
 
-fn parse_args(args: &[String]) -> Result<CliArgs, String> {
-    let mut bind: SocketAddr = "127.0.0.1:8080"
-        .parse()
-        .expect("valid default loopback bind address");
-    let mut config_paths = Vec::new();
-    let mut idx = 1;
-
-    while idx < args.len() {
-        match args[idx].as_str() {
+fn parse_args(args: &[String]) -> Result<CliArgs> {
+    let mut cli = CliArgs {
+        bind: DEFAULT_BIND.parse()?,
+        config_paths: Vec::new(),
+        engines: Vec::new(),
+    };
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest
+            .next()
+            .with_context(|| format!("unknown argument or missing value: '{flag}'\n{USAGE}"))?;
+        match flag.as_str() {
             "--bind" => {
-                let raw = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing value for --bind".to_string())?;
-                bind = raw
+                cli.bind = value
                     .parse()
-                    .map_err(|e| format!("invalid --bind '{raw}': {e}"))?;
-                idx += 2;
+                    .with_context(|| format!("invalid --bind '{value}'"))?;
             }
-            "--config" => {
-                let raw = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "missing value for --config".to_string())?;
-                config_paths.push(raw.clone());
-                idx += 2;
+            "--config" => cli.config_paths.push(value.clone()),
+            "--engine" => {
+                let (id, url) = value
+                    .split_once('=')
+                    .with_context(|| format!("--engine '{value}' must be <program-id>=<url>"))?;
+                cli.engines.push((id.to_string(), url.to_string()));
             }
-            "--help" | "-h" => {
-                println!("Usage: bme-control [--bind 127.0.0.1:8080] [--config program.yaml]...");
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown argument '{other}'")),
+            other => bail!("unknown argument '{other}'\n{USAGE}"),
         }
     }
-
-    Ok(CliArgs { bind, config_paths })
+    Ok(cli)
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+fn build_store(cli: &CliArgs, token: Option<&ApiToken>) -> Result<ControlStore> {
+    let configs = cli
+        .config_paths
+        .iter()
+        .map(|path| ProgramConfig::from_file(path).with_context(|| format!("load {path}")))
+        .collect::<Result<Vec<_>>>()?;
+    let clients = cli
+        .engines
+        .iter()
+        .map(|(id, url)| EngineClient::new(id, url, token.cloned()).map_err(|e| anyhow!(e)))
+        .collect::<Result<Vec<_>>>()?;
+    ControlStore::new(&configs, clients).map_err(|e| anyhow!(e))
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
+async fn serve(args: &[String]) -> Result<()> {
+    let cli = parse_args(args)?;
+    let token = ApiToken::from_env().map_err(|e| anyhow!(e))?;
+    check_exposure(cli.bind, token.as_ref()).map_err(|e| anyhow!(e))?;
+    let store = build_store(&cli, token.as_ref())?;
+    let listener = TcpListener::bind(cli.bind)
+        .await
+        .with_context(|| format!("bind control API on {}", cli.bind))?;
+    store.spawn_pollers();
+    log_event(
+        Level::Info,
+        "control_started",
+        json!({
+            "address": cli.bind.to_string(),
+            "programs": cli.config_paths.len(),
+            "engines": cli.engines.len(),
+        }),
+    );
+    // Open WebSockets would hold a graceful shutdown forever, and no state is lost by closing them.
     tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+        result = async { axum::serve(listener, build_router(store, token)).await } => {
+            result.context("control API")?;
+        }
+        () = shutdown_signal() => {}
     }
+    log_event(Level::Info, "control_stopped", json!({}));
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let raw_args: Vec<String> = env::args().collect();
-    let cli = match parse_args(&raw_args) {
-        Ok(parsed) => parsed,
+    let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match serve(&args).await {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!(
-                "{}",
-                json!({ "level": "ERROR", "operation": "cli_parse", "error": err })
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut configs = Vec::with_capacity(cli.config_paths.len());
-    for path in &cli.config_paths {
-        match ProgramConfig::from_file(path) {
-            Ok(cfg) => configs.push(cfg),
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    json!({
-                        "level": "ERROR",
-                        "operation": "load_config",
-                        "path": path,
-                        "error": bme_core::redact_secrets(&err.to_string()),
-                    })
-                );
-                return ExitCode::FAILURE;
-            }
+            let error = redact_secrets(&format!("{err:#}"));
+            log_event(Level::Error, "bme_control", json!({ "error": error }));
+            ExitCode::FAILURE
         }
     }
-
-    let store = ControlStore::from_configs(&configs);
-    let app = build_router(store);
-    let listener = match TcpListener::bind(cli.bind).await {
-        Ok(l) => l,
-        Err(err) => {
-            eprintln!(
-                "{}",
-                json!({
-                    "level": "ERROR",
-                    "operation": "bind",
-                    "address": cli.bind.to_string(),
-                    "error": err.to_string(),
-                })
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-
-    println!(
-        "{}",
-        json!({
-            "level": "INFO",
-            "operation": "control_started",
-            "address": cli.bind.to_string(),
-            "programs": configs.len(),
-        })
-    );
-
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        eprintln!(
-            "{}",
-            json!({ "level": "ERROR", "operation": "serve", "error": err.to_string() })
-        );
-        return ExitCode::FAILURE;
-    }
-
-    println!(
-        "{}",
-        json!({ "level": "INFO", "operation": "control_stopped" })
-    );
-    ExitCode::SUCCESS
 }

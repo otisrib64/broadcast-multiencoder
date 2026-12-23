@@ -68,6 +68,9 @@ pub enum CoreError {
         max_ms: u64,
     },
 
+    #[error("invalid '{field}': {reason}")]
+    InvalidField { field: String, reason: String },
+
     #[error("program must define at least one destination")]
     EmptyDestinations,
 
@@ -76,4 +79,13 @@ pub enum CoreError {
 
     #[error("read config file '{path}': {message}")]
     Io { path: String, message: String },
+}
+
+impl CoreError {
+    pub fn invalid_field(field: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::InvalidField {
+            field: field.into(),
+            reason: reason.into(),
+        }
+    }
 }
