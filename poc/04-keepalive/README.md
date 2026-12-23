@@ -4,7 +4,7 @@ Proves that when a live primary input stalls or drops mid-stream, the pipeline k
 
 ## Files
 
-- `keepalive_poc.py` — Runs a live GStreamer pipeline with independent video and audio `fallbackswitch` elements (`priority=0` primary, `priority=1` black/silence fallback), followed by `videorate`/`audiorate` to bridge detection windows and prevent recovery timestamp overlaps. A timed buffer-drop probe simulates a multi-second primary outage and emits structured JSONL transition events (`fallbackswitch_active`).
+- `keepalive_poc.py` — Runs a live GStreamer pipeline with independent video and audio `fallbackswitch` elements (`priority=0` primary, `priority=1` black/silence fallback), followed by `videorate`/`audiorate` (`tolerance=0` on `audiorate` because its 40 ms default allows `fallbackswitch`'s ~16 ms recovery overlap to leak as a backward audio PTS jump). A timed buffer-drop probe simulates a multi-second primary outage and emits structured JSONL transition events (`fallbackswitch_active`).
 - `pts_continuity.py` — Validates the recorded MPEG-TS output with `ffprobe`: unwraps 33-bit PTS wraparound, asserts **zero backward PTS jumps**, asserts **maximum inter-packet gap ≤ threshold** (proving fallback bridged the outage), verifies minimum duration, and confirms both video and audio completed a `primary -> fallback -> primary` cycle.
 - `test_pts_continuity.py` — Pure-Python unit tests (run in `pytest` without requiring `gi`/GStreamer).
 - `run_stage7.sh` — End-to-end Stage 7 runner executed in GitHub Actions CI and periodic regression runs.

@@ -112,7 +112,7 @@ def build_video_branch(
     cfg: KeepAliveConfig,
     gate: DropGate,
     mux: Gst.Element,
-) -> tuple[Gst.Element, dict[str, str]]:
+) -> tuple[Gst.Element, dict[str, str], Gst.Element]:
     video_caps = Gst.Caps.from_string(
         f"video/x-raw,format=I420,width={cfg.width},height={cfg.height},"
         f"framerate={cfg.fps}/1,colorimetry=bt709"
@@ -162,7 +162,7 @@ def build_video_branch(
     if enc_q.get_static_pad("src").link(mux.request_pad_simple("sink_%d")) != Gst.PadLinkReturn.OK:
         raise RuntimeError("failed to link video branch to mpegtsmux")
 
-    return vswitch, {prim_pad.get_name(): "primary", fb_pad.get_name(): "fallback"}
+    return vswitch, {prim_pad.get_name(): "primary", fb_pad.get_name(): "fallback"}, vrate
 
 
 def build_audio_branch(
@@ -170,7 +170,7 @@ def build_audio_branch(
     cfg: KeepAliveConfig,
     gate: DropGate,
     mux: Gst.Element,
-) -> tuple[Gst.Element, dict[str, str]]:
+) -> tuple[Gst.Element, dict[str, str], Gst.Element]:
     audio_caps = Gst.Caps.from_string(
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2"
     )
@@ -188,7 +188,9 @@ def build_audio_branch(
         timeout=cfg.timeout_ms * NS_PER_MS,
         auto_switch=True,
     )
-    arate = make_element("audiorate", "a_rate")
+    # tolerance=0 is required: audiorate defaults to 40 ms tolerance, which lets
+    # fallbackswitch's ~16 ms recovery overlap (gst-plugins-rs imp.rs:1112) leak as a backward PTS jump.
+    arate = make_element("audiorate", "a_rate", tolerance=0)
     out_caps = make_element("capsfilter", "a_out_caps", caps=audio_caps)
     enc = make_element("avenc_aac", "a_enc", bitrate=128000)
     parse = make_element("aacparse", "a_parse")
@@ -212,7 +214,7 @@ def build_audio_branch(
     if enc_q.get_static_pad("src").link(mux.request_pad_simple("sink_%d")) != Gst.PadLinkReturn.OK:
         raise RuntimeError("failed to link audio branch to mpegtsmux")
 
-    return aswitch, {prim_pad.get_name(): "primary", fb_pad.get_name(): "fallback"}
+    return aswitch, {prim_pad.get_name(): "primary", fb_pad.get_name(): "fallback"}, arate
 
 
 def attach_active_pad_logger(switch: Gst.Element, stream: str, pad_roles: dict[str, str]) -> None:
@@ -243,8 +245,8 @@ def run_keepalive(cfg: KeepAliveConfig) -> int:
     link_elements(mux, sink)
 
     gate = DropGate(cfg.drop_start_s, cfg.drop_end_s)
-    vswitch, v_roles = build_video_branch(pipeline, cfg, gate, mux)
-    aswitch, a_roles = build_audio_branch(pipeline, cfg, gate, mux)
+    vswitch, v_roles, vrate = build_video_branch(pipeline, cfg, gate, mux)
+    aswitch, a_roles, arate = build_audio_branch(pipeline, cfg, gate, mux)
     attach_active_pad_logger(vswitch, "video", v_roles)
     attach_active_pad_logger(aswitch, "audio", a_roles)
 
@@ -310,6 +312,10 @@ def run_keepalive(cfg: KeepAliveConfig) -> int:
         "keepalive_complete",
         dropped_video=gate.dropped_counts["video"],
         dropped_audio=gate.dropped_counts["audio"],
+        videorate_duplicate=vrate.get_property("duplicate"),
+        videorate_drop=vrate.get_property("drop"),
+        audiorate_add=arate.get_property("add"),
+        audiorate_drop=arate.get_property("drop"),
         exit_code=outcome["code"],
     )
     return outcome["code"]
