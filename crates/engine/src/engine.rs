@@ -38,6 +38,7 @@ pub struct Engine {
     delays: Mutex<DelayConfig>,
     fanout: Mutex<Sender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
+    ingest_thread: thread::JoinHandle<()>,
     destinations: Vec<DestinationHandle>,
     last_video_ms: Arc<AtomicI64>,
     slate_switches: AtomicU64,
@@ -99,7 +100,7 @@ impl Engine {
         program.play()?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let monitor = Arc::new(IngestMonitor::new(clock.clone()));
-        Ingest::new(
+        let ingest_thread = Ingest::new(
             cfg,
             input,
             clock.clone(),
@@ -117,6 +118,7 @@ impl Engine {
             delays: Mutex::new(cfg.delays),
             fanout: Mutex::new(sender),
             ingest: monitor,
+            ingest_thread,
             destinations,
             last_video_ms,
             slate_switches: AtomicU64::new(0),
@@ -247,11 +249,23 @@ impl Engine {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }
         let deadline = std::time::Instant::now() + grace;
-        let all_finished = || self.destinations.iter().all(|d| d.thread.is_finished());
-        while !all_finished() && std::time::Instant::now() < deadline {
+        // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
+        while !self.has_finished() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
+        if !self.has_finished() {
+            let grace_ms = grace.as_millis() as u64;
+            log_event(
+                Level::Warn,
+                "shutdown_incomplete",
+                json!({ "grace_ms": grace_ms }),
+            );
+        }
         self.program.stop();
+    }
+
+    fn has_finished(&self) -> bool {
+        self.ingest_thread.is_finished() && self.destinations.iter().all(|d| d.thread.is_finished())
     }
 }
 
