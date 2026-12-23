@@ -88,8 +88,11 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -v /tmp/gpl:/gpl "$QA_IMAGE" \
             cp -L "$lib/libavcodec.so.62" "$lib/gstreamer-1.0/libgstx264.so" /gpl/
           for target in "libavcodec.so.62:$lib/libavcodec.so.62" "libgstx264.so:$lib/gstreamer-1.0/libgstx264.so"; do
-            if docker run --rm -v "/tmp/gpl/${target%%:*}:${target#*:}:ro" "$ENGINE_IMAGE" bme-zero-gpl-gate; then
-              echo "::error::the gate accepted ${target%%:*}"
+            # It must fail, and must name the injected file as the reason.
+            if docker run --rm -v "/tmp/gpl/${target%%:*}:${target#*:}:ro" "$ENGINE_IMAGE" bme-zero-gpl-gate 2>/tmp/gate.log \
+              || ! grep -F "ZERO-GPL GATE:" /tmp/gate.log | grep -F "${target%%:*}"; then
+              echo "::error::the gate did not reject ${target%%:*}"
+              cat /tmp/gate.log
               exit 1
             fi
           done
