@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -15,9 +16,12 @@ from typing import Final
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 TOKEN: Final[str] = "e2e-test-token-0123456789"
+# 720 lets a 2-core CI runner keep real time; the interlaced scenario is always 1080i.
+PROGRESSIVE_HEIGHT: Final[int] = int(os.environ.get("BME_E2E_HEIGHT", "1080"))
 PASSPHRASE: Final[str] = "e2e-passphrase-42"
 STREAM_KEY: Final[str] = "e2e-secret-key"
-ENGINE_BIN: Final[str] = os.environ.get("BME_ENGINE", "bme-engine")
+# May be a whole command line, e.g. "docker run ... <image> bme-engine", to test a built image.
+ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme-engine"))
 
 sys.path.insert(0, str(ROOT / "poc" / "01-synthetic"))
 from channels import create_channel  # noqa: E402
@@ -28,7 +32,8 @@ class CheckFailed(AssertionError):
 
 
 def program_yaml(encoder: str, interlaced: bool, bframes: int, recovery_ms: int) -> str:
-    scan, fps, gop = ("1080i5994", "30000/1001", 30) if interlaced else ("1080p5994", "60000/1001", 60)
+    height = 1080 if interlaced else PROGRESSIVE_HEIGHT
+    scan, fps, gop = ("1080i5994", "30000/1001", 30) if interlaced else (f"{height}p5994", "60000/1001", 60)
     audio_map = "\n".join(
         f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(8)
     )
@@ -49,7 +54,7 @@ video_profiles:
   main:
     codec: h264
     encoder: {encoder}
-    resolution: 1920x1080
+    resolution: {height * 16 // 9}x{height}
     fps: {fps}
     interlaced: preserve
     rate_control: cbr
@@ -114,7 +119,7 @@ class Rig:
             "RTMP_URL": f"rtmp://127.0.0.1:{self.rtmp_port}/live", "RTMP_KEY": STREAM_KEY,
             "BME_API_TOKEN": TOKEN,
         }
-        command = [ENGINE_BIN, "run", str(self.config), "--api-bind", f"127.0.0.1:{self.api_port}", *options]
+        command = [*ENGINE_COMMAND, "run", str(self.config), "--api-bind", f"127.0.0.1:{self.api_port}", *options]
         self._spawn("engine", command, env)
         self.wait_for(lambda: self.status() is not None, 10, "engine API up")
 
@@ -153,6 +158,7 @@ paths:
         self._spawn("sender", [
             sys.executable, "poc/02-srt/sender.py", "--destination", destination,
             "--duration", str(seconds), "--format", "i" if self.interlaced else "p",
+            "--height", str(1080 if self.interlaced else PROGRESSIVE_HEIGHT),
         ])
 
     def signal(self, name: str, signum: int) -> None:

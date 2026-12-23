@@ -48,6 +48,7 @@ class Config:
     duration_seconds: float
     format: Format
     compensate_aac_delay_samples: int
+    height: int = 1080
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,9 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration", type=positive_float, default=12.0)
     parser.add_argument("--format", choices=("p", "i"), default="p")
     parser.add_argument(
+        "--height", type=int, choices=(720, 1080), default=1080, help="raster; 720 is progressive only"
+    )
+    parser.add_argument(
         "--compensate-aac-delay-samples",
         type=non_negative_samples,
         default=DEFAULT_AAC_DELAY_SAMPLES,
@@ -101,11 +105,14 @@ def normalize_destination(destination: str) -> str:
 def read_config() -> Config:
     args = create_parser().parse_args()
     video_format: Format = args.format
+    if video_format == "i" and args.height != 1080:
+        raise ValueError("--format i requires --height 1080")
     return Config(
         destination=normalize_destination(args.destination),
         duration_seconds=args.duration,
         format=video_format,
         compensate_aac_delay_samples=args.compensate_aac_delay_samples,
+        height=args.height,
     )
 
 
@@ -145,8 +152,9 @@ def pair_selection_matrix(pair: int) -> str:
 
 
 def video_description(config: Config, counts: BufferCounts) -> str:
+    raster = f"width={config.height * 16 // 9},height={config.height}"
     caps_p = (
-        "video/x-raw,format=I420,width=1920,height=1080,framerate=60000/1001,"
+        f"video/x-raw,format=I420,{raster},framerate=60000/1001,"
         "colorimetry=bt709,interlace-mode=progressive"
     )
     parts = [

@@ -279,13 +279,13 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     full = encoder == "x264"
     bframes = 2 if full else 0
     available: dict[str, Scenario] = {
-        "baseline_1080p": (baseline, {"bframes": bframes}),
+        "baseline_progressive": (baseline, {"bframes": bframes}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
     }
     if full:
-        available["baseline_1080i"] = (baseline, {"interlaced": True})
+        available["baseline_interlaced"] = (baseline, {"interlaced": True})
     return available
 
 
