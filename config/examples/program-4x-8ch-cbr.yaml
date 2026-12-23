@@ -43,7 +43,7 @@ delays:
   audio_ms: 40
 
 contingency:
-  slate: /app/assets/be-right-back.png
+  # slate: /app/config/slate.png   # optional PNG; black when omitted
   failover_confirm_ms: 1000
   recovery_confirm_ms: 3000
   recovery: automatic

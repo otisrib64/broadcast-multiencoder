@@ -1,0 +1,327 @@
+//! Wires ingest, program, fan-out, and destinations into one supervised program.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use bme_core::{
+    validate_delays, CoreError, DelayConfig, DestinationAction, EngineCommand, EngineStatus,
+    LivenessMetrics, ProgramConfig, VideoCodec, VideoProfile,
+};
+use bme_service::{log_event, Level};
+use gstreamer as gst;
+use serde_json::json;
+
+use crate::clock::ProgramClock;
+use crate::contingency::{Contingency, OnAir};
+use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
+use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
+use crate::ingest::{Ingest, IngestMonitor};
+use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
+use crate::settings::{self, EnvLookup};
+
+const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
+/// The encoder is clock-driven: silence this long means it is wedged.
+const ENCODER_STALL_MS: u64 = 5_000;
+const ENCODER_START_GRACE_MS: u64 = 15_000;
+
+pub struct Engine {
+    program_id: String,
+    clock: ProgramClock,
+    program: Arc<ProgramPipeline>,
+    contingency: Mutex<Contingency>,
+    is_on_slate: AtomicBool,
+    delays: Mutex<DelayConfig>,
+    fanout: Mutex<Sender<FanoutInput>>,
+    ingest: Arc<IngestMonitor>,
+    ingest_thread: thread::JoinHandle<()>,
+    destinations: Vec<DestinationHandle>,
+    last_video_ms: Arc<AtomicI64>,
+    slate_switches: AtomicU64,
+    shutdown: Arc<AtomicBool>,
+}
+
+/// Profiles actually referenced by a destination, in stable order.
+fn used_profiles(cfg: &ProgramConfig) -> Vec<(&str, &VideoProfile)> {
+    cfg.video_profiles
+        .iter()
+        .filter(|(name, _)| cfg.destinations.iter().any(|d| &d.video_profile == *name))
+        .map(|(name, profile)| (name.as_str(), profile))
+        .collect()
+}
+
+impl Engine {
+    pub fn start(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<Arc<Self>> {
+        settings::ensure_supported(cfg)?;
+        gst::init().context("initialize GStreamer")?;
+        program::check_elements(cfg)?;
+        let input = settings::input_endpoint(cfg, lookup)?;
+        let clock = ProgramClock::start();
+        let profiles = used_profiles(cfg);
+        let (specs, tracks) = plan_destinations(cfg, &profiles, lookup)?;
+
+        let (sender, receiver) = channel();
+        let unit_sender = sender.clone();
+        let raw_profiles: Vec<&VideoProfile> = profiles.iter().map(|(_, p)| *p).collect();
+        let program = Arc::new(ProgramPipeline::build(
+            cfg,
+            &raw_profiles,
+            tracks,
+            clock.clone(),
+            Arc::new(move |unit| {
+                // The fan-out only disappears at shutdown.
+                let _ = unit_sender.send(FanoutInput::Unit(unit));
+            }),
+        )?);
+
+        let destinations = specs
+            .into_iter()
+            .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
+            .collect::<Result<Vec<_>>>()?;
+        let last_video_ms = Arc::new(AtomicI64::new(-1));
+        let fanout = Fanout {
+            clock: clock.clone(),
+            delays: cfg.delays,
+            consumers: destinations
+                .iter()
+                .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
+                .collect(),
+            request_keyframe: keyframe_requester(&program),
+            last_video_ms: last_video_ms.clone(),
+        };
+        thread::Builder::new()
+            .name("fanout".into())
+            .spawn(move || fanout.run(receiver))?;
+
+        program.play()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let monitor = Arc::new(IngestMonitor::new(clock.clone()));
+        let ingest_thread = Ingest::new(
+            cfg,
+            input,
+            clock.clone(),
+            program.feed.clone(),
+            monitor.clone(),
+        )
+        .spawn(shutdown.clone())?;
+
+        let engine = Arc::new(Self {
+            program_id: cfg.program.id.clone(),
+            clock,
+            program,
+            contingency: Mutex::new(Contingency::new(&cfg.contingency)),
+            is_on_slate: AtomicBool::new(true),
+            delays: Mutex::new(cfg.delays),
+            fanout: Mutex::new(sender),
+            ingest: monitor,
+            ingest_thread,
+            destinations,
+            last_video_ms,
+            slate_switches: AtomicU64::new(0),
+            shutdown,
+        });
+        Ok(engine)
+    }
+
+    /// Supervises until shutdown. An error is fatal: the container must restart.
+    pub fn supervise(&self) -> Result<()> {
+        while !self.shutdown.load(Ordering::Relaxed) {
+            if let Some(error) = self.program.poll_error(SUPERVISOR_TICK) {
+                bail!("program pipeline: {error}");
+            }
+            self.update_contingency();
+            self.check_encoder_progress()?;
+        }
+        Ok(())
+    }
+
+    fn update_contingency(&self) {
+        let last_frame = self.ingest.last_frame_ms();
+        let on_air = lock(&self.contingency).tick(self.clock.now_ms(), last_frame);
+        let on_slate = on_air == OnAir::Slate;
+        if self.is_on_slate.swap(on_slate, Ordering::Relaxed) == on_slate {
+            return;
+        }
+        self.program.set_on_air(on_air);
+        let switches = self.slate_switches.fetch_add(1, Ordering::Relaxed) + 1;
+        let level = if on_slate { Level::Warn } else { Level::Info };
+        let on_air = if on_slate { "slate" } else { "live" };
+        log_event(
+            level,
+            "contingency",
+            json!({ "on_air": on_air, "switches": switches }),
+        );
+    }
+
+    fn encoded_age_ms(&self) -> Option<u64> {
+        let last = u64::try_from(self.last_video_ms.load(Ordering::Relaxed)).ok()?;
+        Some(self.clock.now_ms().saturating_sub(last))
+    }
+
+    fn check_encoder_progress(&self) -> Result<()> {
+        let is_wedged = match self.encoded_age_ms() {
+            Some(age) => age > ENCODER_STALL_MS,
+            None => self.clock.now_ms() > ENCODER_START_GRACE_MS,
+        };
+        if is_wedged {
+            bail!("video encoder produced nothing for {ENCODER_STALL_MS} ms");
+        }
+        Ok(())
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        let now = self.clock.now_ms();
+        let (open_fds, rss_bytes) = process_usage();
+        EngineStatus {
+            program_id: self.program_id.clone(),
+            uptime_ms: now,
+            delays: *lock(&self.delays),
+            contingency_mode: lock(&self.contingency).mode(),
+            ingest_health: self.ingest.health(),
+            liveness: LivenessMetrics {
+                input_last_frame_age_ms: self
+                    .ingest
+                    .last_frame_ms()
+                    .map(|at| now.saturating_sub(at)),
+                encoded_last_packet_age_ms: self.encoded_age_ms(),
+                contingency_slate_active: self.is_on_slate.load(Ordering::Relaxed),
+                ingest_sessions_total: self.ingest.sessions(),
+                ingest_frames_dropped_total: self.program.feed.dropped_frames(),
+                audio_clipped_samples_total: self.program.clipped_samples(),
+                process_open_fds: open_fds,
+                process_rss_bytes: rss_bytes,
+            },
+            destinations: self.destinations.iter().map(|d| d.inlet.status()).collect(),
+        }
+    }
+
+    /// Applies one operator command, or explains why it cannot.
+    pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
+        log_event(Level::Info, "command", json!({ "request": command }));
+        match command {
+            EngineCommand::Start => self.command_all(DestinationAction::Start),
+            EngineCommand::Stop => self.command_all(DestinationAction::Stop),
+            EngineCommand::SetContingency { mode } => lock(&self.contingency).set_mode(mode),
+            EngineCommand::SetDelays { delays } => {
+                validate_delays(delays)?;
+                *lock(&self.delays) = delays;
+                let _ = lock(&self.fanout).send(FanoutInput::SetDelays(delays));
+            }
+            EngineCommand::SetGain { update } => {
+                update.validate()?;
+                if !self.program.apply_gain(&update) {
+                    return Err(CoreError::invalid_field(
+                        "destination_id/track",
+                        format!("no track {} in '{}'", update.track, update.destination_id),
+                    ));
+                }
+            }
+            EngineCommand::Destination { id, action } => {
+                let target = self.destinations.iter().find(|d| d.inlet.status().id == id);
+                let Some(target) = target else {
+                    return Err(CoreError::invalid_field(
+                        "destination",
+                        format!("unknown '{id}'"),
+                    ));
+                };
+                let _ = target.commands.send(DestinationCommand::Action(action));
+            }
+        }
+        Ok(())
+    }
+
+    fn command_all(&self, action: DestinationAction) {
+        for destination in &self.destinations {
+            let _ = destination
+                .commands
+                .send(DestinationCommand::Action(action));
+        }
+    }
+
+    /// Ends every destination cleanly, then releases the pipelines.
+    pub fn stop(&self, grace: Duration) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        for destination in &self.destinations {
+            let _ = destination.commands.send(DestinationCommand::Shutdown);
+        }
+        let deadline = std::time::Instant::now() + grace;
+        // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
+        while !self.has_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !self.has_finished() {
+            let grace_ms = grace.as_millis() as u64;
+            log_event(
+                Level::Warn,
+                "shutdown_incomplete",
+                json!({ "grace_ms": grace_ms }),
+            );
+        }
+        self.program.stop();
+    }
+
+    fn has_finished(&self) -> bool {
+        self.ingest_thread.is_finished() && self.destinations.iter().all(|d| d.thread.is_finished())
+    }
+}
+
+fn keyframe_requester(program: &Arc<ProgramPipeline>) -> Box<dyn Fn() + Send> {
+    let program = Arc::downgrade(program);
+    Box::new(move || {
+        if let Some(program) = program.upgrade() {
+            program.request_keyframe();
+        }
+    })
+}
+
+fn plan_destinations(
+    cfg: &ProgramConfig,
+    profiles: &[(&str, &VideoProfile)],
+    lookup: EnvLookup,
+) -> Result<(Vec<DestinationSpec>, Vec<TrackSpec>)> {
+    let mut specs = Vec::with_capacity(cfg.destinations.len());
+    let mut tracks = Vec::new();
+    for dest in &cfg.destinations {
+        let endpoint = settings::destination_endpoint(dest, lookup)
+            .with_context(|| format!("destination '{}'", dest.id))?;
+        let profile = profiles
+            .iter()
+            .position(|(name, _)| *name == dest.video_profile)
+            .context("validated profile reference")?;
+        let mut audio = Vec::new();
+        for (track_index, mix) in cfg.destination_tracks(dest).into_iter().enumerate() {
+            audio.push(StreamKey::Audio(tracks.len()));
+            tracks.push(TrackSpec {
+                destination_id: dest.id.clone(),
+                track_index,
+                mix,
+            });
+        }
+        specs.push(DestinationSpec {
+            id: dest.id.clone(),
+            protocol: dest.protocol,
+            endpoint,
+            video: StreamKey::Video(profile),
+            audio,
+            is_h265: profiles[profile].1.codec == VideoCodec::H265,
+            transport_bitrate_kbps: dest.transport_bitrate_kbps,
+            reconnect: dest.reconnect.unwrap_or_default(),
+        });
+    }
+    Ok((specs, tracks))
+}
+
+/// Open descriptors and resident memory from procfs; zero where procfs is absent.
+fn process_usage() -> (u64, u64) {
+    const PAGE_BYTES: u64 = 4096;
+    let fds = std::fs::read_dir(Path::new("/proc/self/fd")).map_or(0, |dir| dir.count() as u64);
+    let rss_pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|raw| raw.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0);
+    (fds, rss_pages * PAGE_BYTES)
+}

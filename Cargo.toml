@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/engine",
+    "crates/service",
     "crates/control",
 ]
 
@@ -11,16 +12,26 @@ version = "0.2.0-dev"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/otisrib64/broadcast-multiencoder"
-authors = ["broadcast-multiencoder contributors"]
 
 [workspace.dependencies]
+anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 bme-core = { path = "crates/core" }
+bme-service = { path = "crates/service" }
+gstreamer = { version = "0.25", features = ["v1_24"] }
+gstreamer-app = { version = "0.25", features = ["v1_24"] }
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
 http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+# A panicking media thread must end the process (and be restarted), never leave a zombie on air.
+panic = "abort"
+lto = "thin"

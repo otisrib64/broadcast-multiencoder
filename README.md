@@ -2,21 +2,18 @@
 
 Open-source (`Apache-2.0 OR MIT`, Zero-GPL production image) multichannel broadcast encoder for Linux built on **Rust + GStreamer ≥ 1.28**: runs **one isolated Docker container per program**, ingests SRT (and planned Blackmagic DeckLink SDI), processes video + discrete audio channels (`channel-mask=0`), supports independent configurable A/V delays and strict CBR (distinct elementary video bitrate vs. MPEG-TS transport muxrate), and delivers to isolated **SRT** and **RTMP** destinations with input keep-alive and centralized API/Prometheus control.
 
-> **Handoff for Opus 5.6 / Technical Review:** see [docs/HANDOFF_OPUS.md](docs/HANDOFF_OPUS.md) for a complete, brutally honest status matrix separating CPU-proven features, simulated control-plane code, and unvalidated hardware items.
+## Current status (`v0.2.0-dev`)
 
-## Current status (`v0.2.0-dev` — CPU CI verified; GPU/SDI hardware pending)
+Works on CPU, end to end, in CI. **Not yet run on NVENC or DeckLink hardware**, and no 24 h soak has been done: do not put it on air before that ([roadmap](docs/plan.md#roadmap)).
 
-| Area | Status | Evidence / Notes |
+| Area | Status | Evidence |
 |---|---|---|
-| Dual license (`Apache-2.0 OR MIT`) + Zero-GPL gates | ✅ Enforced in CI | `cargo-deny` (`deny.toml`) + `Dockerfile.engine` Zero-GPL build gate |
-| Rust core contracts, YAML validator, delay & CBR/transport split | ✅ Tested (17 tests) | `crates/core`: validates 8ch CBR baseline, rejects `1080i+HDR`, literal secrets, undersized TS muxrate |
-| Control API (`bme-control`: Axum REST, WebSocket, Prometheus, `/healthz`) | ✅ Tested (9 tests) | Simulated mode + `/api/v1/internal/programs/{id}/telemetry` ingest ready for live engine |
-| Production Docker image (`Dockerfile.engine`, Ubuntu 26.04 + Rust + `fallbackswitch`) | ✅ Built & gated in CI | Multi-stage Rust binaries + GStreamer ≥ 1.28 + `BME_REQUIRE_GPU=1` fail-fast gate |
-| PoC 01–03 (Stages 3–6): 16ch FFT, SRT A/V sync, shared encode, isolated reconnect | ✅ Proven on CPU | 1080p & 1080i validated on CPU (`x264enc`) |
-| PoC 04 (Stage 7): Input keep-alive (`fallbackswitch` + `audiomixer`) | ✅ Proven on CPU CI | **0 backward PTS jumps** across 5 s CI outage and 15 s daily periodic outage |
-| Daily periodic regression CI (`periodic-tests.yml`, 06:00 UTC) | ✅ Active & green | RustSec audit, `--no-cache` Ubuntu 26.04 Zero-GPL build, 16ch FFT, 15 s Stage 7 outage |
-| Live Rust `bme-engine` ↔ GStreamer pipeline wiring | ⬜ Next engineering step | Currently CLI `validate`/`plan` only; real pipeline runs live in Python PoCs |
-| Hardware validation (Proxmox VM, RTX 4070 Ti Ada / Blackwell, DeckLink Duo 2) | ⏸ Blocked on hardware | Scripts ready in `bench/e1..e4`; **zero GPU/SDI claims until measured** |
+| Live engine: SRT in, SRT/RTMP out, slate, delays, 8-channel matrix | ✅ CPU | `tests/e2e/run.py`: real senders, servers, and failures |
+| Control API, WebSocket, Prometheus, bearer token | ✅ CPU | `crates/control/tests`, E2E |
+| Zero-GPL production image | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
+| Four engines on one machine | ✅ CPU | [Measurements](docs/audit-2026-12.md#measurements) |
+| NVENC (RTX 4070 Ti), 1080i on Ada, picture quality vs. OBS | ⏸ needs hardware | `bench/` |
+| DeckLink SDI input | ⬜ not implemented | |
 
 ## Operational baseline (initial targets, not architectural ceilings)
 
@@ -35,16 +32,25 @@ HDR, 4K UHD, and ST 2110 are deprioritized for this milestone while their contra
 
 ```mermaid
 flowchart LR
-  IN[SRT / DeckLink SDI Input] --> FB{Keep-Alive / Contingency<br/>fallbackswitch}
-  SLATE[Black or Slate + Silence] --> FB
-  FB --> VD[Video Delay Queue] --> V[Video Graph: explicit caps -> NVENC CBR]
-  FB --> AM[audiomixer] --> AD[Audio Delay Queue] --> A[Discrete Audio Bus 8..64ch]
-  V --> TEE((Shared Encode Fan-out))
-  A --> MX1[Dest A Mix] --> D1[Isolated RTMP Pipeline]
-  A --> MX2[Dest B 8ch/16ch] --> D2[Isolated SRT CBR TS Pipeline]
-  TEE --> D1 & D2
-  CTL[bme-control Axum API / WS / Prometheus] -. telemetry & commands .- D1 & D2
+  IN[SRT input<br/>one pipeline per connection] --> PGM[Program: live or slate<br/>never stops]
+  PGM --> ENC[Shared video encode<br/>+ audio mix per destination]
+  ENC --> FAN[Delay + fan-out]
+  FAN --> D1[Isolated RTMP pipeline]
+  FAN --> D2[Isolated SRT CBR pipeline]
+  CTL[bme-control] <-->|status, commands| PGM
 ```
+
+Details in [docs/architecture.md](docs/architecture.md).
+
+## Run
+
+```bash
+docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
+cp .env.example .env     # then fill in real endpoints, keys, and BME_API_TOKEN
+docker compose -f docker/compose.example.yml --env-file .env up -d
+```
+
+A single engine without Docker: `bme-engine run config.yaml` (API on `127.0.0.1:9100`).
 
 ## Quick validation (local / CI)
 
@@ -56,16 +62,23 @@ cargo test --workspace
 cargo run -p bme-engine -- validate config/examples/program-4x-8ch-cbr.yaml
 cargo run -p bme-engine -- plan config/examples/program-4x-8ch-cbr.yaml
 
-# Python PoC & validator unit tests
-pytest -q poc
-bash -n docker/entrypoint.sh bench/*.sh poc/*/*.sh
+# Analyzer unit tests
+pytest -q poc tests
+```
+
+The workspace needs the GStreamer ≥ 1.24 development packages. The end-to-end suite and the benchmark run in the QA image:
+
+```bash
+docker build -f docker/Dockerfile.qa -t broadcast-multiencoder:qa .
+docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x264
+docker run --rm broadcast-multiencoder:qa python3 tests/e2e/bench.py --engines 4
 ```
 
 ## Documentation
 
-- **[Handoff for Opus 5.6 (Full Technical Audit)](docs/HANDOFF_OPUS.md)**
+- **[Technical audit, December 2026](docs/audit-2026-12.md)**: findings, fixes, measurements, open items
 - [Consolidated Requirements](docs/requirements.md) · [Development Plan & Evidence](docs/plan.md) · [CHANGELOG](CHANGELOG.md)
-- [Architecture](docs/architecture.md) · [ADR 0001: Media Engine (+ Addenda 1–3)](docs/adr/0001-media-engine.md)
+- [Architecture](docs/architecture.md) · [ADR 0001: Media Engine](docs/adr/0001-media-engine.md) · [ADR 0002: Live Engine](docs/adr/0002-live-engine-architecture.md)
 - Research: [Ada vs. Blackwell & DeckLink](docs/research/ada-vs-blackwell-decklink.md) · [NVENC & Docker](docs/research/nvenc-docker.md) · [Inputs](docs/research/inputs.md) · [libobs](docs/research/libobs.md) · [Licenses](docs/research/licenses.md)
 - Subsystem guides: [Audio matrix](docs/audio-matrix.md) · [SRT/RTMP outputs](docs/outputs-srt-rtmp.md) · [Contingency](docs/contingency.md) · [Qualification bench E1–E4](bench/README.md) · [Risks](docs/risks.md)
 

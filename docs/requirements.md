@@ -26,7 +26,7 @@ The minimum operational targets below define the **initial production milestone*
 | **Strict CBR** explicitly distinguishing elementary **video bitrate** and **MPEG-TS transport bitrate** | Multi-profile ABR / dual HDR+SDR pre-encode tee |
 | **OBS-comparable visual quality** measured on GPU (VMAF/PSNR/SSIM) | — |
 | **SRT and RTMP outputs** with automatic reconnection and per-destination failure isolation | eRTMP (H.265/AV1), ST 2110, NDI, OMT |
-| **Input keep-alive** (`fallbackswitch` + `audiomixer`) and central control API (`bme-control` for Companion / Prometheus) | Minimal Web UI, "Be Right Back" custom slate, panel preview |
+| **Input keep-alive** with PNG or black slate and central control API (`bme-control` for Companion / Prometheus) | Minimal Web UI, panel preview |
 
 HDR, 4K, and ST 2110 are **explicitly deprioritized** for the current milestone, while their configuration/contract hooks (`ColorSpace`, `InputType::St2110`, `ChromaSubsampling`) remain preserved in `bme-core`.
 
@@ -39,7 +39,7 @@ HDR, 4K, and ST 2110 are **explicitly deprioritized** for the current milestone,
 
 ### Timing & Delays
 - `R-DL-1`: Independent, configurable video delay (`delays.video_ms`) and audio delay (`delays.audio_ms`) per program, bounded (`0..=10000 ms`) to prevent unbounded queue memory growth.
-- `R-DL-2`: Delay configuration is validated at startup (`bme-core`) and adjustable via the control API (`PATCH /api/v1/programs/{id}/delays`) with Prometheus visibility.
+- `R-DL-2`: Delay configuration is validated at startup (`bme-core`), applied to encoded units, and adjustable on air via the control API (`PATCH /api/v1/programs/{id}/delays`) with Prometheus visibility.
 
 ### Audio (core requirement)
 - `R-AU-1`: Minimum **8 discrete input channels per program** initially (architected for ≥16 and up to 64 channels), with no automatic downmix, summing, or surround conversion (`channel-mask=0`).
@@ -61,7 +61,7 @@ HDR, 4K, and ST 2110 are **explicitly deprioritized** for the current milestone,
 - `R-DS-4`: SRT carries discrete multichannel audio (e.g., `aac-4x2` for 8ch, `aac-8x2` for 16ch); RTMP carries one stereo mix per destination.
 
 ### Contingency & Input Keep-Alive
-- `R-CT-1`: Confirmed input loss → hard cut to fallback (`fallbackswitch`: black/slate + silence) while preserving output format and strictly monotonic timestamps.
+- `R-CT-1`: Confirmed input loss → hard cut to the slate (black or PNG) + silence while preserving output format and strictly monotonic timestamps.
 - `R-CT-2`: Detection combines input status **and** frame arrival; black video or silence alone does not prove signal loss.
 - `R-CT-3`: Configurable failure-confirmation and recovery-confirmation timers (hysteresis).
 - `R-CT-4`: Both manual and automatic triggering; automatic or manual return.

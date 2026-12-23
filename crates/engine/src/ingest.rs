@@ -1,0 +1,515 @@
+//! SRT ingest: a disposable pipeline per connection, supervised by one thread.
+//!
+//! Every disconnect, decode error, or program-map change ends the session and a
+//! fresh pipeline replaces it. The program pipeline never notices more than a gap.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use bme_core::config::{next_backoff_ms, AudioMapEntry};
+use bme_core::{IngestHealth, ProgramConfig, ReconnectPolicy};
+use bme_service::{log_event, Level};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use serde_json::json;
+
+use crate::clock::{running_time_ns, ProgramClock};
+use crate::mixer::{route_to_bus, Route};
+use crate::program::{describe_error, lock, read_f32, ProgramFeed};
+use crate::psi::ProgramMapReader;
+use crate::servo::ClockServo;
+use crate::settings::Endpoint;
+
+const NEVER: i64 = -1;
+const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
+/// Data flowing but no decoded video for this long: rebuild the session.
+const NO_VIDEO_TIMEOUT_MS: i64 = 8_000;
+/// A crashed sender keeps the listener busy until libsrt gives up (5 s); hang up sooner so
+/// that its replacement can connect.
+const NO_BYTES_TIMEOUT_MS: i64 = 2_000;
+/// Input considered lost for health reporting.
+const LOST_AFTER_MS: u64 = 500;
+/// A listener must reopen its port quickly so the sender's next attempt lands.
+const LISTENER_RETRY: Duration = Duration::from_millis(200);
+const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
+const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
+
+/// Observable ingest state, written by streaming threads.
+pub struct IngestMonitor {
+    clock: ProgramClock,
+    last_frame_ms: AtomicI64,
+    last_bytes_ms: AtomicI64,
+    sessions: AtomicU64,
+    degraded: Mutex<Option<String>>,
+}
+
+impl IngestMonitor {
+    pub fn new(clock: ProgramClock) -> Self {
+        Self {
+            clock,
+            last_frame_ms: AtomicI64::new(NEVER),
+            last_bytes_ms: AtomicI64::new(NEVER),
+            sessions: AtomicU64::new(0),
+            degraded: Mutex::new(None),
+        }
+    }
+
+    pub fn last_frame_ms(&self) -> Option<u64> {
+        u64::try_from(self.last_frame_ms.load(Ordering::Relaxed)).ok()
+    }
+
+    pub fn sessions(&self) -> u64 {
+        self.sessions.load(Ordering::Relaxed)
+    }
+
+    pub fn health(&self) -> IngestHealth {
+        let now = self.clock.now_ms();
+        let age = self
+            .last_frame_ms()
+            .map_or(now, |at| now.saturating_sub(at));
+        if age >= LOST_AFTER_MS || self.last_frame_ms().is_none() {
+            return IngestHealth::Lost { since_ms: age };
+        }
+        match lock(&self.degraded).clone() {
+            Some(reason) => IngestHealth::Degraded { reason },
+            None => IngestHealth::Locked,
+        }
+    }
+
+    fn mark(&self, cell: &AtomicI64) {
+        cell.store(self.clock.now_ms() as i64, Ordering::Relaxed);
+    }
+
+    fn set_degraded(&self, reason: Option<String>) {
+        *lock(&self.degraded) = reason;
+    }
+}
+
+pub struct Ingest {
+    endpoint: Endpoint,
+    latency_ms: u32,
+    interlaced: bool,
+    deinterlace: bool,
+    routes: Vec<Vec<Route>>,
+    bus_channels: usize,
+    clock: ProgramClock,
+    feed: Arc<ProgramFeed>,
+    monitor: Arc<IngestMonitor>,
+}
+
+/// Groups the audio map by input track: `routes[track] = [(source channel, bus channel)]`.
+fn group_routes(map: &[AudioMapEntry]) -> Vec<Vec<Route>> {
+    let tracks = map
+        .iter()
+        .map(|e| usize::from(e.track) + 1)
+        .max()
+        .unwrap_or(0);
+    let mut routes = vec![Vec::new(); tracks];
+    for entry in map {
+        routes[usize::from(entry.track)]
+            .push((usize::from(entry.channel), usize::from(entry.to) - 1));
+    }
+    routes
+}
+
+impl Ingest {
+    pub fn new(
+        cfg: &ProgramConfig,
+        endpoint: Endpoint,
+        clock: ProgramClock,
+        feed: Arc<ProgramFeed>,
+        monitor: Arc<IngestMonitor>,
+    ) -> Self {
+        Self {
+            endpoint,
+            latency_ms: cfg.input.latency_ms,
+            interlaced: cfg.input.video.is_interlaced(),
+            deinterlace: cfg.input.video.is_interlaced() && !cfg.output_interlaced(),
+            routes: group_routes(&cfg.input.audio_map),
+            bus_channels: usize::from(cfg.declared_channel_count()),
+            clock,
+            feed,
+            monitor,
+        }
+    }
+
+    pub fn spawn(self, shutdown: Arc<AtomicBool>) -> Result<thread::JoinHandle<()>> {
+        let handle = thread::Builder::new()
+            .name("ingest".into())
+            .spawn(move || Arc::new(self).run(&shutdown))?;
+        Ok(handle)
+    }
+
+    fn run(self: Arc<Self>, shutdown: &AtomicBool) {
+        let mut attempt = 0;
+        while !shutdown.load(Ordering::Relaxed) {
+            let session = self.monitor.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+            let started = Instant::now();
+            let reason = match self.run_session(shutdown) {
+                Ok(()) => return,
+                Err(err) => self.endpoint.redactor.apply(&format!("{err:#}")),
+            };
+            let had_video = started.elapsed() > Duration::from_secs(5)
+                && self.monitor.last_frame_ms().is_some();
+            attempt = if had_video { 1 } else { attempt + 1 };
+            let wait = if self.endpoint.is_srt_listener() && attempt <= 3 {
+                LISTENER_RETRY
+            } else {
+                Duration::from_millis(next_backoff_ms(ReconnectPolicy::default(), attempt, 0.5))
+            };
+            log_event(
+                Level::Warn,
+                "ingest_session_ended",
+                json!({ "session": session, "reason": reason, "retry_ms": wait.as_millis() as u64 }),
+            );
+            thread::sleep(wait);
+        }
+    }
+
+    /// Runs one connection to its end. `Ok` means shutdown was requested.
+    fn run_session(self: &Arc<Self>, shutdown: &AtomicBool) -> Result<()> {
+        self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
+        self.monitor.set_degraded(None);
+        let pipeline = self.build_session()?;
+        let _teardown = NullOnDrop(pipeline.clone());
+        pipeline
+            .set_state(gst::State::Playing)
+            .context("ingest pipeline rejected PLAYING")?;
+        let bus = pipeline.bus().context("ingest bus")?;
+        let kinds = [gst::MessageType::Error, gst::MessageType::Application];
+        let mut first_bytes_ms = None;
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if let Some(message) = bus.timed_pop_filtered(POLL, &kinds) {
+                match message.view() {
+                    gst::MessageView::Error(err) => bail!("{}", describe_error(err)),
+                    _ => bail!("sender disconnected"),
+                }
+            }
+            let last_bytes = self.monitor.last_bytes_ms.load(Ordering::Relaxed);
+            if last_bytes == NEVER {
+                continue;
+            }
+            let now = self.clock.now_ms() as i64;
+            if now - last_bytes > NO_BYTES_TIMEOUT_MS {
+                bail!("sender silent for {NO_BYTES_TIMEOUT_MS} ms");
+            }
+            let connected_ms = *first_bytes_ms.get_or_insert(now);
+            let last_frame = self.monitor.last_frame_ms.load(Ordering::Relaxed);
+            if now - last_frame.max(connected_ms) > NO_VIDEO_TIMEOUT_MS {
+                bail!("connected but no decodable video for {NO_VIDEO_TIMEOUT_MS} ms");
+            }
+        }
+    }
+
+    fn build_session(self: &Arc<Self>) -> Result<gst::Pipeline> {
+        let pipeline = gst::Pipeline::with_name("ingest");
+        self.clock.attach(&pipeline);
+        let source = gst::ElementFactory::make("srtsrc")
+            .property("uri", &self.endpoint.uri)
+            .property("latency", self.latency_ms as i32)
+            .property("auto-reconnect", false)
+            .build()
+            .context("create srtsrc")?;
+        if let Some(passphrase) = &self.endpoint.passphrase {
+            source.set_property("passphrase", passphrase);
+        }
+        let demux = gst::ElementFactory::make("tsdemux")
+            .build()
+            .context("create tsdemux")?;
+        pipeline.add_many([&source, &demux])?;
+        source.link(&demux)?;
+
+        let audio_pids = Arc::new(Mutex::new(Vec::new()));
+        self.watch_program_map(&source, audio_pids.clone())?;
+        let ingest = Arc::downgrade(self);
+        let weak_pipeline = pipeline.downgrade();
+        demux.connect_pad_added(move |demux, pad| {
+            let (Some(ingest), Some(pipeline)) = (ingest.upgrade(), weak_pipeline.upgrade()) else {
+                return;
+            };
+            if let Err(err) = ingest.attach_stream(&pipeline, pad, &audio_pids) {
+                gst::element_error!(demux, gst::StreamError::Failed, ["attach stream: {err:#}"]);
+            }
+        });
+        let weak_pipeline = pipeline.downgrade();
+        demux.connect_pad_removed(move |_, pad| {
+            if let Some(pipeline) = weak_pipeline.upgrade() {
+                remove_branch(&pipeline, pad);
+            }
+        });
+        Ok(pipeline)
+    }
+
+    /// Tracks declared audio PIDs ahead of the demuxer; a changed map restarts the session.
+    fn watch_program_map(
+        self: &Arc<Self>,
+        source: &gst::Element,
+        audio_pids: Arc<Mutex<Vec<u16>>>,
+    ) -> Result<()> {
+        let monitor = self.monitor.clone();
+        let reader = Mutex::new(ProgramMapReader::default());
+        let weak_source = source.downgrade();
+        let pad = source.static_pad("src").context("srtsrc src pad")?;
+        let ended_source = source.downgrade();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            let event = info.event().map(|event| event.type_());
+            if let (Some(gst::EventType::Eos), Some(source)) = (event, ended_source.upgrade()) {
+                let structure = gst::Structure::new_empty("sender-disconnected");
+                let _ = source.post_message(gst::message::Application::new(structure));
+            }
+            gst::PadProbeReturn::Ok
+        });
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            monitor.mark(&monitor.last_bytes_ms);
+            let map = info.buffer().and_then(|b| b.map_readable().ok());
+            let Some(pids) = map.and_then(|m| lock(&reader).push(m.as_slice())) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let mut known = lock(&audio_pids);
+            let has_changed = !known.is_empty() && *known != pids;
+            *known = pids;
+            if let (true, Some(source)) = (has_changed, weak_source.upgrade()) {
+                gst::element_error!(source, gst::StreamError::Demux, ["audio PIDs changed"]);
+            }
+            gst::PadProbeReturn::Ok
+        });
+        Ok(())
+    }
+
+    fn attach_stream(
+        self: &Arc<Self>,
+        pipeline: &gst::Pipeline,
+        pad: &gst::Pad,
+        audio_pids: &Mutex<Vec<u16>>,
+    ) -> Result<()> {
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let structure = caps.structure(0).context("demuxed pad without caps")?;
+        let mpeg_version = structure.get::<i32>("mpegversion").unwrap_or(0);
+        let kind = structure.name().as_str();
+        let pid = pad
+            .name()
+            .rsplit('_')
+            .next()
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+            .with_context(|| format!("no PID in pad name {}", pad.name()))?;
+        match (kind, mpeg_version) {
+            ("video/x-h264", _) => self.attach_video(pipeline, pad, "h264parse", &VIDEO_DECODERS),
+            ("video/x-h265", _) => self.attach_video(pipeline, pad, "h265parse", &HEVC_DECODERS),
+            ("audio/mpeg", 2 | 4) => {
+                self.attach_audio(pipeline, pad, pid, "aacparse ! avdec_aac", audio_pids)
+            }
+            ("audio/mpeg", 1) => self.attach_audio(
+                pipeline,
+                pad,
+                pid,
+                "mpegaudioparse ! mpg123audiodec",
+                audio_pids,
+            ),
+            _ => {
+                let reason = format!("unsupported stream {kind} on PID 0x{pid:04x} ignored");
+                self.monitor.set_degraded(Some(reason));
+                link_branch(pipeline, pad, "fakesink sync=false async=false").map(drop)
+            }
+        }
+    }
+
+    fn attach_video(
+        self: &Arc<Self>,
+        pipeline: &gst::Pipeline,
+        pad: &gst::Pad,
+        parser: &str,
+        decoders: &[&str],
+    ) -> Result<()> {
+        let decoder = decoders
+            .iter()
+            .find(|name| gst::ElementFactory::find(name).is_some())
+            .with_context(|| format!("no decoder available among {decoders:?}"))?;
+        let canvas = self.feed.video_caps().context("program canvas caps")?;
+        let raster = canvas.structure(0).context("canvas structure")?;
+        let deinterlace = if self.deinterlace {
+            "deinterlace fields=all !"
+        } else {
+            ""
+        };
+        // GPU decoders negotiate system memory through the raw caps below.
+        let branch = link_branch(
+            pipeline,
+            pad,
+            &format!(
+                "queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 \
+                 ! {parser} ! {decoder} ! {deinterlace} videoconvert ! videoscale \
+                 ! video/x-raw,format={},width={},height={},pixel-aspect-ratio=1/1 \
+                 ! appsink name=out sync=false async=false",
+                raster.get::<&str>("format")?,
+                raster.get::<i32>("width")?,
+                raster.get::<i32>("height")?,
+            ),
+        )?;
+        let ingest = self.clone();
+        let mut checked_caps: Option<gst::Caps> = None;
+        on_sample(&branch, move |sample| {
+            if checked_caps.as_ref().map(|c| c.as_ref()) != sample.caps() {
+                checked_caps = sample.caps_owned();
+                ingest.check_scan_type(sample);
+            }
+            let (Some(buffer), Some(pts)) =
+                (sample.buffer(), sample.buffer().and_then(|b| b.pts()))
+            else {
+                return;
+            };
+            if let Some(at) = running_time_ns(sample, pts) {
+                ingest.feed.push_video(buffer, at);
+                ingest.monitor.mark(&ingest.monitor.last_frame_ms);
+            }
+        })
+    }
+
+    fn check_scan_type(&self, sample: &gst::Sample) {
+        let info = sample
+            .caps()
+            .and_then(|caps| gst_video::VideoInfo::from_caps(caps).ok());
+        let Some(info) = info else { return };
+        let expected = self.interlaced && !self.deinterlace;
+        if info.is_interlaced() != expected {
+            self.monitor.set_degraded(Some(format!(
+                "input is {}, configuration expects {}",
+                if info.is_interlaced() {
+                    "interlaced"
+                } else {
+                    "progressive"
+                },
+                if expected {
+                    "interlaced"
+                } else {
+                    "progressive"
+                },
+            )));
+        }
+    }
+
+    fn attach_audio(
+        self: &Arc<Self>,
+        pipeline: &gst::Pipeline,
+        pad: &gst::Pad,
+        pid: u16,
+        decode: &str,
+        audio_pids: &Mutex<Vec<u16>>,
+    ) -> Result<()> {
+        let track = lock(audio_pids).iter().position(|&known| known == pid);
+        let routes = track
+            .and_then(|t| self.routes.get(t))
+            .filter(|r| !r.is_empty());
+        let (Some(track), Some(routes)) = (track, routes.cloned()) else {
+            return link_branch(pipeline, pad, "fakesink sync=false async=false").map(drop);
+        };
+        let branch = link_branch(
+            pipeline,
+            pad,
+            &format!(
+                "queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 \
+                 ! {decode} ! audioconvert ! audioresample \
+                 ! audio/x-raw,format=F32LE,layout=interleaved,rate=48000 \
+                 ! appsink name=out sync=false async=false"
+            ),
+        )?;
+        let ingest = self.clone();
+        let servo: Mutex<Option<ClockServo>> = Mutex::new(None);
+        on_sample(&branch, move |sample| {
+            let channels = sample
+                .caps()
+                .and_then(|caps| caps.structure(0)?.get::<i32>("channels").ok())
+                .and_then(|n| usize::try_from(n).ok());
+            let (Some(buffer), Some(channels)) = (sample.buffer(), channels) else {
+                return;
+            };
+            let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
+            if let (Some(at), Some(samples)) = (stamp, read_f32(buffer)) {
+                let mut servo = lock(&servo);
+                let servo = servo.get_or_insert_with(|| ClockServo::new(channels));
+                let mut block = servo.push(&samples, at);
+                block.samples =
+                    route_to_bus(&block.samples, channels, &routes, ingest.bus_channels);
+                ingest.feed.push_audio(track, block);
+            }
+        })
+    }
+}
+
+struct NullOnDrop(gst::Pipeline);
+
+impl Drop for NullOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
+    }
+}
+
+fn branch_name(pad: &gst::Pad) -> String {
+    format!("branch_{}", pad.name())
+}
+
+fn remove_branch(pipeline: &gst::Pipeline, pad: &gst::Pad) {
+    if let Some(branch) = pipeline.by_name(&branch_name(pad)) {
+        let _ = branch.set_state(gst::State::Null);
+        let _ = pipeline.remove(&branch);
+    }
+}
+
+fn link_branch(pipeline: &gst::Pipeline, pad: &gst::Pad, description: &str) -> Result<gst::Bin> {
+    let branch = gst::parse::bin_from_description(description, true)?;
+    branch.set_property("name", branch_name(pad));
+    // The demuxer ends a pad whenever the program map changes. A parser that gets EOS before
+    // its first frame raises an error, which would kill the healthy replacement branch too.
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        let is_eos = info
+            .event()
+            .is_some_and(|event| event.type_() == gst::EventType::Eos);
+        if is_eos {
+            gst::PadProbeReturn::Drop
+        } else {
+            gst::PadProbeReturn::Ok
+        }
+    });
+    pipeline.add(&branch)?;
+    branch.sync_state_with_parent()?;
+    pad.link(&branch.static_pad("sink").context("branch sink pad")?)?;
+    Ok(branch)
+}
+
+fn on_sample(
+    branch: &gst::Bin,
+    mut handle: impl FnMut(&gst::Sample) + Send + 'static,
+) -> Result<()> {
+    let sink = branch
+        .by_name("out")
+        .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+        .ok_or_else(|| anyhow!("branch without appsink"))?;
+    let callbacks = gst_app::AppSinkCallbacks::builder()
+        .new_sample(move |sink| {
+            let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+            handle(&sample);
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+    sink.set_callbacks(callbacks);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_audio_map_by_track_keeping_gaps() {
+        let entry = |track, channel, to| AudioMapEntry { track, channel, to };
+        let routes = group_routes(&[entry(2, 0, 5), entry(0, 0, 1), entry(0, 1, 2)]);
+        assert_eq!(routes, [vec![(0, 0), (1, 1)], vec![], vec![(0, 4)]]);
+    }
+}

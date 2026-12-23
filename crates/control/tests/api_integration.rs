@@ -1,321 +1,302 @@
+//! Exercises the control API against a fake engine speaking the real wire contract over TCP.
+
+use std::sync::{Arc, Mutex};
+
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{Method, Request, StatusCode};
-use bme_control::{build_router, ControlEvent, ControlStore, ProgramSummary};
-use bme_core::{ContingencyMode, DestinationState, ExecutionMode, IngestHealth, ProgramConfig};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bme_control::{build_router, ControlStore, EngineClient};
+use bme_core::{
+    DestinationState, DestinationStatus, EngineCommand, EngineStatus, IngestHealth, ProgramConfig,
+};
+use bme_service::{protect, ApiToken};
 use http_body_util::BodyExt;
-use serde_json::json;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-fn example_store() -> ControlStore {
-    let cfg = ProgramConfig::from_yaml_str(include_str!(
-        "../../../config/examples/program-example.yaml"
-    ))
-    .expect("valid example config");
-    ControlStore::from_configs(&[cfg])
+const TOKEN: &str = "integration-token-0123";
+const UNUSED_ADDRESS: &str = "http://127.0.0.1:1";
+
+fn token() -> ApiToken {
+    ApiToken::new(TOKEN).expect("valid token")
 }
 
-fn baseline_8ch_store() -> ControlStore {
-    let cfg = ProgramConfig::from_yaml_str(include_str!(
-        "../../../config/examples/program-4x-8ch-cbr.yaml"
-    ))
-    .expect("valid 8ch baseline config");
-    ControlStore::from_configs(&[cfg])
+fn example_config() -> ProgramConfig {
+    let yaml = include_str!("../../../config/examples/program-example.yaml");
+    ProgramConfig::from_yaml_str(yaml).expect("valid example config")
+}
+
+fn engine_status(program_id: &str) -> EngineStatus {
+    let destinations = example_config()
+        .destinations
+        .iter()
+        .map(|d| DestinationStatus {
+            id: d.id.clone(),
+            state: DestinationState::Stopped,
+            bytes_sent_total: 1234,
+            failures_total: 0,
+            dropped_units_total: 0,
+        })
+        .collect();
+    EngineStatus {
+        program_id: program_id.to_string(),
+        uptime_ms: 10,
+        delays: Default::default(),
+        contingency_mode: Default::default(),
+        ingest_health: IngestHealth::Locked,
+        liveness: Default::default(),
+        destinations,
+    }
+}
+
+#[derive(Clone)]
+struct FakeEngine {
+    status: Arc<Mutex<EngineStatus>>,
+    commands: Arc<Mutex<Vec<EngineCommand>>>,
+}
+
+async fn fake_command(
+    State(engine): State<FakeEngine>,
+    Json(command): Json<EngineCommand>,
+) -> Response {
+    let mut status = engine.status.lock().unwrap();
+    match &command {
+        EngineCommand::Start => {
+            for destination in &mut status.destinations {
+                destination.state = DestinationState::Connecting;
+            }
+        }
+        EngineCommand::SetDelays { delays } if delays.video_ms > 10_000 => {
+            let body = Json(json!({ "error": "video delay out of range" }));
+            return (StatusCode::UNPROCESSABLE_ENTITY, body).into_response();
+        }
+        EngineCommand::SetDelays { delays } => status.delays = *delays,
+        EngineCommand::SetContingency { mode } => status.contingency_mode = *mode,
+        _ => {}
+    }
+    engine.commands.lock().unwrap().push(command);
+    Json(status.clone()).into_response()
+}
+
+/// Starts a fake engine and returns it with its base URL and server task.
+async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::JoinHandle<()>) {
+    let engine = FakeEngine {
+        status: Arc::new(Mutex::new(engine_status(program_id))),
+        commands: Arc::default(),
+    };
+    let status = |State(engine): State<FakeEngine>| async move {
+        Json(engine.status.lock().unwrap().clone())
+    };
+    let router = Router::new()
+        .route("/v1/status", get(status))
+        .route("/v1/command", post(fake_command))
+        .with_state(engine.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, protect(router, Some(token())))
+            .await
+            .unwrap();
+    });
+    (engine, url, server)
+}
+
+fn store_for(engine_url: Option<&str>) -> ControlStore {
+    let clients = engine_url
+        .map(|url| EngineClient::new("pgm1", url, Some(token())).unwrap())
+        .into_iter()
+        .collect();
+    ControlStore::new(&[example_config()], clients).expect("build store")
 }
 
 async fn send(
-    app: axum::Router,
+    store: &ControlStore,
     method: Method,
     uri: &str,
-    body: Option<serde_json::Value>,
+    body: Option<Value>,
 ) -> (StatusCode, String) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    let req = match body {
-        Some(val) => {
-            builder = builder.header("content-type", "application/json");
-            builder
-                .body(Body::from(val.to_string()))
-                .expect("build json request")
-        }
-        None => builder.body(Body::empty()).expect("build empty request"),
-    };
-    let resp = app.oneshot(req).await.expect("oneshot request");
-    let status = resp.status();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    (
-        status,
-        String::from_utf8(bytes.to_vec()).expect("utf8 body"),
-    )
-}
-
-#[tokio::test]
-async fn serves_healthz_with_loaded_program_count() {
-    let app = build_router(example_store());
-    let (status, body) = send(app, Method::GET, "/healthz", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let parsed: serde_json::Value = serde_json::from_str(&body).expect("parse healthz");
-    assert_eq!(parsed["status"], "ok");
-    assert_eq!(parsed["programs"], 1);
-}
-
-#[tokio::test]
-async fn lists_programs_loaded_from_example_yaml_without_secrets() {
-    let app = build_router(example_store());
-    let (status, body) = send(app, Method::GET, "/api/v1/programs", None).await;
-    assert_eq!(status, StatusCode::OK);
-
-    let programs: Vec<ProgramSummary> = serde_json::from_str(&body).expect("parse program list");
-    assert_eq!(programs.len(), 1);
-    assert_eq!(programs[0].id, "pgm1");
-    assert_eq!(programs[0].execution_mode, ExecutionMode::Simulated);
-    assert_eq!(programs[0].destinations.len(), 3);
-    assert!(!body.contains("PGM1_RTMP_A_KEY"));
-    assert!(!body.contains("passphrase"));
-}
-
-#[tokio::test]
-async fn starts_stops_switches_contingency_and_exports_consistent_prometheus_metrics() {
-    let store = example_store();
-    let mut events = store.subscribe();
-    let app = build_router(store.clone());
-
-    let (status, start_body) = send(
-        app.clone(),
-        Method::POST,
-        "/api/v1/programs/pgm1/start",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let started: ProgramSummary = serde_json::from_str(&start_body).expect("parse started");
-    assert!(started.running);
-    assert_eq!(started.ingest_health, IngestHealth::Locked);
-    assert!(matches!(
-        events.try_recv(),
-        Ok(ControlEvent::ProgramUpdated { .. })
-    ));
-
-    let (status, cont_body) = send(
-        app.clone(),
-        Method::POST,
-        "/api/v1/programs/pgm1/contingency",
-        Some(json!({ "mode": "force_slate" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let updated: ProgramSummary = serde_json::from_str(&cont_body).expect("parse contingency");
-    assert_eq!(updated.contingency_mode, ContingencyMode::ForceSlate);
-    assert!(updated.liveness.contingency_slate_active);
-
-    let (status, metrics) = send(app.clone(), Method::GET, "/metrics", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(metrics.contains("bme_program_running{program=\"pgm1\"} 1"));
-    assert!(metrics.contains("bme_program_ingest_locked{program=\"pgm1\"} 1"));
-    assert!(metrics.contains("bme_contingency_slate_active{program=\"pgm1\"} 1"));
-    assert!(metrics.contains(
-        "bme_destination_state{program=\"pgm1\",destination=\"rtmp-a\",protocol=\"rtmp\",state=\"connecting\"} 1"
-    ));
-    assert!(metrics.contains(
-        "bme_destination_state{program=\"pgm1\",destination=\"rtmp-a\",protocol=\"rtmp\",state=\"stopped\"} 0"
-    ));
-
-    let (status, stop_body) = send(
-        app.clone(),
-        Method::POST,
-        "/api/v1/programs/pgm1/stop",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let stopped: ProgramSummary = serde_json::from_str(&stop_body).expect("parse stopped");
-    assert!(!stopped.running);
-    assert!(matches!(stopped.ingest_health, IngestHealth::Lost { .. }));
-    assert!(!stopped.liveness.contingency_slate_active);
-}
-
-#[tokio::test]
-async fn updates_independent_av_delays_and_exports_metrics() {
-    let store = baseline_8ch_store();
-    let mut events = store.subscribe();
-    let app = build_router(store);
-
-    let (status, body) = send(
-        app.clone(),
-        Method::PATCH,
-        "/api/v1/programs/pgm1/delays",
-        Some(json!({ "video_ms": 120, "audio_ms": 165 })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let updated: ProgramSummary = serde_json::from_str(&body).expect("parse delay update");
-    assert_eq!(updated.delays.video_ms, 120);
-    assert_eq!(updated.delays.audio_ms, 165);
-    assert!(matches!(
-        events.try_recv(),
-        Ok(ControlEvent::DelaysUpdated { .. })
-    ));
-
-    let (status, metrics) = send(app.clone(), Method::GET, "/metrics", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(metrics.contains("bme_program_video_delay_ms{program=\"pgm1\"} 120"));
-    assert!(metrics.contains("bme_program_audio_delay_ms{program=\"pgm1\"} 165"));
-    assert!(metrics.contains(
-        "bme_destination_video_bitrate_kbps{program=\"pgm1\",destination=\"srt-8ch-cbr\"} 6000"
-    ));
-    assert!(metrics.contains(
-        "bme_destination_transport_bitrate_kbps{program=\"pgm1\",destination=\"srt-8ch-cbr\"} 8000"
-    ));
-
-    let (status, _) = send(
-        app,
-        Method::PATCH,
-        "/api/v1/programs/pgm1/delays",
-        Some(json!({ "video_ms": 99999, "audio_ms": 0 })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn ingests_live_engine_telemetry_and_redacts_error_secrets() {
-    let app = build_router(baseline_8ch_store());
-
-    let (status, body) = send(
-        app.clone(),
-        Method::POST,
-        "/api/v1/internal/programs/pgm1/telemetry",
-        Some(json!({
-            "running": true,
-            "ingest_health": { "status": "locked" },
-            "liveness": {
-                "input_last_frame_age_ms": 16,
-                "encoded_last_packet_age_ms": 18,
-                "contingency_slate_active": false,
-                "nvenc_active_sessions": 1,
-                "process_open_fds": 64
-            },
-            "destination_states": [
-                {
-                    "id": "srt-8ch-cbr",
-                    "state": { "state": "streaming", "bytes_sent": 4096000 }
-                },
-                {
-                    "id": "rtmp-primary",
-                    "state": {
-                        "state": "reconnecting",
-                        "attempt": 2,
-                        "next_retry_ms": 2000,
-                        "last_error_redacted": "rtmp://ingest.local/live/secret-stream-key failed"
-                    }
-                }
-            ]
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!body.contains("secret-stream-key"));
-
-    let prog: ProgramSummary = serde_json::from_str(&body).expect("parse telemetry response");
-    assert_eq!(prog.execution_mode, ExecutionMode::LiveEngine);
-    assert_eq!(prog.liveness.nvenc_active_sessions, 1);
-
-    let (status, metrics) = send(app, Method::GET, "/metrics", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(metrics.contains("bme_nvenc_active_sessions{program=\"pgm1\"} 1"));
-    assert!(metrics.contains(
-        "bme_destination_bytes_sent_total{program=\"pgm1\",destination=\"srt-8ch-cbr\"} 4096000"
-    ));
-}
-
-#[tokio::test]
-async fn controls_single_destination_without_affecting_siblings() {
-    let store = example_store();
-    let app = build_router(store.clone());
-
-    let _ = send(
-        app.clone(),
-        Method::POST,
-        "/api/v1/programs/pgm1/start",
-        None,
-    )
-    .await;
-    let (status, _) = send(
-        app.clone(),
-        Method::POST,
-        "/api/v1/programs/pgm1/destinations/rtmp-a/stop",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    let (status, body) = send(app, Method::GET, "/api/v1/programs/pgm1", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let prog: ProgramSummary = serde_json::from_str(&body).expect("parse program");
-    let rtmp_a = prog.destinations.iter().find(|d| d.id == "rtmp-a").unwrap();
-    let rtmp_b = prog.destinations.iter().find(|d| d.id == "rtmp-b").unwrap();
-    let srt = prog
-        .destinations
-        .iter()
-        .find(|d| d.id == "srt-16ch")
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
         .unwrap();
-    assert_eq!(rtmp_a.state, DestinationState::Stopped);
-    assert_eq!(rtmp_b.state, DestinationState::Connecting);
-    assert_eq!(srt.state, DestinationState::Connecting);
+    let app = build_router(store.clone(), Some(token()));
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn parse(body: &str) -> Value {
+    serde_json::from_str(body).expect("JSON body")
 }
 
 #[tokio::test]
-async fn returns_404_for_unknown_program_or_destination() {
-    let app = build_router(example_store());
-    let (status, _) = send(app.clone(), Method::GET, "/api/v1/programs/missing", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    let (status, _) = send(
-        app,
-        Method::POST,
-        "/api/v1/programs/pgm1/destinations/unknown/reconnect",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+async fn requires_the_token_everywhere_but_healthz() {
+    let app = build_router(store_for(None), Some(token()));
+    let cases = [
+        ("/healthz", StatusCode::OK),
+        ("/api/v1/programs", StatusCode::UNAUTHORIZED),
+        ("/api/v1/events", StatusCode::UNAUTHORIZED),
+        ("/metrics", StatusCode::UNAUTHORIZED),
+    ];
+    for (uri, expected) in cases {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
 }
 
 #[tokio::test]
-async fn validates_audio_matrix_channel_bounds() {
-    let app = build_router(example_store());
-
-    let (status, _) = send(
-        app.clone(),
-        Method::PATCH,
-        "/api/v1/programs/pgm1/audio/matrix",
-        Some(json!({
-            "destination_id": "rtmp-a",
-            "input_channel": 1,
-            "output_channel": 2,
-            "gain_db": -3.0,
-            "muted": false,
-            "ramp_ms": 20
-        })),
-    )
-    .await;
+async fn mirrors_live_engine_status_without_secrets() {
+    let (_engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    store.poll("pgm1").await;
+    let (status, body) = send(&store, Method::GET, "/api/v1/programs", None).await;
     assert_eq!(status, StatusCode::OK);
+    let programs = parse(&body);
+    assert_eq!(programs[0]["engine"]["link"], "online");
+    assert_eq!(
+        programs[0]["engine"]["status"]["ingest_health"]["status"],
+        "locked"
+    );
+    assert!(!body.contains("PGM1_RTMP_A_KEY") && !body.contains(TOKEN));
+}
 
-    let (status, _) = send(
-        app,
+#[tokio::test]
+async fn forwards_commands_and_returns_the_confirmed_state() {
+    let (engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    let requests = [
+        (Method::POST, "/api/v1/programs/pgm1/start", None),
+        (
+            Method::PATCH,
+            "/api/v1/programs/pgm1/delays",
+            Some(json!({"video_ms": 120, "audio_ms": 165})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/programs/pgm1/contingency",
+            Some(json!({"mode": "force_slate"})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/programs/pgm1/destinations/rtmp-a/reconnect",
+            None,
+        ),
+        (
+            Method::PATCH,
+            "/api/v1/programs/pgm1/audio/matrix",
+            Some(json!({
+                "destination_id": "rtmp-a", "input_channel": 1, "output_channel": 1,
+                "gain_db": -3.0, "muted": false, "ramp_ms": 20
+            })),
+        ),
+    ];
+    let mut last = String::new();
+    for (method, uri, body) in requests {
+        let (status, body) = send(&store, method, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        last = body;
+    }
+    assert_eq!(engine.commands.lock().unwrap().len(), 5);
+    let live = &parse(&last)["engine"]["status"];
+    assert_eq!(live["delays"]["audio_ms"], 165);
+    assert_eq!(live["contingency_mode"], "force_slate");
+    assert_eq!(live["destinations"][0]["state"]["state"], "connecting");
+}
+
+#[tokio::test]
+async fn never_reports_success_without_an_engine() {
+    let start = "/api/v1/programs/pgm1/start";
+    let (status, _) = send(&store_for(None), Method::POST, start, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = send(&store_for(Some(UNUSED_ADDRESS)), Method::POST, start, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn drops_live_status_when_the_engine_disappears() {
+    let (_engine, url, server) = spawn_engine("pgm1").await;
+    // One connection per poll: a pooled one would outlive the aborted listener.
+    let store = store_for(Some(&url));
+    store.poll("pgm1").await;
+    let (_, metrics) = send(&store, Method::GET, "/metrics", None).await;
+    assert!(metrics.contains("bme_engine_up{program=\"pgm1\"} 1"));
+    assert!(metrics.contains("bme_program_ingest_locked{program=\"pgm1\"} 1"));
+
+    server.abort();
+    let _ = server.await;
+    let gone = store_for(Some(&url));
+    gone.poll("pgm1").await;
+    let (_, metrics) = send(&gone, Method::GET, "/metrics", None).await;
+    assert!(metrics.contains("bme_engine_up{program=\"pgm1\"} 0"));
+    assert!(!metrics.contains("bme_program_ingest_locked{"));
+}
+
+#[tokio::test]
+async fn refuses_to_command_an_engine_running_another_program() {
+    let (engine, url, _server) = spawn_engine("pgm2").await;
+    let store = store_for(Some(&url));
+    let (status, body) = send(&store, Method::POST, "/api/v1/programs/pgm1/stop", None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(body.contains("pgm2"), "{body}");
+    assert!(engine.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn maps_rejections_and_unknown_targets_to_client_errors() {
+    let (engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    let too_long = Some(json!({"video_ms": 60_000, "audio_ms": 0}));
+    let (status, body) = send(
+        &store,
         Method::PATCH,
-        "/api/v1/programs/pgm1/audio/matrix",
-        Some(json!({
-            "destination_id": "rtmp-a",
-            "input_channel": 0,
-            "output_channel": 2,
-            "gain_db": 0.0,
-            "muted": false,
-            "ramp_ms": 20
-        })),
+        "/api/v1/programs/pgm1/delays",
+        too_long,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("out of range"));
+    for uri in [
+        "/api/v1/programs/nope/start",
+        "/api/v1/programs/pgm1/destinations/nope/stop",
+    ] {
+        let (status, _) = send(&store, Method::POST, uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    assert!(engine.commands.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn groups_every_prometheus_family_once() {
+    let (_engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    store.poll("pgm1").await;
+    let (_, metrics) = send(&store, Method::GET, "/metrics", None).await;
+    let mut finished: Vec<&str> = Vec::new();
+    for line in metrics.lines().filter(|l| !l.starts_with('#')) {
+        let name = line.split('{').next().unwrap();
+        if finished.last() != Some(&name) {
+            assert!(!finished.contains(&name), "{name} is split");
+            finished.push(name);
+        }
+    }
+    assert!(finished.len() > 15);
+}
+
+#[test]
+fn rejects_ambiguous_engine_wiring() {
+    let client = |id: &str| EngineClient::new(id, UNUSED_ADDRESS, None).unwrap();
+    let cfg = example_config();
+    let one = std::slice::from_ref(&cfg);
+    assert!(ControlStore::new(one, vec![client("other")]).is_err());
+    assert!(ControlStore::new(one, vec![client("pgm1"), client("pgm1")]).is_err());
+    assert!(ControlStore::new(&[cfg.clone(), cfg], vec![]).is_err());
 }

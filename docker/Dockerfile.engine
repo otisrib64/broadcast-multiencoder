@@ -1,79 +1,91 @@
-# PRODUCTION engine image — Zero-GPL (no plugins-ugly/x264enc/fdk-aac/libobs).
-# Multi-stage build:
-#   1. rust-builder compiles bme-engine and bme-control in release mode.
-#   2. Ubuntu 26.04 LTS runtime (GStreamer >= 1.28, 33-bit PTS rollover fix, fallbackswitch).
-# Proprietary SDKs (NVIDIA driver, Blackmagic DeckLink, NDI) NEVER enter this image:
-# they are injected from the host via NVIDIA Container Toolkit or :ro runtime mounts.
+# PRODUCTION image — Zero-GPL media stack.
+#
+# The final stage never installs GStreamer packages: Ubuntu's gstreamer1.0-libav pulls an FFmpeg
+# built with --enable-gpl, which loads x264/x265/xvid/rubberband into the engine process.
+# Instead, only allowlisted plugins and their exact library closure are copied, on top of an
+# FFmpeg rebuilt from Ubuntu's own source package without GPL parts.
+#
+# Proprietary SDKs (NVIDIA driver, Blackmagic DeckLink, NDI) NEVER enter this image: they are
+# injected from the host via NVIDIA Container Toolkit or :ro runtime mounts.
 
-FROM rust:1-slim-bookworm AS rust-builder
+FROM ubuntu:26.04 AS base
+RUN dpkg-query -W -f='${Package}\n' | sort > /base-packages.txt
 
+FROM base AS ffmpeg-lgpl
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates dpkg-dev nasm pkg-config
+WORKDIR /src
+RUN apt-get source ffmpeg \
+    && mv ffmpeg-*/ ffmpeg
+WORKDIR /src/ffmpeg
+RUN ./configure --prefix=/opt/ffmpeg \
+        --disable-gpl --disable-nonfree --disable-version3 \
+        --enable-shared --disable-static --disable-programs --disable-doc --disable-debug \
+        --disable-autodetect --disable-network --disable-everything \
+        --enable-decoder=aac,aac_latm,h264,hevc \
+        --enable-encoder=aac \
+        --enable-parser=aac,aac_latm,h264,hevc \
+    && make -j"$(nproc)" \
+    && make install \
+    && install -Dm644 COPYING.LGPLv2.1 /opt/ffmpeg/share/COPYING.LGPLv2.1 \
+    && dpkg-parsechangelog -S Version > /opt/ffmpeg/share/version
+
+FROM base AS rust-builder
+ARG RUST_VERSION=1.100.1
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev pkg-config rustup \
+    && rustup toolchain install "$RUST_VERSION" --profile minimal
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY config/examples/ ./config/examples/
-
 RUN cargo build --release --locked --bin bme-engine --bin bme-control
 
-FROM ubuntu:26.04
-
-ARG GIT_REVISION=unknown
-ARG VERSION=0.2.0-dev
-
-LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
-      org.opencontainers.image.revision="${GIT_REVISION}" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    GST_REGISTRY=/tmp/gst-registry.bin \
-    BME_REQUIRE_GPU=0
-
+FROM base AS runtime-collector
+ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        gir1.2-gstreamer-1.0 \
-        gstreamer1.0-fallbackswitch \
+        glib-networking \
         gstreamer1.0-libav \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-base \
         gstreamer1.0-plugins-good \
-        gstreamer1.0-tools \
-        python3 \
-        python3-gi \
-        python3-gst-1.0 \
-    && rm -rf /var/lib/apt/lists/* \
-    # Ubuntu's gstreamer1.0-plugins-bad bundles libgstx265.so (GPL); strip it before the gate.
-    && rm -f /usr/lib/*/gstreamer-1.0/libgstx265.so /usr/lib/*/gstreamer-1.0/libgstx264.so /usr/lib/*/gstreamer-1.0/libgstfdkaac.so
+        gstreamer1.0-tools
+COPY --from=ffmpeg-lgpl /opt/ffmpeg /opt/ffmpeg
+COPY --from=rust-builder /src/target/release/bme-engine /src/target/release/bme-control /usr/local/bin/
+COPY docker/collect-runtime.sh docker/runtime-licenses.tsv /collect/
+RUN /collect/collect-runtime.sh /rootfs
 
-# Automated Zero-GPL / Zero-Nonfree build gate + required keep-alive plugin check:
-# fails immediately if any GPL (x264enc/x265enc/plugins-ugly) or nonfree (fdkaacenc) plugin is present.
-RUN set -e; \
-    if dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -iE '^(gstreamer1\.0-plugins-ugly|libfdk-aac|obs-studio|libobs)'; then \
-      echo "ERROR: prohibited package (GPL/nonfree) detected in production image!" >&2; \
-      exit 1; \
-    fi; \
-    for elem in x264enc x265enc fdkaacenc; do \
-      if gst-inspect-1.0 "$elem" >/dev/null 2>&1; then \
-        echo "ERROR: prohibited GStreamer element '$elem' present in production image!" >&2; \
-        exit 1; \
-      fi; \
-    done; \
-    gst-inspect-1.0 fallbackswitch >/dev/null; \
-    gst-inspect-1.0 --version; \
-    rm -f "${GST_REGISTRY}"
+FROM base
+ARG GIT_REVISION=unknown
+ARG VERSION=0.2.0-dev
+LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
+      org.opencontainers.image.revision="${GIT_REVISION}" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
+ENV GST_REGISTRY=/tmp/gst-registry.bin \
+    BME_REQUIRE_GPU=0
 
-RUN groupadd --gid 10001 app \
+COPY --from=runtime-collector /rootfs/ /
+COPY docker/entrypoint.sh /usr/local/bin/bme-entrypoint
+COPY docker/zero-gpl-gate.sh /usr/local/bin/bme-zero-gpl-gate
+RUN ldconfig \
+    && chmod 0755 /usr/local/bin/* \
+    && bme-zero-gpl-gate \
+    && rm -f "${GST_REGISTRY}" \
+    && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app \
     && install -d --owner app --group app /app
 
 WORKDIR /app
-COPY --from=rust-builder /src/target/release/bme-engine /usr/local/bin/bme-engine
-COPY --from=rust-builder /src/target/release/bme-control /usr/local/bin/bme-control
-COPY --chown=app:app LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
-COPY --chown=app:app config/examples/ ./config/examples/
-COPY --chown=app:app docker/entrypoint.sh /usr/local/bin/bme-entrypoint
-COPY --chown=app:app poc/ ./poc/
-RUN chmod 0755 /usr/local/bin/bme-entrypoint /usr/local/bin/bme-engine /usr/local/bin/bme-control
+COPY LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
+COPY config/examples/ ./config/examples/
 
 USER app
 ENTRYPOINT ["/usr/local/bin/bme-entrypoint"]
+CMD ["bme-engine", "--help"]

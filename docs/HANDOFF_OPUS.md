@@ -1,3 +1,5 @@
+> **Historical record.** This is the state handed over before the December 2026 audit. The result is in [audit-2026-12.md](audit-2026-12.md); where they differ, the audit is right.
+
 # Technical Handoff for Opus 5.6 — `broadcast-multiencoder`
 
 - **Prepared:** 2026-12-23

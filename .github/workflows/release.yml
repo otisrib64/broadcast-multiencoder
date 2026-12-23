@@ -6,29 +6,51 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  image:
-    name: Docker image with immutable tags
+  version:
+    name: Derive version from tag
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.derive.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - id: derive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  publish:
+    name: Publish the tested image with immutable tags
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [version, verify]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-image
+          path: /tmp
       # Direct login (no third-party action): the token has packages:write.
       - name: login to GHCR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: build and push (version + sha; never relying on latest)
+      - name: push the exact image that passed CI (version + sha; never latest)
         env:
-          TAG: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          version="${TAG#v}"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker build -f docker/Dockerfile.engine \
-            --build-arg GIT_REVISION="$SHA" --build-arg VERSION="$version" \
-            -t "$image:$version" -t "$image:sha-${SHA:0:12}" .
-          docker push "$image:$version"
-          docker push "$image:sha-${SHA:0:12}"
+          gunzip -c /tmp/engine-image.tar.gz | docker load
+          for tag in "$VERSION" "sha-${GITHUB_SHA:0:12}"; do
+            docker tag broadcast-multiencoder:engine-ci "$image:$tag"
+            docker push "$image:$tag"
+          done

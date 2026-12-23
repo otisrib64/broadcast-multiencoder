@@ -16,7 +16,11 @@ input:
   audio_map:
     - { track: 0, channel: 0, to: 1 }
     - { track: 0, channel: 1, to: 2 }
-    # ... up to 16
+    - { track: 1, channel: 0, to: 3 }
+    - { track: 1, channel: 1, to: 4 }
+    - { track: 2, channel: 0, to: 5 }
+    - { track: 2, channel: 1, to: 6 }
+    # ... up to 64; `track` counts audio PIDs in ascending PID order
 
 channels:
   1: "International L"
@@ -25,9 +29,10 @@ channels:
   4: "Ambience R"
   5: "Commentary PT"
   6: "Commentary EN"
+  16: "Spare"             # highest declared channel sizes the bus (16 discrete channels)
 
 contingency:
-  slate: /app/assets/be-right-back.png
+  # slate: /app/config/slate.png   # optional PNG; black when omitted
   failover_confirm_ms: 1000
   recovery_confirm_ms: 3000
   recovery: automatic   # automatic | manual
@@ -36,13 +41,13 @@ contingency:
 video_profiles:
   hd-6m:
     codec: h264
-    encoder: nvenc          # nvenc | x264 (test/CPU)
+    encoder: nvenc          # nvenc | openh264 (CPU, progressive) | x264 (QA image only)
     resolution: 1920x1080
-    fps: 60000/1001
+    fps: 30000/1001         # frames/s, not fields: 1080i59.94 = 30000/1001
     interlaced: preserve    # preserve | deinterlace
     rate_control: cbr
     bitrate_kbps: 6000
-    gop_frames: 120
+    gop_frames: 60          # 2 s
     preset: p5
     tune: hq
     bframes: 2

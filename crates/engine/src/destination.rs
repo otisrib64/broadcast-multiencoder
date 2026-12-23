@@ -1,0 +1,497 @@
+//! Isolated destination: its own thread, its own pipeline, its own failures.
+//!
+//! The fan-out hands units to [`Inlet::deliver`], which never blocks. The
+//! supervisor thread connects, proves liveness from sink statistics, detects
+//! stalls, and reconnects with capped exponential backoff.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bme_core::config::next_backoff_ms;
+use bme_core::{
+    DestinationAction, DestinationProtocol, DestinationState, DestinationStatus, ReconnectPolicy,
+};
+use bme_service::{log_event, Level};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use serde_json::json;
+
+use crate::fanout::UnitConsumer;
+use crate::program::{describe_error, lock, AccessUnit, StreamKey};
+use crate::settings::Endpoint;
+use crate::timeline::{Gate, UnitKind};
+
+const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connected but no byte accepted by the peer for this long.
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Streaming this long proves the destination healthy and resets the backoff.
+const HEALTHY_AFTER: Duration = Duration::from_secs(20);
+const EOS_TIMEOUT: Duration = Duration::from_millis(1500);
+const FIRST_AUDIO_PID: usize = 257;
+
+pub enum DestinationCommand {
+    Action(DestinationAction),
+    Shutdown,
+}
+
+pub struct DestinationSpec {
+    pub id: String,
+    pub protocol: DestinationProtocol,
+    pub endpoint: Endpoint,
+    pub video: StreamKey,
+    pub audio: Vec<StreamKey>,
+    pub is_h265: bool,
+    pub transport_bitrate_kbps: Option<u32>,
+    pub reconnect: ReconnectPolicy,
+}
+
+struct Session {
+    video: gst_app::AppSrc,
+    audio: Vec<gst_app::AppSrc>,
+    gate: Gate,
+    /// First DTS of an RTMP session: each FLV connection starts near zero.
+    origin_ns: Option<i64>,
+}
+
+/// Non-blocking entry point plus the observable state of one destination.
+pub struct Inlet {
+    id: String,
+    video: StreamKey,
+    audio: Vec<StreamKey>,
+    is_rebased: bool,
+    session: Mutex<Option<Session>>,
+    state: Mutex<DestinationState>,
+    bytes_finished_sessions: AtomicU64,
+    bytes_this_session: AtomicU64,
+    failures: AtomicU64,
+    dropped_units: AtomicU64,
+}
+
+impl Inlet {
+    pub fn status(&self) -> DestinationStatus {
+        let finished = self.bytes_finished_sessions.load(Ordering::Relaxed);
+        DestinationStatus {
+            id: self.id.clone(),
+            state: lock(&self.state).clone(),
+            bytes_sent_total: finished + self.bytes_this_session.load(Ordering::Relaxed),
+            failures_total: self.failures.load(Ordering::Relaxed),
+            dropped_units_total: self.dropped_units.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set_state(&self, state: DestinationState) {
+        let level = match state {
+            DestinationState::Reconnecting { .. } => Level::Warn,
+            _ => Level::Info,
+        };
+        log_event(
+            level,
+            "destination_state",
+            json!({ "destination": self.id, "status": state }),
+        );
+        *lock(&self.state) = state;
+    }
+
+    fn close(&self) -> Option<Session> {
+        lock(&self.session).take()
+    }
+}
+
+impl UnitConsumer for Inlet {
+    fn deliver(&self, unit: &AccessUnit) {
+        let mut guard = lock(&self.session);
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        let (source, kind) = if unit.stream == self.video {
+            let kind = if unit.is_keyframe {
+                UnitKind::Keyframe
+            } else {
+                UnitKind::DeltaFrame
+            };
+            (session.video.clone(), kind)
+        } else if let Some(index) = self.audio.iter().position(|&key| key == unit.stream) {
+            (session.audio[index].clone(), UnitKind::Audio)
+        } else {
+            return;
+        };
+        let queued_ns = session.video.current_level_time().nseconds() as i64;
+        if !session.gate.admit(&kind, queued_ns) {
+            self.dropped_units.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let origin = if self.is_rebased {
+            *session.origin_ns.get_or_insert(unit.stamp.dts)
+        } else {
+            0
+        };
+        let stamp = unit.stamp.shifted(-origin);
+        // Audio that precedes the first keyframe of a rebased session.
+        let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
+            return;
+        };
+        let mut buffer = unit.buffer.copy();
+        if let Some(writable) = buffer.get_mut() {
+            writable.set_pts(gst::ClockTime::from_nseconds(pts));
+            writable.set_dts(gst::ClockTime::from_nseconds(dts));
+        }
+        let sample = gst::Sample::builder()
+            .buffer(&buffer)
+            .caps(&unit.caps)
+            .build();
+        // Only fails while the session is being torn down; errors arrive on its bus.
+        let _ = source.push_sample(&sample);
+    }
+}
+
+enum SessionEnd {
+    Failed(String),
+    Command(DestinationCommand),
+}
+
+pub struct Destination {
+    spec: DestinationSpec,
+    inlet: Arc<Inlet>,
+    commands: Receiver<DestinationCommand>,
+    request_keyframe: Box<dyn Fn() + Send>,
+}
+
+pub struct DestinationHandle {
+    pub inlet: Arc<Inlet>,
+    pub commands: Sender<DestinationCommand>,
+    pub thread: thread::JoinHandle<()>,
+}
+
+pub fn spawn(
+    spec: DestinationSpec,
+    request_keyframe: Box<dyn Fn() + Send>,
+) -> Result<DestinationHandle> {
+    let inlet = Arc::new(Inlet {
+        id: spec.id.clone(),
+        video: spec.video,
+        audio: spec.audio.clone(),
+        is_rebased: spec.protocol != DestinationProtocol::Srt,
+        session: Mutex::new(None),
+        state: Mutex::new(DestinationState::Stopped),
+        bytes_finished_sessions: AtomicU64::new(0),
+        bytes_this_session: AtomicU64::new(0),
+        failures: AtomicU64::new(0),
+        dropped_units: AtomicU64::new(0),
+    });
+    let (sender, commands) = std::sync::mpsc::channel();
+    let worker = Destination {
+        spec,
+        inlet: inlet.clone(),
+        commands,
+        request_keyframe,
+    };
+    let thread = thread::Builder::new()
+        .name(format!("dest-{}", inlet.id))
+        .spawn(move || worker.run())?;
+    Ok(DestinationHandle {
+        inlet,
+        commands: sender,
+        thread,
+    })
+}
+
+/// Pseudo-random unit value for backoff jitter; no cryptographic use.
+fn jitter_unit() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    f64::from(nanos % 1000) / 999.0
+}
+
+impl Destination {
+    fn run(self) {
+        while let Ok(command) = self.commands.recv() {
+            match command {
+                DestinationCommand::Action(DestinationAction::Stop) => {}
+                DestinationCommand::Action(_) => {
+                    if self.stay_on_air().is_err() {
+                        return;
+                    }
+                }
+                DestinationCommand::Shutdown => return,
+            }
+        }
+    }
+
+    /// Reconnects until told to stop. `Err` means process shutdown.
+    fn stay_on_air(&self) -> Result<(), ()> {
+        let mut attempt = 0;
+        loop {
+            self.inlet.set_state(DestinationState::Connecting);
+            let mut healthy = false;
+            let end = self
+                .run_session(&mut healthy)
+                .unwrap_or_else(|err| SessionEnd::Failed(format!("{err:#}")));
+            self.finish_session_counters();
+            let command = match end {
+                SessionEnd::Command(command) => Some(command),
+                SessionEnd::Failed(reason) => {
+                    attempt = if healthy { 1 } else { attempt + 1 };
+                    self.back_off(attempt, &reason)
+                }
+            };
+            match command {
+                None => {}
+                Some(DestinationCommand::Action(DestinationAction::Stop)) => {
+                    self.inlet.set_state(DestinationState::Stopped);
+                    return Ok(());
+                }
+                Some(DestinationCommand::Action(_)) => attempt = 0,
+                Some(DestinationCommand::Shutdown) => {
+                    self.inlet.set_state(DestinationState::Stopped);
+                    return Err(());
+                }
+            }
+        }
+    }
+
+    fn finish_session_counters(&self) {
+        let bytes = self.inlet.bytes_this_session.swap(0, Ordering::Relaxed);
+        self.inlet
+            .bytes_finished_sessions
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Waits before the next attempt; an operator command interrupts the wait.
+    fn back_off(&self, attempt: u32, reason: &str) -> Option<DestinationCommand> {
+        self.inlet.failures.fetch_add(1, Ordering::Relaxed);
+        let wait_ms = next_backoff_ms(self.spec.reconnect, attempt, jitter_unit());
+        self.inlet.set_state(DestinationState::Reconnecting {
+            attempt,
+            next_retry_ms: wait_ms,
+            last_error_redacted: self.spec.endpoint.redactor.apply(reason),
+        });
+        match self.commands.recv_timeout(Duration::from_millis(wait_ms)) {
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(DestinationCommand::Shutdown),
+        }
+    }
+
+    fn run_session(&self, healthy: &mut bool) -> Result<SessionEnd> {
+        let (pipeline, sink, session) = self.build_pipeline()?;
+        let sources: Vec<gst_app::AppSrc> = std::iter::once(&session.video)
+            .chain(&session.audio)
+            .cloned()
+            .collect();
+        *lock(&self.inlet.session) = Some(session);
+        let started = pipeline.set_state(gst::State::Playing);
+        (self.request_keyframe)();
+        let end = match started {
+            Ok(_) => self.monitor(&pipeline, &sink, healthy),
+            Err(_) => SessionEnd::Failed(
+                self.pop_error(&pipeline, gst::ClockTime::ZERO)
+                    .unwrap_or_else(|| "pipeline rejected PLAYING".into()),
+            ),
+        };
+        self.inlet.close();
+        if let SessionEnd::Command(_) = &end {
+            self.inlet.set_state(DestinationState::Stopping);
+            finish_stream(&pipeline, &sources);
+        }
+        pipeline
+            .set_state(gst::State::Null)
+            .context("stop destination pipeline")?;
+        Ok(end)
+    }
+
+    fn pop_error(&self, pipeline: &gst::Pipeline, timeout: gst::ClockTime) -> Option<String> {
+        let kinds = [gst::MessageType::Error, gst::MessageType::Eos];
+        let message = pipeline.bus()?.timed_pop_filtered(timeout, &kinds)?;
+        Some(match message.view() {
+            gst::MessageView::Error(err) => describe_error(err),
+            _ => "peer ended the stream".into(),
+        })
+    }
+
+    fn monitor(
+        &self,
+        pipeline: &gst::Pipeline,
+        sink: &gst::Element,
+        healthy: &mut bool,
+    ) -> SessionEnd {
+        let started = Instant::now();
+        let mut streaming_since: Option<Instant> = None;
+        let mut last_bytes = 0;
+        let mut last_progress = Instant::now();
+        loop {
+            match self.commands.try_recv() {
+                // Already on air: a repeated Start is idempotent.
+                Ok(DestinationCommand::Action(DestinationAction::Start)) | Err(_) => {}
+                Ok(command) => return SessionEnd::Command(command),
+            }
+            if let Some(reason) = self.pop_error(pipeline, POLL) {
+                return SessionEnd::Failed(reason);
+            }
+            let progress = sink_progress(sink, self.spec.protocol);
+            self.inlet
+                .bytes_this_session
+                .store(progress.bytes_sent, Ordering::Relaxed);
+            if progress.bytes_sent > last_bytes {
+                last_bytes = progress.bytes_sent;
+                last_progress = Instant::now();
+            }
+            match streaming_since {
+                None if progress.is_connected => {
+                    streaming_since = Some(Instant::now());
+                    last_progress = Instant::now();
+                    self.inlet.set_state(DestinationState::Streaming);
+                }
+                None if self.spec.endpoint.is_srt_listener() => {}
+                None if started.elapsed() > CONNECT_TIMEOUT => {
+                    return SessionEnd::Failed("connect timeout".into());
+                }
+                None => {}
+                Some(since) => {
+                    *healthy = since.elapsed() > HEALTHY_AFTER;
+                    if last_progress.elapsed() > STALL_TIMEOUT {
+                        return SessionEnd::Failed("peer stopped accepting data".into());
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_pipeline(&self) -> Result<(gst::Pipeline, gst::Element, Session)> {
+        let pipeline = gst::Pipeline::new();
+        let (mux, sink) = match self.spec.protocol {
+            DestinationProtocol::Srt => self.build_srt_output()?,
+            DestinationProtocol::Rtmp | DestinationProtocol::Ertmp => self.build_rtmp_output()?,
+        };
+        pipeline.add_many([&mux, &sink])?;
+        mux.link(&sink)?;
+        let is_ts = self.spec.protocol == DestinationProtocol::Srt;
+        let parser = if self.spec.is_h265 {
+            "h265parse"
+        } else {
+            "h264parse"
+        };
+        let video_pad = if is_ts { "sink_256" } else { "video" };
+        let video = add_source(&pipeline, parser, &mux, video_pad)?;
+        let audio = (0..self.spec.audio.len())
+            .map(|index| {
+                let pad = if is_ts {
+                    format!("sink_{}", FIRST_AUDIO_PID + index)
+                } else {
+                    "audio".to_string()
+                };
+                add_source(&pipeline, "aacparse", &mux, &pad)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let session = Session {
+            video,
+            audio,
+            gate: Gate::AwaitingKeyframe,
+            origin_ns: None,
+        };
+        Ok((pipeline, sink, session))
+    }
+
+    fn build_srt_output(&self) -> Result<(gst::Element, gst::Element)> {
+        let transport_bps = u64::from(self.spec.transport_bitrate_kbps.unwrap_or(0)) * 1000;
+        let mux = gst::ElementFactory::make("mpegtsmux")
+            .property("alignment", 7i32)
+            .property("bitrate", transport_bps)
+            .build()
+            .context("create mpegtsmux")?;
+        let sink = gst::ElementFactory::make("srtsink")
+            .property("uri", &self.spec.endpoint.uri)
+            .property("sync", false)
+            // Without this, an unconnected srtsink spins at 100% CPU.
+            .property("wait-for-connection", true)
+            .property("auto-reconnect", false)
+            .build()
+            .context("create srtsink")?;
+        if let Some(passphrase) = &self.spec.endpoint.passphrase {
+            sink.set_property("passphrase", passphrase);
+        }
+        Ok((mux, sink))
+    }
+
+    fn build_rtmp_output(&self) -> Result<(gst::Element, gst::Element)> {
+        let mux = gst::ElementFactory::make("flvmux")
+            .property("streamable", true)
+            .build()
+            .context("create flvmux")?;
+        let sink = gst::ElementFactory::make("rtmp2sink")
+            .property("location", &self.spec.endpoint.uri)
+            .property("sync", false)
+            .build()
+            .context("create rtmp2sink")?;
+        Ok((mux, sink))
+    }
+}
+
+/// Lets the muxer and server see a clean end of stream, within a bounded wait.
+fn finish_stream(pipeline: &gst::Pipeline, sources: &[gst_app::AppSrc]) {
+    for source in sources {
+        let _ = source.end_of_stream();
+    }
+    let timeout = gst::ClockTime::from_mseconds(EOS_TIMEOUT.as_millis() as u64);
+    let kinds = [gst::MessageType::Error, gst::MessageType::Eos];
+    if let Some(bus) = pipeline.bus() {
+        bus.timed_pop_filtered(timeout, &kinds);
+    }
+}
+
+fn add_source(
+    pipeline: &gst::Pipeline,
+    parser: &str,
+    mux: &gst::Element,
+    mux_pad: &str,
+) -> Result<gst_app::AppSrc> {
+    // Unbounded on purpose: `Gate` bounds the queue at GOP boundaries instead of
+    // letting appsrc punch holes in the middle of a GOP.
+    let source = gst_app::AppSrc::builder()
+        .format(gst::Format::Time)
+        .max_buffers(0)
+        .max_bytes(0)
+        .max_time(gst::ClockTime::ZERO)
+        .build();
+    let parse = gst::ElementFactory::make(parser)
+        .build()
+        .context("create parser")?;
+    pipeline.add_many([source.upcast_ref(), &parse])?;
+    source.link(&parse)?;
+    parse.link_pads(Some("src"), mux, Some(mux_pad))?;
+    Ok(source)
+}
+
+struct Progress {
+    is_connected: bool,
+    bytes_sent: u64,
+}
+
+/// Reads proof of life from sink statistics, never from our own push count.
+fn sink_progress(sink: &gst::Element, protocol: DestinationProtocol) -> Progress {
+    let stats = sink.property::<Option<gst::Structure>>("stats");
+    let read = |s: &gst::StructureRef, name: &str| s.get::<u64>(name).unwrap_or(0);
+    let Some(stats) = stats else {
+        return Progress {
+            is_connected: false,
+            bytes_sent: 0,
+        };
+    };
+    if protocol != DestinationProtocol::Srt {
+        return Progress {
+            is_connected: read(&stats, "in-bytes-total") > 0,
+            bytes_sent: read(&stats, "out-bytes-total"),
+        };
+    }
+    let bytes_sent = read(&stats, "bytes-sent-total");
+    Progress {
+        is_connected: bytes_sent > 0,
+        bytes_sent,
+    }
+}

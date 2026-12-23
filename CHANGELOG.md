@@ -4,7 +4,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Security
+- **The production image contained GPL code.** Ubuntu's `libavcodec` is built with `--enable-gpl` and loaded x264, x265, and xvid into the engine process; the old gate checked only plugin and package names. The image is now built from an allowlist with an LGPL FFmpeg. **The published `v0.1.0` image has the same problem and must not be redistributed.**
+- Engine and control APIs require `BME_API_TOKEN` beyond loopback. Each container receives only its own program's secrets.
+
 ### Added
+- `bme-engine run`: live SRT ingest, slate, 8–64 channel matrix, A/V delay, and isolated SRT/RTMP destinations ([ADR 0002](docs/adr/0002-live-engine-architecture.md)).
+- `tests/e2e`: acceptance suite with real SRT/RTMP peers and injected failures, plus a latency and load benchmark. CI runs it against the production image.
+- OpenH264 as CPU encoder in the production image.
+
+### Changed
+- `bme-control` mirrors the real engines instead of simulating them. The telemetry ingest endpoint and the `Simulated` mode are gone; WebSocket sends full snapshots.
+- Configuration is strict: unknown fields and invalid names are errors. `fps` is in frames, so 1080i59.94 is `30000/1001`.
+- Releases publish the exact image that passed CI, and no longer run without CI.
+
+### Added (earlier in this cycle)
 - **Dual open-source licensing (`Apache-2.0 OR MIT`)** with `LICENSE-APACHE`, `LICENSE-MIT`, `THIRD_PARTY_NOTICES.md`, `deny.toml` (`cargo-deny`), and an automated Zero-GPL build gate in `docker/Dockerfile.engine`.
 - **Rust workspace (`v0.2.0-dev`):**
   - `crates/core`: 4 architectural contracts (`IngestAdapter`, `VideoGraph`, `AudioBus`, `DestinationSink`), `DelayController` + `delay.rs` (bounded independent video/audio delays `0..=10000 ms`), typed YAML validation (`ProgramConfig`), strict CBR separation between elementary `bitrate_kbps` and MPEG-TS `transport_bitrate_kbps` (with ≥5% TS overhead check), `ChromaSubsampling` (`yuv420`/`yuv422`/`yuv444`), fail-closed secret redaction, and SRT/RTMP URI guards (17 unit tests).
@@ -17,17 +31,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **Documentation & Handoff:** full English translation of the repository, `docs/research/ada-vs-blackwell-decklink.md`, ADR 0001 Addenda 2 & 3, and `docs/HANDOFF_OPUS.md`.
 
 ### Fixed
-- **Production Zero-GPL compliance:** stripped GPL `libgstx265.so` bundled inside Ubuntu 26.04's `gstreamer1.0-plugins-bad` before running the automated build gate.
+- `poc/tools/measure_sync.py` decoded audio and video on different time origins; A/V sync results from before this fix are not reliable.
+- Occasional crash (`double free`) while the engine was shutting down.
+- **Production Zero-GPL compliance (incomplete, see Security):** stripped GPL `libgstx265.so` bundled inside Ubuntu 26.04's `gstreamer1.0-plugins-bad` before running the automated build gate.
 - **`srtsink` 100% CPU spin & URI safety:** enforced `wait-for-connection=true`, leaky `srt_queue`, SRT URI validation, and fail-closed secret redaction in `poc/03-destinations/destination_safety.py`.
 - **Stage 7 audio backward PTS jumps (`-21.3 ms`):** replaced `audiorate` with `audiomixer` (`latency=40ms`, LGPL) downstream of `fallbackswitch` so pad-switch `SEGMENT` events no longer drain `avenc_aac` and emit negative-offset priming frames.
 - **`bme-control` state & Prometheus consistency:** `stop_program` now resets `ingest_health` and `liveness`; Prometheus `bme_destination_state` now emits explicit `0`/`1` gauges across all 5 states so stale labels never linger after transitions.
 - **`bench/e1_nvenc_sessions.sh` `dmon` parsing:** dynamically resolves `enc` and `fb` (VRAM MB) columns from the `nvidia-smi dmon` header instead of a hardcoded column index.
 
 ### Known limitations (`v0.2.0-dev`)
-- `bme-engine` does not yet run a live GStreamer pipeline (currently CLI `validate`/`plan`; live GStreamer runs in Python PoCs 01–04).
-- `bme-control` defaults to `Simulated` execution mode until a live engine pushes heartbeats to `/api/v1/internal/programs/{id}/telemetry`.
-- **Zero GPU/SDI hardware benchmarks executed yet** (`bench/e1..e4` are scripted and syntax-checked only).
-- Ada Lovelace (RTX 4070 Ti) lacks native hardware interlaced H.264 NVENC and 4:2:2 NVENC; empirical `--probe-interlaced` testing on the Proxmox VM is required before finalizing the 1080i Ada strategy.
+- NVENC and DeckLink not validated on hardware; DeckLink input not implemented. No 24 h soak.
+- See the [audit's open items](docs/audit-2026-12.md#open-items).
 
 ## [0.1.0] - 2026-10-30 (pre-release)
 

@@ -1,16 +1,28 @@
+//! Prometheus text exposition: one contiguous block per metric family, as the format requires.
+
 use std::fmt::Write;
 
-use bme_core::{DestinationState, IngestHealth};
+use bme_core::{DestinationState, DestinationStatus, EngineStatus, IngestHealth};
 
-use crate::ProgramSummary;
+use crate::{EngineLink, ProgramSummary};
 
-const ALL_DESTINATION_STATES: [&str; 5] = [
+const DESTINATION_STATES: [&str; 5] = [
     "stopped",
     "connecting",
     "streaming",
     "reconnecting",
     "stopping",
 ];
+
+fn state_name(state: &DestinationState) -> &'static str {
+    match state {
+        DestinationState::Stopped => "stopped",
+        DestinationState::Connecting => "connecting",
+        DestinationState::Streaming => "streaming",
+        DestinationState::Reconnecting { .. } => "reconnecting",
+        DestinationState::Stopping => "stopping",
+    }
+}
 
 fn escape_label(value: &str) -> String {
     value
@@ -19,128 +31,241 @@ fn escape_label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn state_name(state: &DestinationState) -> &'static str {
-    match state {
-        DestinationState::Stopped => "stopped",
-        DestinationState::Connecting => "connecting",
-        DestinationState::Streaming { .. } => "streaming",
-        DestinationState::Reconnecting { .. } => "reconnecting",
-        DestinationState::Stopping => "stopping",
+struct Sample {
+    labels: String,
+    value: u64,
+}
+
+fn family(out: &mut String, name: &str, kind: &str, help: &str, samples: Vec<Sample>) {
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    for Sample { labels, value } in samples {
+        let _ = writeln!(out, "{name}{{{labels}}} {value}");
     }
 }
 
-fn bytes_sent(state: &DestinationState) -> u64 {
-    match state {
-        DestinationState::Streaming { bytes_sent } => *bytes_sent,
-        _ => 0,
+fn online(program: &ProgramSummary) -> Option<&EngineStatus> {
+    match &program.engine {
+        EngineLink::Online { status } => Some(status),
+        EngineLink::NotConfigured | EngineLink::Unreachable { .. } => None,
     }
 }
 
-/// Renders real media-progress liveness and operational metrics in Prometheus format.
+fn program_label(program: &ProgramSummary) -> String {
+    format!("program=\"{}\"", escape_label(&program.id))
+}
+
+type ProgramMetric = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&EngineStatus) -> Option<u64>,
+);
+
+const PROGRAM_METRICS: [ProgramMetric; 13] = [
+    (
+        "bme_engine_uptime_ms",
+        "gauge",
+        "Milliseconds since the engine process started.",
+        |s| Some(s.uptime_ms),
+    ),
+    (
+        "bme_program_ingest_locked",
+        "gauge",
+        "1 when the ingest signal is locked.",
+        |s| Some(u64::from(s.ingest_health == IngestHealth::Locked)),
+    ),
+    (
+        "bme_program_video_delay_ms",
+        "gauge",
+        "Applied video delay.",
+        |s| Some(u64::from(s.delays.video_ms)),
+    ),
+    (
+        "bme_program_audio_delay_ms",
+        "gauge",
+        "Applied audio delay.",
+        |s| Some(u64::from(s.delays.audio_ms)),
+    ),
+    (
+        "bme_input_last_frame_age_ms",
+        "gauge",
+        "Milliseconds since the last ingest frame; absent until the first one.",
+        |s| s.liveness.input_last_frame_age_ms,
+    ),
+    (
+        "bme_encoded_last_packet_age_ms",
+        "gauge",
+        "Milliseconds since the last encoded packet; absent until the first one.",
+        |s| s.liveness.encoded_last_packet_age_ms,
+    ),
+    (
+        "bme_contingency_slate_active",
+        "gauge",
+        "1 when the contingency slate is on air.",
+        |s| Some(u64::from(s.liveness.contingency_slate_active)),
+    ),
+    (
+        "bme_ingest_sessions_total",
+        "counter",
+        "Ingest sessions opened.",
+        |s| Some(s.liveness.ingest_sessions_total),
+    ),
+    (
+        "bme_ingest_frames_dropped_total",
+        "counter",
+        "Ingest frames that arrived too late for the program.",
+        |s| Some(s.liveness.ingest_frames_dropped_total),
+    ),
+    (
+        "bme_audio_clipped_samples_total",
+        "counter",
+        "Samples clipped by a destination mix.",
+        |s| Some(s.liveness.audio_clipped_samples_total),
+    ),
+    (
+        "bme_process_open_fds",
+        "gauge",
+        "Open file descriptors in the engine process.",
+        |s| Some(s.liveness.process_open_fds),
+    ),
+    (
+        "bme_process_resident_memory_bytes",
+        "gauge",
+        "Resident memory of the engine process.",
+        |s| Some(s.liveness.process_rss_bytes),
+    ),
+    (
+        "bme_program_destinations_streaming",
+        "gauge",
+        "Destinations currently streaming.",
+        |s| {
+            let streaming = |d: &&DestinationStatus| d.state == DestinationState::Streaming;
+            Some(s.destinations.iter().filter(streaming).count() as u64)
+        },
+    ),
+];
+
+type DestinationMetric = (&'static str, &'static str, fn(&DestinationStatus) -> u64);
+
+const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
+    (
+        "bme_destination_bytes_sent_total",
+        "Bytes sent by the destination sink; survives reconnections.",
+        |d| d.bytes_sent_total,
+    ),
+    (
+        "bme_destination_failures_total",
+        "Failed or broken destination sessions.",
+        |d| d.failures_total,
+    ),
+    (
+        "bme_destination_dropped_units_total",
+        "Access units discarded while the destination was congested or waiting for a keyframe.",
+        |d| d.dropped_units_total,
+    ),
+];
+
+fn live_destinations(programs: &[ProgramSummary]) -> Vec<(String, &DestinationStatus)> {
+    programs
+        .iter()
+        .filter_map(|p| online(p).map(|status| (program_label(p), status)))
+        .flat_map(|(label, status)| {
+            status.destinations.iter().map(move |d| {
+                let labels = format!("{label},destination=\"{}\"", escape_label(&d.id));
+                (labels, d)
+            })
+        })
+        .collect()
+}
+
+fn render_configured_bitrates(out: &mut String, programs: &[ProgramSummary]) {
+    let configured = |value: fn(&crate::DestinationSummary) -> Option<u32>| {
+        programs
+            .iter()
+            .flat_map(|p| p.destinations.iter().map(move |d| (program_label(p), d)))
+            .filter_map(|(label, d)| {
+                let id = escape_label(&d.id);
+                value(d).map(|kbps| Sample {
+                    labels: format!("{label},destination=\"{id}\",protocol=\"{}\"", d.protocol),
+                    value: u64::from(kbps),
+                })
+            })
+            .collect()
+    };
+    family(
+        out,
+        "bme_destination_video_bitrate_kbps",
+        "gauge",
+        "Configured elementary video bitrate.",
+        configured(|d| Some(d.video_bitrate_kbps)),
+    );
+    family(
+        out,
+        "bme_destination_transport_bitrate_kbps",
+        "gauge",
+        "Configured MPEG-TS CBR muxrate; absent when unset.",
+        configured(|d| d.transport_bitrate_kbps),
+    );
+}
+
+/// Renders every program. Live series disappear while an engine is unreachable instead of
+/// freezing at their last value; alert on `bme_engine_up == 0`.
 pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
-    let mut out = String::with_capacity(2048);
-    out.push_str("# HELP bme_program_running 1 when program pipeline is started.\n");
-    out.push_str("# TYPE bme_program_running gauge\n");
-    out.push_str("# HELP bme_program_ingest_locked 1 when ingest signal is locked.\n");
-    out.push_str("# TYPE bme_program_ingest_locked gauge\n");
-    out.push_str("# HELP bme_program_video_delay_ms Configured video delay in milliseconds.\n");
-    out.push_str("# TYPE bme_program_video_delay_ms gauge\n");
-    out.push_str("# HELP bme_program_audio_delay_ms Configured audio delay in milliseconds.\n");
-    out.push_str("# TYPE bme_program_audio_delay_ms gauge\n");
-    out.push_str("# HELP bme_input_last_frame_age_ms Milliseconds since last ingest frame.\n");
-    out.push_str("# TYPE bme_input_last_frame_age_ms gauge\n");
-    out.push_str("# HELP bme_encoded_last_packet_age_ms Milliseconds since last encoded packet.\n");
-    out.push_str("# TYPE bme_encoded_last_packet_age_ms gauge\n");
-    out.push_str("# HELP bme_contingency_slate_active 1 when fallback slate is on air.\n");
-    out.push_str("# TYPE bme_contingency_slate_active gauge\n");
-    out.push_str("# HELP bme_nvenc_active_sessions Active NVENC sessions reported by engine.\n");
-    out.push_str("# TYPE bme_nvenc_active_sessions gauge\n");
-    out.push_str("# HELP bme_process_open_fds Open file descriptors in engine process.\n");
-    out.push_str("# TYPE bme_process_open_fds gauge\n");
-    out.push_str(
-        "# HELP bme_destination_state 1 for the active destination lifecycle state, 0 otherwise.\n",
+    let mut out = String::with_capacity(8192);
+    let up = programs
+        .iter()
+        .map(|p| Sample {
+            labels: program_label(p),
+            value: u64::from(online(p).is_some()),
+        })
+        .collect();
+    family(
+        &mut out,
+        "bme_engine_up",
+        "gauge",
+        "1 when the program's engine answers.",
+        up,
     );
-    out.push_str("# TYPE bme_destination_state gauge\n");
-    out.push_str(
-        "# HELP bme_destination_video_bitrate_kbps Elementary video bitrate for destination.\n",
-    );
-    out.push_str("# TYPE bme_destination_video_bitrate_kbps gauge\n");
-    out.push_str("# HELP bme_destination_transport_bitrate_kbps MPEG-TS transport CBR muxrate (0 if unset).\n");
-    out.push_str("# TYPE bme_destination_transport_bitrate_kbps gauge\n");
-    out.push_str(
-        "# HELP bme_destination_bytes_sent_total Bytes proven sent by destination sink.\n",
-    );
-    out.push_str("# TYPE bme_destination_bytes_sent_total counter\n");
+    for (name, kind, help, value) in PROGRAM_METRICS {
+        let samples = programs
+            .iter()
+            .filter_map(|p| {
+                online(p).and_then(value).map(|value| Sample {
+                    labels: program_label(p),
+                    value,
+                })
+            })
+            .collect();
+        family(&mut out, name, kind, help, samples);
+    }
+    render_configured_bitrates(&mut out, programs);
 
-    for prog in programs {
-        let p = escape_label(&prog.id);
-        let running = u8::from(prog.running);
-        let locked = u8::from(matches!(prog.ingest_health, IngestHealth::Locked));
-        let slate = u8::from(prog.liveness.contingency_slate_active);
-        let _ = writeln!(out, "bme_program_running{{program=\"{p}\"}} {running}");
-        let _ = writeln!(out, "bme_program_ingest_locked{{program=\"{p}\"}} {locked}");
-        let _ = writeln!(
-            out,
-            "bme_program_video_delay_ms{{program=\"{p}\"}} {}",
-            prog.delays.video_ms
-        );
-        let _ = writeln!(
-            out,
-            "bme_program_audio_delay_ms{{program=\"{p}\"}} {}",
-            prog.delays.audio_ms
-        );
-        let _ = writeln!(
-            out,
-            "bme_input_last_frame_age_ms{{program=\"{p}\"}} {}",
-            prog.liveness.input_last_frame_age_ms
-        );
-        let _ = writeln!(
-            out,
-            "bme_encoded_last_packet_age_ms{{program=\"{p}\"}} {}",
-            prog.liveness.encoded_last_packet_age_ms
-        );
-        let _ = writeln!(
-            out,
-            "bme_contingency_slate_active{{program=\"{p}\"}} {slate}"
-        );
-        let _ = writeln!(
-            out,
-            "bme_nvenc_active_sessions{{program=\"{p}\"}} {}",
-            prog.liveness.nvenc_active_sessions
-        );
-        let _ = writeln!(
-            out,
-            "bme_process_open_fds{{program=\"{p}\"}} {}",
-            prog.liveness.process_open_fds
-        );
-
-        for dest in &prog.destinations {
-            let d = escape_label(&dest.id);
-            let proto = escape_label(&dest.protocol);
-            let active = state_name(&dest.state);
-            for candidate in ALL_DESTINATION_STATES {
-                let flag = u8::from(candidate == active);
-                let _ = writeln!(
-                    out,
-                    "bme_destination_state{{program=\"{p}\",destination=\"{d}\",protocol=\"{proto}\",state=\"{candidate}\"}} {flag}"
-                );
-            }
-            let _ = writeln!(
-                out,
-                "bme_destination_video_bitrate_kbps{{program=\"{p}\",destination=\"{d}\"}} {}",
-                dest.video_bitrate_kbps
-            );
-            let _ = writeln!(
-                out,
-                "bme_destination_transport_bitrate_kbps{{program=\"{p}\",destination=\"{d}\"}} {}",
-                dest.transport_bitrate_kbps.unwrap_or(0)
-            );
-            let _ = writeln!(
-                out,
-                "bme_destination_bytes_sent_total{{program=\"{p}\",destination=\"{d}\"}} {}",
-                bytes_sent(&dest.state)
-            );
-        }
+    let destinations = live_destinations(programs);
+    let states = destinations
+        .iter()
+        .flat_map(|(labels, d)| {
+            DESTINATION_STATES.map(|state| Sample {
+                labels: format!("{labels},state=\"{state}\""),
+                value: u64::from(state == state_name(&d.state)),
+            })
+        })
+        .collect();
+    family(
+        &mut out,
+        "bme_destination_state",
+        "gauge",
+        "1 for the current destination state, 0 otherwise.",
+        states,
+    );
+    for (name, help, value) in DESTINATION_COUNTERS {
+        let samples = destinations
+            .iter()
+            .map(|(labels, d)| Sample {
+                labels: labels.clone(),
+                value: value(d),
+            })
+            .collect();
+        family(&mut out, name, "counter", help, samples);
     }
     out
 }

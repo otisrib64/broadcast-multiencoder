@@ -3,23 +3,31 @@
 # expandable to 8+ programs without changing the container or control topology.
 # Real values belong in .env (untracked by git). See .env.example.
 #
+# Each engine receives only its own program's secrets: never use `env_file: .env` here, or one
+# compromised program would expose the stream keys of all the others.
+#
 # Target Linux host prerequisites (Ubuntu Server 26.04 LTS, Proxmox VM with VFIO GPU passthrough;
 # validate with bench/host_preflight.sh):
 #   1. NVIDIA Container Toolkit with Docker using cgroupfs (avoids bug #48 after daemon-reload)
 #   2. sysctl: net.core.rmem_max=104857600 and net.core.wmem_max=104857600 (100 MB)
-#   3. For DeckLink Duo 2 (4x SDI) / Quad 2 (8x SDI): mount only /dev/blackmagic/ioN
-#      plus /usr/lib/libDeckLinkAPI.so:ro per program (no --privileged)
 name: broadcast-multiencoder
 
-x-engine: &engine
+x-hardening: &hardening
   image: ghcr.io/otisrib64/broadcast-multiencoder:0.2.0-dev   # pin an immutable release or sha tag in production
   restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: local
+    options: { max-size: "20m", max-file: "5" }
+
+x-engine: &engine
+  <<: *hardening
   stop_grace_period: 15s
-  env_file: .env
-  environment:
-    NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
-    BME_REQUIRE_GPU: "1"
-    GST_REGISTRY: /tmp/gst-registry.bin
+  # The API is reachable only on the internal compose network, and requires BME_API_TOKEN.
+  command: [bme-engine, run, /app/config/program.yaml, --api-bind, "0.0.0.0:9100"]
   deploy:
     resources:
       reservations:
@@ -27,80 +35,100 @@ x-engine: &engine
           - driver: nvidia
             device_ids: ["0"]
             capabilities: [gpu, video]
-  logging:
-    driver: local
-    options: { max-size: "20m", max-file: "5" }
-  security_opt: ["no-new-privileges:true"]
-  cap_drop: [ALL]
+
+x-engine-env: &engine-env
+  NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
+  BME_REQUIRE_GPU: "1"
+  BME_API_TOKEN: ${BME_API_TOKEN:?set BME_API_TOKEN in .env}
 
 services:
   control:
-    image: ghcr.io/otisrib64/broadcast-multiencoder:0.2.0-dev
-    restart: unless-stopped
+    <<: *hardening
     stop_grace_period: 10s
     environment:
-      BME_REQUIRE_GPU: "0"
+      BME_API_TOKEN: ${BME_API_TOKEN:?set BME_API_TOKEN in .env}
     command:
       - bme-control
       - --bind
       - 0.0.0.0:8080
       - --config
       - /app/config/pgm1.yaml
+      - --engine
+      - pgm1=http://pgm1:9100
       - --config
       - /app/config/pgm2.yaml
+      - --engine
+      - pgm2=http://pgm2:9100
       - --config
       - /app/config/pgm3.yaml
+      - --engine
+      - pgm3=http://pgm3:9100
       - --config
       - /app/config/pgm4.yaml
+      - --engine
+      - pgm4=http://pgm4:9100
     volumes:
       - ./programs/pgm1/config.yaml:/app/config/pgm1.yaml:ro
       - ./programs/pgm2/config.yaml:/app/config/pgm2.yaml:ro
       - ./programs/pgm3/config.yaml:/app/config/pgm3.yaml:ro
       - ./programs/pgm4/config.yaml:/app/config/pgm4.yaml:ro
     ports: ["127.0.0.1:8080:8080"]
-    logging:
-      driver: local
-      options: { max-size: "20m", max-file: "5" }
-    security_opt: ["no-new-privileges:true"]
-    cap_drop: [ALL]
 
   pgm1:
     <<: *engine
+    environment:
+      <<: *engine-env
+      PGM1_SRT_IN_PORT: "9001"
+      PGM1_RTMP_A_URL: ${PGM1_RTMP_A_URL}
+      PGM1_RTMP_A_KEY: ${PGM1_RTMP_A_KEY}
+      PGM1_SRT_OUT_URL: ${PGM1_SRT_OUT_URL}
+      PGM1_SRT_OUT_PASSPHRASE: ${PGM1_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm1/config.yaml:/app/config/program.yaml:ro
-      - ./programs/pgm1/state:/app/state
-      # DeckLink Duo 2 connector 1 (optional):
-      # - /usr/lib/libDeckLinkAPI.so:/usr/lib/libDeckLinkAPI.so:ro
-    # devices: ["/dev/blackmagic/io0:/dev/blackmagic/io0"]
     ports: ["9001:9001/udp"]   # SRT input
 
   pgm2:
     <<: *engine
+    environment:
+      <<: *engine-env
+      PGM2_SRT_IN_PORT: "9001"
+      PGM2_RTMP_A_URL: ${PGM2_RTMP_A_URL}
+      PGM2_RTMP_A_KEY: ${PGM2_RTMP_A_KEY}
+      PGM2_SRT_OUT_URL: ${PGM2_SRT_OUT_URL}
+      PGM2_SRT_OUT_PASSPHRASE: ${PGM2_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm2/config.yaml:/app/config/program.yaml:ro
-      - ./programs/pgm2/state:/app/state
-    # devices: ["/dev/blackmagic/io1:/dev/blackmagic/io1"]
-    ports: ["9002:9001/udp"]
+    ports: ["9002:9001/udp"]   # SRT input
 
   pgm3:
     <<: *engine
+    environment:
+      <<: *engine-env
+      PGM3_SRT_IN_PORT: "9001"
+      PGM3_RTMP_A_URL: ${PGM3_RTMP_A_URL}
+      PGM3_RTMP_A_KEY: ${PGM3_RTMP_A_KEY}
+      PGM3_SRT_OUT_URL: ${PGM3_SRT_OUT_URL}
+      PGM3_SRT_OUT_PASSPHRASE: ${PGM3_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm3/config.yaml:/app/config/program.yaml:ro
-      - ./programs/pgm3/state:/app/state
-    # devices: ["/dev/blackmagic/io2:/dev/blackmagic/io2"]
-    ports: ["9003:9001/udp"]
+    ports: ["9003:9001/udp"]   # SRT input
 
   pgm4:
     <<: *engine
+    environment:
+      <<: *engine-env
+      PGM4_SRT_IN_PORT: "9001"
+      PGM4_RTMP_A_URL: ${PGM4_RTMP_A_URL}
+      PGM4_RTMP_A_KEY: ${PGM4_RTMP_A_KEY}
+      PGM4_SRT_OUT_URL: ${PGM4_SRT_OUT_URL}
+      PGM4_SRT_OUT_PASSPHRASE: ${PGM4_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm4/config.yaml:/app/config/program.yaml:ro
-      - ./programs/pgm4/state:/app/state
-    # devices: ["/dev/blackmagic/io3:/dev/blackmagic/io3"]
-    ports: ["9004:9001/udp"]
+    ports: ["9004:9001/udp"]   # SRT input
 
-  # Optional/recommended IP sidecar (MIT): isolated fan-out and alwaysAvailable (slate).
+  # Optional/recommended IP sidecar (MIT): isolated fan-out for local receivers.
   mediamtx:
-    image: bluenviron/mediamtx:1
+    image: bluenviron/mediamtx:1.23.0
     profiles: [edge, test]
     restart: unless-stopped
     stop_grace_period: 10s

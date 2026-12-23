@@ -4,17 +4,22 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
 use crate::delay::{validate_delays, DelayConfig};
 use crate::error::CoreError;
+use crate::media::{FrameRate, Resolution, VideoFormat};
 
 const SUPPORTED_CONFIG_VERSION: u32 = 1;
-const MAX_DISCRETE_CHANNELS: u16 = 64;
 const MIN_VBV_BUFFER_MS: u32 = 100;
 const MAX_VBV_BUFFER_MS: u32 = 10_000;
 const DEFAULT_STEREO_AUDIO_KBPS: u32 = 192;
 const BACKOFF_JITTER: f64 = 0.2;
+const MIN_CONFIRM_MS: u64 = 100;
+const MAX_CONFIRM_MS: u64 = 60_000;
+const MAX_GOP_FRAMES: u32 = 600;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProgramConfig {
     pub config_version: u32,
     pub program: ProgramMeta,
@@ -29,6 +34,7 @@ pub struct ProgramConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProgramMeta {
     pub id: String,
     pub name: String,
@@ -44,18 +50,34 @@ pub enum InputType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputConfig {
     #[serde(rename = "type")]
     pub input_type: InputType,
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: SrtMode,
+    /// UDP port for `mode: listener`.
     #[serde(default)]
     pub port_env: Option<String>,
+    /// Remote `srt://` URL for `mode: caller`.
+    #[serde(default)]
+    pub url_env: Option<String>,
+    /// SRT AES passphrase. Without it, anyone reaching the port can feed the program.
+    #[serde(default)]
+    pub passphrase_env: Option<String>,
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
     pub video: InputVideoConfig,
     #[serde(default)]
     pub audio_map: Vec<AudioMapEntry>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SrtMode {
+    #[default]
+    Listener,
+    Caller,
 }
 
 fn default_latency_ms() -> u32 {
@@ -87,23 +109,37 @@ impl ColorSpace {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InputVideoConfig {
-    pub format: String,
+    pub format: VideoFormat,
     #[serde(default)]
-    pub field_order: Option<String>,
+    pub field_order: FieldOrder,
     pub color: ColorSpace,
+}
+
+/// Field dominance of interlaced input; 1080-line broadcast is top field first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldOrder {
+    #[default]
+    Tff,
+    Bff,
 }
 
 impl InputVideoConfig {
     pub fn is_interlaced(&self) -> bool {
-        self.format.to_ascii_lowercase().contains("1080i")
+        self.format.interlaced
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioMapEntry {
+    /// Zero-based position among the program's audio PIDs in ascending PID order.
     pub track: u16,
+    /// Zero-based channel inside the track.
     pub channel: u16,
+    /// One-based discrete program channel.
     pub to: u16,
 }
 
@@ -115,12 +151,22 @@ pub enum RecoveryMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContingencyConfig {
-    pub slate: String,
+    /// PNG shown while the input is lost; black when absent.
+    #[serde(default)]
+    pub slate: Option<String>,
     pub failover_confirm_ms: u64,
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
-    pub audio: String,
+    pub audio: ContingencyAudio,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContingencyAudio {
+    #[default]
+    Silence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,7 +180,10 @@ pub enum VideoCodec {
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
     Nvenc,
+    /// GPL; present only in the QA image.
     X264,
+    /// BSD CPU encoder: progressive, constrained baseline. Zero-GPL fallback without a GPU.
+    Openh264,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,11 +211,13 @@ pub enum ChromaSubsampling {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VideoProfile {
     pub codec: VideoCodec,
     pub encoder: VideoEncoder,
-    pub resolution: String,
-    pub fps: String,
+    pub resolution: Resolution,
+    /// Output *frame* rate: 1080i59.94 is `30000/1001`.
+    pub fps: FrameRate,
     pub interlaced: InterlacePolicy,
     #[serde(default)]
     pub chroma: ChromaSubsampling,
@@ -204,6 +255,7 @@ impl DestinationProtocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DestinationConfig {
     pub id: String,
     pub protocol: DestinationProtocol,
@@ -214,7 +266,7 @@ pub struct DestinationConfig {
     pub passphrase_env: Option<String>,
     pub video_profile: String,
     #[serde(default)]
-    pub audio_format: Option<String>,
+    pub audio_format: Option<AudioLayout>,
     #[serde(default)]
     pub transport_bitrate_kbps: Option<u32>,
     #[serde(default)]
@@ -223,10 +275,35 @@ pub struct DestinationConfig {
     pub reconnect: Option<ReconnectPolicy>,
 }
 
+/// Discrete multichannel layout: stereo AAC PID `k` carries channels `2k-1, 2k`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioLayout {
+    #[serde(rename = "aac-4x2")]
+    Aac4x2,
+    #[serde(rename = "aac-8x2")]
+    Aac8x2,
+}
+
+impl AudioLayout {
+    pub fn stereo_pairs(self) -> u16 {
+        match self {
+            Self::Aac4x2 => 4,
+            Self::Aac8x2 => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    Aac,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudioTrackMix {
     pub name: String,
-    pub codec: String,
+    pub codec: AudioCodec,
     pub bitrate_kbps: u32,
     #[serde(rename = "L", default)]
     pub left: Vec<ChannelContribution>,
@@ -235,15 +312,26 @@ pub struct AudioTrackMix {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChannelContribution {
     pub channel: u16,
     pub gain_db: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReconnectPolicy {
     pub initial_backoff_ms: u64,
     pub max_backoff_ms: u64,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff_ms: 1_000,
+            max_backoff_ms: 30_000,
+        }
+    }
 }
 
 /// Computes exponential reconnect backoff with cap and ±20% jitter.
@@ -295,6 +383,22 @@ fn min_transport_bitrate_kbps(video_kbps: u32, audio_kbps: u32) -> u32 {
     u32::try_from(required).unwrap_or(u32::MAX)
 }
 
+fn discrete_pair(index: u16) -> AudioTrackMix {
+    let unity = |channel| {
+        vec![ChannelContribution {
+            channel,
+            gain_db: 0.0,
+        }]
+    };
+    AudioTrackMix {
+        name: format!("ch{}-{}", 2 * index + 1, 2 * index + 2),
+        codec: AudioCodec::Aac,
+        bitrate_kbps: DEFAULT_STEREO_AUDIO_KBPS,
+        left: unity(2 * index + 1),
+        right: unity(2 * index + 2),
+    }
+}
+
 impl ProgramConfig {
     /// Parses and validates a program YAML string at the boundary (parse, don't validate).
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
@@ -327,19 +431,39 @@ impl ProgramConfig {
         max_named.max(max_mapped).max(2)
     }
 
+    /// Resolves a destination's audio into concrete stereo tracks:
+    /// explicit `tracks`, else the discrete `audio_format` pairs, else channels 1-2.
+    pub fn destination_tracks(&self, dest: &DestinationConfig) -> Vec<AudioTrackMix> {
+        if !dest.tracks.is_empty() {
+            return dest.tracks.clone();
+        }
+        let pairs = dest.audio_format.map_or(1, AudioLayout::stereo_pairs);
+        (0..pairs).map(discrete_pair).collect()
+    }
+
     /// Total elementary audio bitrate (kbps) carried by a destination.
     pub fn destination_audio_bitrate_kbps(&self, dest: &DestinationConfig) -> u32 {
-        if !dest.tracks.is_empty() {
-            return dest
-                .tracks
-                .iter()
-                .fold(0u32, |acc, t| acc.saturating_add(t.bitrate_kbps));
+        self.destination_tracks(dest)
+            .iter()
+            .fold(0, |total, track| total.saturating_add(track.bitrate_kbps))
+    }
+
+    /// Whether interlaced fields survive to the encoders. Mixed policies are rejected.
+    pub fn output_interlaced(&self) -> bool {
+        self.input.video.is_interlaced()
+            && self
+                .video_profiles
+                .values()
+                .all(|p| p.interlaced == InterlacePolicy::Preserve)
+    }
+
+    /// Frame rate at which the program is composed. Deinterlacing yields one frame per field.
+    pub fn program_frame_rate(&self) -> FrameRate {
+        let input = self.input.video.format.frame_rate;
+        if self.input.video.is_interlaced() && !self.output_interlaced() {
+            return FrameRate::new(input.num * 2, input.den);
         }
-        match dest.audio_format.as_deref() {
-            Some("aac-4x2") => 4 * DEFAULT_STEREO_AUDIO_KBPS,
-            Some("aac-8x2") => 8 * DEFAULT_STEREO_AUDIO_KBPS,
-            _ => DEFAULT_STEREO_AUDIO_KBPS,
-        }
+        input
     }
 
     fn validate(&self) -> Result<(), CoreError> {
@@ -348,17 +472,13 @@ impl ProgramConfig {
         }
         if self.input.video.is_interlaced() && self.input.video.color.is_hdr() {
             return Err(CoreError::ProhibitedInterlacedHdr {
-                format: self.input.video.format.clone(),
+                format: self.input.video.format.to_string(),
                 color: self.input.video.color.as_str().to_string(),
             });
         }
         validate_delays(self.delays)?;
-        if let Some(port_env) = &self.input.port_env {
-            validate_env_var("input.port_env", port_env)?;
-        }
-        for entry in &self.input.audio_map {
-            validate_channel(entry.to)?;
-        }
+        self.validate_input()?;
+        self.validate_contingency()?;
         for &ch in self.channels.keys() {
             validate_channel(ch)?;
         }
@@ -369,6 +489,103 @@ impl ProgramConfig {
         self.validate_destinations()
     }
 
+    fn validate_input(&self) -> Result<(), CoreError> {
+        let input = &self.input;
+        let env_refs = [
+            ("input.port_env", &input.port_env),
+            ("input.url_env", &input.url_env),
+            ("input.passphrase_env", &input.passphrase_env),
+        ];
+        for (field, value) in env_refs {
+            if let Some(name) = value {
+                validate_env_var(field, name)?;
+            }
+        }
+        let (required, present) = match input.mode {
+            SrtMode::Listener => ("input.port_env", input.port_env.is_some()),
+            SrtMode::Caller => ("input.url_env", input.url_env.is_some()),
+        };
+        if input.input_type == InputType::Srt && !present {
+            return Err(CoreError::invalid_field(
+                required,
+                format!("required for SRT mode {:?}", input.mode),
+            ));
+        }
+        let mut routed = HashSet::with_capacity(input.audio_map.len());
+        for entry in &input.audio_map {
+            validate_channel(entry.to)?;
+            if !routed.insert(entry.to) {
+                return Err(CoreError::invalid_field(
+                    "input.audio_map",
+                    format!("program channel {} is mapped twice", entry.to),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_contingency(&self) -> Result<(), CoreError> {
+        let contingency = &self.contingency;
+        let confirmations = [
+            (
+                "contingency.failover_confirm_ms",
+                contingency.failover_confirm_ms,
+            ),
+            (
+                "contingency.recovery_confirm_ms",
+                contingency.recovery_confirm_ms,
+            ),
+        ];
+        for (field, value) in confirmations {
+            if !(MIN_CONFIRM_MS..=MAX_CONFIRM_MS).contains(&value) {
+                return Err(CoreError::invalid_field(
+                    field,
+                    format!("{value} must be in {MIN_CONFIRM_MS}..={MAX_CONFIRM_MS} ms"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_profile_raster(&self, name: &str, profile: &VideoProfile) -> Result<(), CoreError> {
+        let reject = |field: &str, reason: String| {
+            Err(CoreError::invalid_field(
+                format!("video_profiles.{name}.{field}"),
+                reason,
+            ))
+        };
+        if !(1..=MAX_GOP_FRAMES).contains(&profile.gop_frames) {
+            return reject("gop_frames", format!("must be in 1..={MAX_GOP_FRAMES}"));
+        }
+        if !self.input.video.is_interlaced() {
+            return Ok(());
+        }
+        let first_policy = self.video_profiles.values().next().map(|p| p.interlaced);
+        if first_policy != Some(profile.interlaced) {
+            return reject("interlaced", "all profiles must share one policy".into());
+        }
+        if profile.interlaced == InterlacePolicy::Deinterlace {
+            return Ok(());
+        }
+        if profile.encoder == VideoEncoder::Openh264 {
+            return reject(
+                "interlaced",
+                "openh264 cannot encode interlaced video".into(),
+            );
+        }
+        let format = &self.input.video.format;
+        if profile.fps != format.frame_rate || profile.resolution != format.resolution {
+            return reject(
+                "fps/resolution",
+                format!(
+                    "preserving {format} requires {} at {} frames/s (fields cannot be scaled)",
+                    format.resolution, format.frame_rate
+                ),
+            );
+        }
+        Ok(())
+    }
+
     fn validate_video_profiles(&self) -> Result<(), CoreError> {
         for (name, profile) in &self.video_profiles {
             if profile.bitrate_kbps == 0 {
@@ -377,6 +594,7 @@ impl ProgramConfig {
                     bitrate_kbps: profile.bitrate_kbps,
                 });
             }
+            self.validate_profile_raster(name, profile)?;
             if let Some(vbv_ms) = profile.vbv_buffer_ms {
                 if !(MIN_VBV_BUFFER_MS..=MAX_VBV_BUFFER_MS).contains(&vbv_ms) {
                     return Err(CoreError::InvalidVbvBufferMs {
@@ -407,6 +625,12 @@ impl ProgramConfig {
                     destination: dest.id.clone(),
                     color: effective_color.as_str().to_string(),
                 });
+            }
+            if dest.protocol == DestinationProtocol::Rtmp && profile.codec != VideoCodec::H264 {
+                return Err(CoreError::invalid_field(
+                    format!("destinations.{}.video_profile", dest.id),
+                    "classic RTMP carries H.264 only",
+                ));
             }
             self.validate_transport_bitrate(dest, profile)?;
             self.validate_destination_fields(dest)?;
@@ -462,9 +686,34 @@ impl ProgramConfig {
                 });
             }
         }
-        for track in &dest.tracks {
-            for contrib in track.left.iter().chain(track.right.iter()) {
-                validate_channel(contrib.channel)?;
+        self.validate_destination_audio(dest)
+    }
+
+    fn validate_destination_audio(&self, dest: &DestinationConfig) -> Result<(), CoreError> {
+        let field = format!("destinations.{}.tracks", dest.id);
+        let tracks = self.destination_tracks(dest);
+        if dest.protocol != DestinationProtocol::Srt && tracks.len() > 1 {
+            return Err(CoreError::invalid_field(
+                field,
+                "FLV/RTMP carries exactly one audio track",
+            ));
+        }
+        let channel_count = self.declared_channel_count();
+        for track in &tracks {
+            if !(32..=512).contains(&track.bitrate_kbps) {
+                return Err(CoreError::invalid_field(
+                    field,
+                    format!("'{}' bitrate must be in 32..=512 kbps", track.name),
+                ));
+            }
+            for contrib in track.left.iter().chain(&track.right) {
+                if !(1..=channel_count).contains(&contrib.channel) {
+                    return Err(CoreError::InvalidChannelNumber {
+                        channel: contrib.channel,
+                        max: channel_count,
+                    });
+                }
+                validate_gain_db(&field, contrib.gain_db)?;
             }
         }
         Ok(())
@@ -610,5 +859,75 @@ mod tests {
         for (attempt, jitter, expected) in cases {
             assert_eq!(next_backoff_ms(policy, attempt, jitter), expected);
         }
+    }
+
+    #[test]
+    fn rejects_misconfigurations_that_previously_passed_silently() {
+        let base = BASELINE_8CH_YAML;
+        let cases = [
+            (
+                "typo in a field",
+                "transport_bitrate_kbps:",
+                "transport_bitrate_kpbs:",
+            ),
+            ("unparseable fps", "fps: 60000/1001", "fps: fast"),
+            (
+                "odd resolution",
+                "resolution: 1920x1080",
+                "resolution: 1921x1080",
+            ),
+            ("zero GOP", "gop_frames: 120", "gop_frames: 0"),
+            (
+                "duplicate channel route",
+                "channel: 1, to: 2",
+                "channel: 1, to: 1",
+            ),
+            (
+                "undeclared channel in mix",
+                "channel: 5, gain_db: -3",
+                "channel: 9, gain_db: -3",
+            ),
+            ("absurd gain", "gain_db: -3", "gain_db: 90"),
+            (
+                "multitrack over RTMP",
+                "video_profile: hd-cbr-6m\n    tracks:",
+                "video_profile: hd-cbr-6m\n    audio_format: aac-4x2\n    unused:",
+            ),
+            (
+                "listener without port",
+                "  port_env: PGM1_SRT_IN_PORT\n",
+                "",
+            ),
+            (
+                "instant failover",
+                "failover_confirm_ms: 1000",
+                "failover_confirm_ms: 0",
+            ),
+        ];
+        for (label, from, to) in cases {
+            assert!(base.contains(from), "{label}: pattern missing from example");
+            let result = ProgramConfig::from_yaml_str(&base.replacen(from, to, 1));
+            assert!(result.is_err(), "{label} must be rejected");
+        }
+    }
+
+    #[test]
+    fn requires_frame_rate_not_field_rate_when_preserving_interlace() {
+        let field_rate = EXAMPLE_YAML.replace("fps: 30000/1001", "fps: 60000/1001");
+        assert!(ProgramConfig::from_yaml_str(&field_rate).is_err());
+        let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        assert!(cfg.output_interlaced());
+        assert_eq!(cfg.program_frame_rate(), FrameRate::new(30_000, 1001));
+    }
+
+    #[test]
+    fn resolves_discrete_layout_into_channel_pairs() {
+        let cfg = ProgramConfig::from_yaml_str(BASELINE_8CH_YAML).unwrap();
+        let tracks = cfg.destination_tracks(&cfg.destinations[1]);
+        let pairs: Vec<_> = tracks
+            .iter()
+            .map(|t| (t.left[0].channel, t.right[0].channel))
+            .collect();
+        assert_eq!(pairs, [(1, 2), (3, 4), (5, 6), (7, 8)]);
     }
 }

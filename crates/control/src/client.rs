@@ -1,0 +1,159 @@
+//! HTTP client for one `bme-engine` API.
+
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::{header, Method, Request, StatusCode, Uri};
+use bme_core::{EngineCommand, EngineStatus};
+use bme_service::ApiToken;
+use http_body_util::{BodyExt, Limited};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use thiserror::Error;
+
+const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum EngineError {
+    #[error("engine unreachable: {0}")]
+    Unreachable(String),
+    #[error("engine rejected the command: {0}")]
+    Rejected(String),
+}
+
+fn unreachable(err: impl std::fmt::Display) -> EngineError {
+    EngineError::Unreachable(err.to_string())
+}
+
+/// `hyper` errors name only the phase; the operator needs the underlying cause.
+fn with_cause(err: &dyn std::error::Error) -> String {
+    err.source().map_or_else(
+        || err.to_string(),
+        |cause| format!("{err}: {}", with_cause(cause)),
+    )
+}
+
+#[derive(Clone)]
+pub struct EngineClient {
+    program_id: String,
+    base: String,
+    token: Option<ApiToken>,
+    http: Client<HttpConnector, Body>,
+}
+
+impl EngineClient {
+    /// `base` is a plain `http://host:port` origin on the internal network.
+    pub fn new(program_id: &str, base: &str, token: Option<ApiToken>) -> Result<Self, String> {
+        let uri: Uri = base
+            .parse()
+            .map_err(|e| format!("invalid engine URL '{base}': {e}"))?;
+        let is_origin = uri.scheme_str() == Some("http")
+            && uri.authority().is_some()
+            && uri.path() == "/"
+            && uri.query().is_none();
+        if !is_origin {
+            return Err(format!("engine URL '{base}' must be http://host:port"));
+        }
+        Ok(Self {
+            program_id: program_id.to_string(),
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            http: Client::builder(TokioExecutor::new()).build_http(),
+        })
+    }
+
+    pub fn program_id(&self) -> &str {
+        &self.program_id
+    }
+
+    /// Current status, refusing an engine that runs a different program.
+    pub async fn status(&self) -> Result<EngineStatus, EngineError> {
+        let request = self.request(Method::GET, "/v1/status", Body::empty())?;
+        let status = self.exchange(request, STATUS_TIMEOUT).await?;
+        if status.program_id == self.program_id {
+            return Ok(status);
+        }
+        Err(EngineError::Unreachable(format!(
+            "address answers for program '{}', expected '{}'",
+            status.program_id, self.program_id
+        )))
+    }
+
+    /// Applies `command` and returns the status after it took effect.
+    pub async fn execute(&self, command: &EngineCommand) -> Result<EngineStatus, EngineError> {
+        // A miswired address must never take another program off air.
+        self.status().await?;
+        let body = serde_json::to_vec(command).map_err(unreachable)?;
+        let request = self.request(Method::POST, "/v1/command", Body::from(body))?;
+        self.exchange(request, COMMAND_TIMEOUT).await
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> Result<Request<Body>, EngineError> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = &self.token {
+            builder = builder.header(header::AUTHORIZATION, token.header_value());
+        }
+        builder.body(body).map_err(unreachable)
+    }
+
+    async fn exchange(
+        &self,
+        request: Request<Body>,
+        timeout: Duration,
+    ) -> Result<EngineStatus, EngineError> {
+        let (code, body) = tokio::time::timeout(timeout, self.send(request))
+            .await
+            .map_err(|_| unreachable(format!("no answer within {} ms", timeout.as_millis())))??;
+        match code {
+            StatusCode::OK => serde_json::from_slice(&body).map_err(unreachable),
+            StatusCode::UNPROCESSABLE_ENTITY => Err(EngineError::Rejected(error_message(&body))),
+            other => Err(unreachable(format!("HTTP {other}"))),
+        }
+    }
+
+    async fn send(&self, request: Request<Body>) -> Result<(StatusCode, Bytes), EngineError> {
+        let response = self
+            .http
+            .request(request)
+            .await
+            .map_err(|err| unreachable(with_cause(&err)))?;
+        let code = response.status();
+        let body = Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(unreachable)?;
+        Ok((code, body.to_bytes()))
+    }
+}
+
+fn error_message(body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["error"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "no reason given".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_plain_http_origins() {
+        assert!(EngineClient::new("p", "http://pgm1:9100", None).is_ok());
+        assert!(EngineClient::new("p", "http://127.0.0.1:9100/", None).is_ok());
+        for base in ["pgm1:9100", "https://pgm1:9100", "http://pgm1:9100/v1", ""] {
+            assert!(EngineClient::new("p", base, None).is_err(), "{base}");
+        }
+    }
+}

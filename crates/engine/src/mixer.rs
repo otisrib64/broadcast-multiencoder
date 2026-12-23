@@ -1,0 +1,202 @@
+//! Pure audio DSP: ingest channel routing and per-destination stereo mixing
+//! with click-free gain ramps. Interleaved f32 at 48 kHz throughout.
+
+use bme_core::config::AudioTrackMix;
+use bme_core::{AudioGainMatrix, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
+
+/// `(source channel, bus channel)`, both zero-based.
+pub type Route = (usize, usize);
+
+/// Copies routed source channels into a silent interleaved bus block.
+pub fn route_to_bus(
+    input: &[f32],
+    input_channels: usize,
+    routes: &[Route],
+    bus_channels: usize,
+) -> Vec<f32> {
+    let frames = input.len() / input_channels.max(1);
+    let mut bus = vec![0.0; frames * bus_channels];
+    let valid = |&&(from, to): &&Route| from < input_channels && to < bus_channels;
+    for &(from, to) in routes.iter().filter(valid) {
+        for frame in 0..frames {
+            bus[frame * bus_channels + to] = input[frame * input_channels + from];
+        }
+    }
+    bus
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    input: usize,
+    output: usize,
+    gain: f32,
+    target: f32,
+    step: f32,
+}
+
+impl Cell {
+    fn advance(&mut self) -> f32 {
+        if self.gain != self.target {
+            self.gain += self.step;
+            let overshot = (self.target - self.gain) * self.step <= 0.0;
+            if overshot {
+                self.gain = self.target;
+            }
+        }
+        self.gain
+    }
+}
+
+/// Stereo mix of the discrete bus for one destination track.
+pub struct TrackMixer {
+    cells: Vec<Cell>,
+}
+
+fn db_to_linear(gain_db: f64) -> f32 {
+    10f64.powf(gain_db / 20.0) as f32
+}
+
+impl TrackMixer {
+    pub fn new(mix: &AudioTrackMix) -> Self {
+        let mut mixer = Self { cells: Vec::new() };
+        for (output, side) in [&mix.left, &mix.right].into_iter().enumerate() {
+            for contribution in side {
+                let gain = db_to_linear(contribution.gain_db);
+                let cell = mixer.cell_mut(usize::from(contribution.channel) - 1, output);
+                cell.gain += gain;
+                cell.target = cell.gain;
+            }
+        }
+        mixer
+    }
+
+    fn cell_mut(&mut self, input: usize, output: usize) -> &mut Cell {
+        let found = self
+            .cells
+            .iter()
+            .position(|c| c.input == input && c.output == output);
+        let index = found.unwrap_or_else(|| {
+            self.cells.push(Cell {
+                input,
+                output,
+                gain: 0.0,
+                target: 0.0,
+                step: 0.0,
+            });
+            self.cells.len() - 1
+        });
+        &mut self.cells[index]
+    }
+
+    /// Schedules a linear ramp to the new gain. The update must already be validated.
+    pub fn apply(&mut self, update: &AudioGainMatrix) {
+        let target = if update.muted {
+            0.0
+        } else {
+            db_to_linear(update.gain_db)
+        };
+        let ramp_samples = update.ramp_ms * (CANONICAL_AUDIO_SAMPLE_RATE_HZ / 1000);
+        let cell = self.cell_mut(
+            usize::from(update.input_channel) - 1,
+            usize::from(update.output_channel) - 1,
+        );
+        cell.target = target;
+        if ramp_samples == 0 {
+            cell.gain = target;
+        }
+        cell.step = (target - cell.gain) / ramp_samples.max(1) as f32;
+    }
+
+    /// Mixes one bus block to stereo; returns it with the count of hard-clipped samples.
+    pub fn mix(&mut self, bus: &[f32], bus_channels: usize) -> (Vec<f32>, u64) {
+        let frames = bus.len() / bus_channels.max(1);
+        let mut stereo = vec![0.0f32; frames * 2];
+        for cell in self.cells.iter_mut().filter(|c| c.input < bus_channels) {
+            for frame in 0..frames {
+                let sample = bus[frame * bus_channels + cell.input];
+                stereo[frame * 2 + cell.output] += sample * cell.advance();
+            }
+        }
+        let mut clipped = 0;
+        for sample in &mut stereo {
+            if sample.abs() > 1.0 {
+                clipped += 1;
+                *sample = sample.clamp(-1.0, 1.0);
+            }
+        }
+        (stereo, clipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bme_core::config::AudioCodec;
+    use bme_core::ChannelContribution;
+
+    fn contributions(cells: &[(u16, f64)]) -> Vec<ChannelContribution> {
+        cells
+            .iter()
+            .map(|&(channel, gain_db)| ChannelContribution { channel, gain_db })
+            .collect()
+    }
+
+    fn mixer(left: &[(u16, f64)], right: &[(u16, f64)]) -> TrackMixer {
+        TrackMixer::new(&AudioTrackMix {
+            name: "t".into(),
+            codec: AudioCodec::Aac,
+            bitrate_kbps: 192,
+            left: contributions(left),
+            right: contributions(right),
+        })
+    }
+
+    fn update(gain_db: f64, muted: bool, ramp_ms: u32) -> AudioGainMatrix {
+        AudioGainMatrix {
+            destination_id: "d".into(),
+            track: 0,
+            input_channel: 1,
+            output_channel: 1,
+            gain_db,
+            muted,
+            ramp_ms,
+        }
+    }
+
+    #[test]
+    fn routes_only_mapped_channels_and_ignores_missing_ones() {
+        let input = [0.1, 0.2, 0.3, 0.4];
+        let bus = route_to_bus(&input, 2, &[(1, 0), (0, 2), (5, 1), (0, 9)], 3);
+        assert_eq!(bus, [0.2, 0.0, 0.1, 0.4, 0.0, 0.3]);
+    }
+
+    #[test]
+    fn sums_weighted_channels_per_side() {
+        let mut m = mixer(&[(1, 0.0), (3, -6.0206)], &[(2, 0.0)]);
+        let (out, clipped) = m.mix(&[0.2, 0.3, 0.4], 3);
+        assert!((out[0] - 0.4).abs() < 1e-5 && (out[1] - 0.3).abs() < 1e-6);
+        assert_eq!(clipped, 0);
+    }
+
+    #[test]
+    fn counts_hard_clipping_at_full_scale() {
+        let mut m = mixer(&[(1, 6.0)], &[(1, 0.0)]);
+        assert_eq!(m.mix(&[0.9, -0.9], 1), (vec![1.0, 0.9, -1.0, -0.9], 2));
+    }
+
+    #[test]
+    fn ramps_without_steps_larger_than_the_slope_and_lands_exactly() {
+        let mut m = mixer(&[(1, 0.0)], &[]);
+        m.apply(&update(0.0, true, 10));
+        let (out, _) = m.mix(&vec![1.0; 600], 1);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let worst = left
+            .windows(2)
+            .map(|w| (w[0] - w[1]).abs())
+            .fold(0.0, f32::max);
+        assert!(worst < 1.0 / 480.0 * 1.01, "worst step {worst}");
+        assert_eq!(left[599], 0.0);
+        m.apply(&update(0.0, false, 0));
+        assert_eq!(m.mix(&[1.0], 1).0[0], 1.0);
+    }
+}
