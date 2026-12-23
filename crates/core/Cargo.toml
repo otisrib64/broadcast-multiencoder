@@ -1,0 +1,14 @@
+[package]
+name = "bme-core"
+description = "Core configuration schema, fail-closed redaction, URI guards, and pipeline contracts for broadcast-multiencoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
