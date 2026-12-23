@@ -1,19 +1,16 @@
 # Video Contingency
 
-## Behavior
+- **Confirmed input loss** (no new frame for `failover_confirm_ms`) → hard cut to the slate (PNG, or black) and silence. Resolution, frame rate, and timestamps continue unchanged.
+- **Recovery** when frames arrive without gaps for `recovery_confirm_ms`. A gap longer than 250 ms restarts the window, so an unstable link does not flap on air.
+- With `recovery: manual`, the slate stays until an operator sends `force_live`.
+- Operators can force the slate or the live input at any time through the API. `auto` returns the decision to the state machine.
+- An engine starts on the slate: the live input has to prove itself first.
+- Black video or silent audio is **not** a signal failure.
 
-- **Confirmed input loss** → hard cut to the configured slate (e.g., "Be Right Back") + silence across all 16 channels (optional alternate audio). The output preserves resolution, frame rate, interlacing, and continuous timestamps.
-- Loss detection combines two signals:
-  1. **input state** (SRT error/disconnect, missing DeckLink signal, `no-signal`);
-  2. **frame arrival**: no new video frame received for `failure_confirm_ms` (e.g., 1000 ms).
-- Black video or silent audio alone is **not** treated as a signal failure.
-- Recovery: triggered once frames return continuously for `recovery_confirm_ms` (e.g., 3000 ms). Recovery can be automatic or manual.
-- Manual override: operators can force the slate on or release recovery via the API (Companion) and the Web UI.
+Implementation: `crates/engine/src/contingency.rs` decides; `program.rs` applies the decision to the compositor and mixer pads. The live and slate branches are always running, so the cut never waits for anything.
 
-## Planned implementation [E]
+Acceptance test: `tests/e2e/run.py input_loss` kills a real SRT sender and starts another. No video frame or AAC unit is missing from the outputs.
 
-`fallbackswitch` (`gst-plugins-rs`) configured with `timeout` = failure confirmation duration and hysteresis (`restore-delay`) for recovery. The slate is generated in the exact output format (`imagefreeze` + fixed caps). Manual mode forces the active pad to the slate branch.
+## What contingency does not cover
 
-## What contingency does NOT cover
-
-A failure on an **output destination** (dropped RTMP/SRT connection) is handled by that destination's reconnection policy. Contingency only substitutes for a lost **input**.
+A failed **output destination** is handled by that destination's reconnection policy ([outputs](outputs-srt-rtmp.md#recovery)).

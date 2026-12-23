@@ -15,8 +15,8 @@ Target baseline: **4 simultaneous independent encoders** (1 container/program), 
 | 5 | Single encode (video + stereo) shared across N destinations (2 RTMP + 1 SRT) | Mac | ✅ CPU (1080p 2/2, 1080i 2/2) | All 3 destinations receive 100% identical video packets; single encode |
 | 6 | **Isolated destinations**: dedicated pipeline per destination + exponential-backoff reconnection | Mac | ✅ CPU (1080p 2/2, 1080i 1/1) | Dropping/throttling 1 destination causes zero drops on others; failed destination auto-recovers on next keyframe |
 | 7 | **Input keep-alive**: input drops → output continues (black + silence); input returns → continuous timestamps | CI (CPU) | ✅ CPU (5 s CI + 15 s periodic) | `fallbackswitch` + `audiomixer` keeps output alive across outages; zero backward PTS jumps and exact nominal cadence on video and audio |
-| 8 | **Rust engine ↔ GStreamer runtime wiring + 4 concurrent isolated containers** (delays, 8ch audio, CBR video/transport split) | CI / Linux | 🟨 (`bme-core` config/delay/CBR & `bme-control` API/telemetry done; live GStreamer wiring pending) | `bme-engine` runs real GStreamer pipeline controlled by `bme-control`; 4 containers run concurrently and restart independently |
-| 9 | Control service (`bme-control`), Companion API, Prometheus, minimal Web UI | CI / Mac | 🟨 (REST/WS/Prometheus/delay/telemetry API proven in 9 tests; Web UI pending) | Multiple clients stay in sync; stream keys are never returned by the API |
+| 8 | **Live Rust engine + 4 concurrent engines** (delays, 8ch audio, CBR video/transport split) | CI / Linux | ✅ CPU | `tests/e2e/run.py` and `bench.py --engines 4`: no dropped frame, no lost unit across input loss |
+| 9 | Control service (`bme-control`), Companion API, Prometheus, minimal Web UI | CI / Mac | 🟨 (REST/WS/Prometheus on real engines ✅; Web UI pending) | Multiple clients stay in sync; stream keys are never returned by the API |
 | 10 | **Hardware qualification (Proxmox VM + RTX 4070 Ti + DeckLink Duo 2)**: E1 (4×/8× NVENC + interlace probe), E2 (CUDA/VUI), E3 (DeckLink + 27 h soak), E4 (CBR VMAF/PSNR vs. OBS); `v1.0.0` | GPU Host | ⏸ blocked on hardware | Measured numbers; 24–27 h with zero drops/leaks; empirical Ada 1080i decision + OBS quality parity |
 
 ### Preserved Expansion Targets (Architecture Ready, Deprioritized for Initial Milestone)
@@ -27,7 +27,25 @@ Target baseline: **4 simultaneous independent encoders** (1 container/program), 
 | 8+ simultaneous programs (DeckLink Quad 2 / multi-GPU) | 1-container-per-program Compose template + central `bme-control` |
 | Blackwell native 4:2:2 + H.264 interlaced NVENC | `VideoProfile.chroma` (`yuv422`) + `VideoProfile.interlaced` (`preserve`) in `bme-core`; `docs/research/ada-vs-blackwell-decklink.md` |
 | HDR (`BT.2100 HLG/PQ`), 4K, eRTMP, ST 2110, NDI, OMT | `ColorSpace`, `DestinationProtocol::Ertmp`, `InputType::St2110`/`Ndi` already modeled in `bme-core`; `bench/e2_hdr_color_vui.sh` |
-| Custom "Be Right Back" slate & panel preview | `docs/contingency.md`, `docs/architecture.md`; Stage 7 `fallbackswitch` occupies the exact same pipeline point |
+| Panel preview | An extra low-resolution encoder branch in the program pipeline |
+
+## Roadmap
+
+In order. Each step has a condition to move on.
+
+| # | Step | Needs | Done when |
+|---|---|---|---|
+| 1 | **NVENC on the lab GPU**: one engine, then four | Access to the Proxmox GPU | E2E passes with `encoder: nvenc`; sessions, VRAM, and latency recorded (`bench/e1`) |
+| 2 | **1080i decision on Ada**: deinterlace, or change GPU | Step 1 | `--probe-interlaced` result recorded and an ADR written |
+| 3 | **Clock drift compensation for audio** (resample instead of resync) | — | One hour with a sender 100 ppm off and no audible click |
+| 4 | **24–27 h soak** with input and destination failures | Steps 1 and 3 | No growth in RSS or descriptors, no unexplained drop (`bench/e3`) |
+| 5 | **Impaired network**: loss, jitter, and reordering on SRT | Linux `netem` | Limits documented per latency window |
+| 6 | **Picture quality vs. OBS** | Step 1 | VMAF/PSNR recorded (`bench/e4`) |
+| 7 | **Off-air pilot** in parallel with the current encoder | Steps 1–5 | Several full events without intervention |
+| 8 | **DeckLink SDI input** | DeckLink Duo 2 | Same E2E criteria with an SDI source |
+| 9 | Web UI and Companion module | — | Operators can run a program without the API |
+
+`v0.2.0` can be tagged after step 1, `v1.0.0` after step 7.
 
 ## Test signals
 

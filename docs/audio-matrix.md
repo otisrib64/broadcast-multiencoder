@@ -12,7 +12,7 @@ output[m] = Σ_n  linear_gain(m, n) · input[n]     (muted cell ⇒ 0)
 - Mono 5 duplicated to stereo: `L ← 5 (0 dB)`, `R ← 5 (0 dB)`.
 - International feed + PT commentary: `L ← 1 (0 dB) + 7 (−3 dB)`, `R ← 2 (0 dB) + 7 (−3 dB)`.
 
-Planned implementation: GStreamer's `audiomixmatrix` with `matrix` set to linear gain coefficients; updating the matrix at runtime does not restart the pipeline. *[E: confirm glitch-free switching; otherwise apply a short gain ramp]*
+Implementation: `crates/engine/src/mixer.rs`. `PATCH …/audio/matrix` changes one cell on air through a linear gain ramp (`ramp_ms`), so nothing restarts and nothing clicks.
 
 ## Gain and saturation rules
 

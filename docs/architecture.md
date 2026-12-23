@@ -1,70 +1,73 @@
 # Architecture
 
-> Proposed design, governed by [ADR 0001](adr/0001-media-engine.md). Items marked *[E]* have not yet been proven.
+Decisions and rejected alternatives: [ADR 0001](adr/0001-media-engine.md) (media engine) and [ADR 0002](adr/0002-live-engine-architecture.md) (live engine).
 
 ## Components
 
 ```mermaid
-flowchart TB
-  subgraph host[Linux Host + NVIDIA GPU]
-    CTRL[control service<br/>REST API + WebSocket + Web UI]
-    subgraph p1[container: program 1]
-      E1[GStreamer engine]
-    end
-    subgraph p2[container: program 2]
-      E2[GStreamer engine]
-    end
-    MTX[(Optional MediaMTX)]
-  end
-  COMP[Bitfocus Companion] -->|HTTP| CTRL
-  BROWSER[Browsers] -->|HTTP/WS| CTRL
-  CTRL -->|Docker API: start/stop/restart| p1 & p2
-  CTRL <-->|Local engine API: state, commands| E1 & E2
-  E1 & E2 -->|SRT/RTMP| DEST[External destinations]
-  E1 -.->|optional| MTX
+flowchart LR
+  COMP[Companion / browser / Prometheus] -->|HTTP, WS| CTRL[bme-control]
+  CTRL <-->|status poll 500 ms, commands| E1[bme-engine pgm1]
+  CTRL <--> E2[bme-engine pgm2]
+  E1 & E2 -->|SRT / RTMP| DEST[Destinations]
 ```
 
-- **Engine (one per program):** a single process, GStreamer pipeline, configuration, state directory, and log directory. Exposes a minimal local API for status, counters, destination control, and contingency control. Holds no UI state.
-- **Control service:** single source of truth for configuration (versioned YAML files per program + secrets in `.env`/secrets). Starts and stops containers, aggregates live state, and broadcasts updates over WebSocket to all connected browsers. Closing a browser has zero effect on streaming.
-- **MediaMTX:** optional sidecar running in a separate container or host. The engine streams directly to external destinations.
+- **`bme-engine`**: one process and container per program. Owns the media, the state, and a local HTTP API (`/v1/status`, `/v1/command`, `/healthz`).
+- **`bme-control`**: stateless mirror. Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; Docker's restart policy does.
+- **`bme-core`**: configuration, validation, commands, and status types shared by both.
 
-## Per-program pipeline
+## Inside the engine
 
 ```mermaid
 flowchart LR
-  SRC[input] --> DMX[demux/decode]
-  DMX --> VS[video fallbackswitch]
-  SLATE['Be Right Back' slate] --> VS
-  DMX --> AS[audio fallbackswitch<br/>16 discrete ch]
-  SIL[16ch silence] --> AS
-  VS --> CONV[explicit conversions<br/>scale/deinterlace/color if configured]
-  CONV --> VENC1[profile A encoder] --> TA((tee A))
-  CONV --> VENC2[profile B encoder] --> TB((tee B))
-  AS --> AT((16ch audio tee))
-  AT --> M1[dest 1 matrix] --> AE1[AAC] --> MUX1[flvmux] --> Q1[bounded queue] --> RTMP1
-  TA --> MUX1
-  AT --> M2[dest 2 matrix] --> AE2[AAC] --> MUX2[flvmux] --> Q2[bounded queue] --> RTMP2
-  TA --> MUX2
-  AT --> M3[8 pairs] --> AE3[8×AAC] --> MUX3[mpegtsmux] --> Q3[bounded queue] --> SRT
-  TB --> MUX3
+  subgraph I[Ingest: one pipeline per SRT connection]
+    SRC[srtsrc] --> DMX[tsdemux] --> DEC[decoders]
+  end
+  subgraph P[Program: never stops]
+    LOCK[frame lock] --> COMP[compositor]
+    SLATE[slate] --> COMP --> ENC[video encoder per profile]
+    BUS[audiomixer, 8..64 ch] --> MIX[matrix + AAC per destination]
+  end
+  subgraph F[Fan-out thread]
+    DELAY[delay + retime on encoded units]
+  end
+  DEC --> LOCK
+  DEC --> BUS
+  ENC & MIX --> DELAY
+  DELAY --> G1[gate] --> D1[destination pipeline A]
+  DELAY --> G2[gate] --> D2[destination pipeline B]
 ```
 
-## Destinations and congestion [E]
+| Part | Source | Responsibility |
+|---|---|---|
+| Ingest | `ingest.rs`, `psi.rs` | Connection lifetime, PID order from the PMT, decode |
+| Program | `program.rs`, `encoder.rs`, `mixer.rs` | Compositing, encoders, audio matrix |
+| Timeline | `timeline.rs` | Frame lock, retiming, GOP-aware gate (pure, unit tested) |
+| Contingency | `contingency.rs` | What is on air (pure, unit tested) |
+| Fan-out | `fanout.rs` | Delay line and delivery |
+| Destination | `destination.rs` | Session, timeouts, backoff |
 
-- Each destination runs in an isolated bin/pipeline with a bounded `queue` (`max-size-time`, e.g., 2 s) and `leaky=downstream`: if a destination stalls, the oldest packets are dropped and counted while other branches never block.
-- On a sink error (EOS or connection failure), only that destination's branch/pipeline is torn down and recreated with **exponential backoff** (1, 2, 4… up to 30 s, with jitter). States: `stopped → connecting → streaming → reconnecting(n) → failed`.
-- Upon reconnecting, the destination waits for the next keyframe before emitting video.
+## Clock, sync, and latency
 
-## Clocking and synchronization [E]
+- All pipelines share one clock and base time, so a timestamp means the same instant everywhere.
+- Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
+- A frame may arrive up to **150 ms** after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
+- The SRT window is not added to that budget: `srtsrc` stamps packets as they leave the window.
+- Measured source-to-decoded-output latency: about **0.73 s**, of which 0.32 s are the two SRT windows ([measurements](audit-2026-12.md#measurements)).
 
-- One clock per pipeline. For SDI, the DeckLink hardware clock is used; for SRT, the system clock with mapped input timestamps (`do-timestamp` / TS PTS).
-- Audio and video arrive at the muxer with PTS values referenced to the same clock. The audio matrix does not alter timestamps.
-- Contingency (`fallbackswitch`) preserves output cadence by generating slate frames at the exact same frame rate.
+## Failure handling
 
-## Configuration (versioned schema)
+| Failure | Reaction |
+|---|---|
+| Sender lost or silent | Slate after `failover_confirm_ms`; the listener is free again after 2 s of silence |
+| Connected without decodable video | Session closed after 8 s |
+| Destination refused, dropped, or frozen | Only its pipeline is rebuilt, with backoff |
+| Destination slower than the stream | Whole GOP tails dropped and counted; the others are unaffected |
+| Encoder stops producing | Process exits with an error; the container restarts it |
+| `SIGTERM` | Destinations close cleanly and all threads end within 5 s |
 
-See [`config/examples/program-example.yaml`](../config/examples/program-example.yaml). `config_version` is incremented on every breaking schema change, paired with a documented migration path in `CHANGELOG.md`.
+## Security
 
-## Future (outside initial scope)
-
-- On-demand preview of one program at a time in the control panel: an extra branch tapped pre-encoder with a low-resolution encoder enabled on demand without restarting the main pipeline.
+- The engine and control APIs require a bearer token (`BME_API_TOKEN`, at least 16 characters) on any non-loopback address. Only `/healthz` is open.
+- Keys and passphrases come from the environment and are redacted from logs and errors.
+- Containers run as an unprivileged user, read-only, without capabilities, each with only its own program's secrets.

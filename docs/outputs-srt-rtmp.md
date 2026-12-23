@@ -20,4 +20,17 @@ Each PID carries an ISO 639 language/name descriptor when configured so downstre
 
 ## Recovery
 
-Per-destination state machine: `stopped → connecting → streaming → reconnecting(n) → failed`. Exponential backoff with jitter (1 s up to 30 s max) and optional retry limit. A failure on one destination never interrupts other destinations (see [architecture](architecture.md)).
+Each destination runs in its own pipeline: `stopped → connecting → streaming → reconnecting → failed`.
+
+| Rule | Value |
+|---|---|
+| Not connected in time | 10 s |
+| Connected but the peer accepts no bytes | 5 s |
+| Backoff | exponential with jitter, reset after 20 s of healthy streaming |
+| Destination slower than the stream | above 2 s queued, everything up to the next keyframe is dropped and counted |
+
+A new session starts on a keyframe. Its audio may begin up to 0.4 s after the picture, because audio is held back until that keyframe. A failure on one destination never interrupts the others (`tests/e2e/run.py destination_loss`).
+
+## Transport
+
+With `transport_bitrate_kbps`, SRT carries a constant-muxrate MPEG-TS (null packets fill the rest). Packets leave in one burst per frame, not evenly spaced; the receiver's SRT window absorbs it.
