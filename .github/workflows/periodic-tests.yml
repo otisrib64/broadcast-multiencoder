@@ -27,6 +27,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo run -p bme-engine -- validate config/examples/program-example.yaml
+      - run: cargo run -p bme-engine -- validate config/examples/program-4x-8ch-cbr.yaml
       - name: check RustSec advisories, Zero-GPL licenses, and crate sources
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
