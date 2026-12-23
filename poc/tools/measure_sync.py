@@ -208,6 +208,10 @@ def decode_video(path: Path, separate_fields: bool = False) -> DecodedVideo:
         "-nostdin",
         "-v",
         "info",
+        # Video and audio are decoded by separate processes: without the original
+        # timestamps, each one is rebased to its own stream start and any difference
+        # in stream start times would be misreported as an A/V offset.
+        "-copyts",
         "-i",
         str(path),
         "-map",
@@ -217,6 +221,10 @@ def decode_video(path: Path, separate_fields: bool = False) -> DecodedVideo:
         # resolution regardless of the source field/frame phase.
         ("separatefields," if separate_fields else "")
         + f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},format=gray,showinfo",
+        # The default frame sync duplicates frames after showinfo has logged them,
+        # shifting every later frame against its timestamp by one field or frame.
+        "-fps_mode",
+        "passthrough",
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -246,6 +254,7 @@ def decode_audio(path: Path) -> DecodedAudio:
         "-nostdin",
         "-v",
         "info",
+        "-copyts",
         "-i",
         str(path),
         "-map",
