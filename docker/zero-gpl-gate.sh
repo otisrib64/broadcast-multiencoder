@@ -24,11 +24,12 @@ for file in /usr/local/bin/bme-engine /usr/local/bin/bme-control "$PLUGIN_DIR"/*
   if ldd "$file" | grep -q 'not found'; then fail "$file has unresolved libraries"; fi
 done
 
-# 2. No known GPL/nonfree codec library exists anywhere, linked or not.
+# 2. No known GPL/nonfree codec library exists anywhere, linked or not. As the unprivileged
+# user, find also reports directories it may not read; the build runs this same check as root.
 prohibited="$(find / -xdev \( -name 'libx26[45]*' -o -name 'libxvid*' -o -name 'libfdk-aac*' -o -name 'libfaac*' \
   -o -name 'libfaad*' -o -name 'libdca*' -o -name 'liba52*' -o -name 'libmpeg2*' -o -name 'libdvd*' \
   -o -name 'librubberband*' -o -name 'libvidstab*' -o -name 'libpostproc*' -o -name 'libobs*' \
-  -o -name 'libgstx26[45]*' -o -name 'libreadline*' \) -print 2>/dev/null)"
+  -o -name 'libgstx26[45]*' -o -name 'libreadline*' \) -print 2>/dev/null || true)"
 [[ -z "$prohibited" ]] || fail "prohibited libraries present: $prohibited"
 
 # 3. FFmpeg states its own license from its build configuration.
