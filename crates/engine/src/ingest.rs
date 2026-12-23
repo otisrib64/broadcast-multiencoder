@@ -22,6 +22,7 @@ use crate::clock::{running_time_ns, ProgramClock};
 use crate::mixer::{route_to_bus, Route};
 use crate::program::{describe_error, lock, read_f32, ProgramFeed};
 use crate::psi::ProgramMapReader;
+use crate::servo::ClockServo;
 use crate::settings::Endpoint;
 
 const NEVER: i64 = -1;
@@ -420,6 +421,7 @@ impl Ingest {
             ),
         )?;
         let ingest = self.clone();
+        let servo: Mutex<Option<ClockServo>> = Mutex::new(None);
         on_sample(&branch, move |sample| {
             let channels = sample
                 .caps()
@@ -430,8 +432,12 @@ impl Ingest {
             };
             let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
             if let (Some(at), Some(samples)) = (stamp, read_f32(buffer)) {
-                let block = route_to_bus(&samples, channels, &routes, ingest.bus_channels);
-                ingest.feed.push_audio(track, block, at);
+                let mut servo = lock(&servo);
+                let servo = servo.get_or_insert_with(|| ClockServo::new(channels));
+                let mut block = servo.push(&samples, at);
+                block.samples =
+                    route_to_bus(&block.samples, channels, &routes, ingest.bus_channels);
+                ingest.feed.push_audio(track, block);
             }
         })
     }

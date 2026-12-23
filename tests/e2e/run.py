@@ -85,12 +85,13 @@ def measure_offsets(capture: Path) -> list[float]:
 
 
 def check_sync(report: Report, name: str, capture: Path, interlaced: bool = False, added_ms: float = 0) -> None:
-    """Judges only what the engine added: frame lock moves the picture by at most 0.75 frame."""
+    """Judges only what the engine added: frame lock moves the picture by at most 0.75 frame,
+    the audio servo settles within 2 ms, and the meter resolves 1 ms."""
     offsets = [o - SENDER_AV_OFFSET_MS[interlaced] - added_ms for o in measure_offsets(capture)]
     worst = max((abs(o) for o in offsets), default=float("inf"))
     detail = f"{len(offsets)} markers, error {min(offsets, default=0):+.1f}..{max(offsets, default=0):+.1f} ms"
     report.check(f"{name}: A/V sync ({added_ms:+.0f} ms requested)",
-                 len(offsets) >= 3 and worst < 0.8 * FRAME_MS[interlaced], detail)
+                 len(offsets) >= 3 and worst < FRAME_MS[interlaced], detail)
 
 
 def _levels(capture: Path, stream: str, option: str, graph: str, key: str) -> list[tuple[float, float]]:

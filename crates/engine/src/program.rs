@@ -22,6 +22,7 @@ use crate::clock::{running_time_ns, ProgramClock};
 use crate::contingency::{AirSwitch, Medium, OnAir};
 use crate::encoder;
 use crate::mixer::TrackMixer;
+use crate::servo::ServoBlock;
 use crate::timeline::{FrameLock, Stamp};
 
 /// How long after its timestamp a frame may still arrive: demux plus four frames of decoder
@@ -93,10 +94,16 @@ impl ProgramFeed {
         }
     }
 
-    pub fn push_audio(&self, track: usize, bus_block: Vec<f32>, running_time_ns: i64) {
-        if let Some(source) = self.audio.get(track) {
-            push_stamped(source, f32_buffer(&bus_block), running_time_ns);
+    pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
+        let Some(source) = self.audio.get(track) else {
+            return;
+        };
+        let mut buffer = f32_buffer(&bus_block.samples);
+        if let Some(writable) = buffer.get_mut().filter(|_| bus_block.is_restart) {
+            // Otherwise the mixer waits a second before it accepts the new position.
+            writable.set_flags(gst::BufferFlags::RESYNC);
         }
+        push_stamped(source, buffer, bus_block.at_ns);
     }
 
     /// Frames that missed their slot (late arrival) or overflowed the raw queue.

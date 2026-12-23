@@ -12,5 +12,6 @@ mod ingest;
 mod mixer;
 mod program;
 mod psi;
+mod servo;
 mod settings;
 mod timeline;
