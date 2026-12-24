@@ -37,7 +37,9 @@ pub enum CoreError {
         max_ms: u32,
     },
 
-    #[error("invalid video bitrate {bitrate_kbps} kbps in profile '{profile}': must be > 0")]
+    #[error(
+        "invalid video bitrate {bitrate_kbps} kbps in profile '{profile}': must be in 1..=1000000"
+    )]
     InvalidBitrate { profile: String, bitrate_kbps: u32 },
 
     #[error(
