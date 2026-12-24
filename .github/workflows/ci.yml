@@ -76,7 +76,7 @@ jobs:
         run: >
           docker build -f docker/Dockerfile.engine -t "$ENGINE_IMAGE"
           --build-arg GIT_REVISION=${{ github.sha }}
-          --build-arg VERSION=${{ inputs.version || '0.2.0-dev' }} .
+          --build-arg VERSION=${{ inputs.version || 'dev' }} .
       - name: build QA image
         run: >
           docker build -f docker/Dockerfile.qa -t "$QA_IMAGE"

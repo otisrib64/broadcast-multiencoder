@@ -145,10 +145,12 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 
 ## Rode o seu programa
 
-1. Gere a imagem: `docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .`
-2. Escreva o arquivo do programa a partir de um [exemplo](config/examples/). [Todos os campos](docs/configuration.md)
+1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.2.0`, ou [compile a sua](#desenvolvimento).
+2. Escreva o arquivo do programa. O [`program-4x-8ch-cbr.yaml`](config/examples/program-4x-8ch-cbr.yaml) combina com o arquivo do Compose abaixo. [Todos os campos](docs/configuration.md)
 3. Coloque endereços e chaves no `.env`, a partir do [`.env.example`](.env.example). Eles nunca vão no arquivo do programa.
 4. Parta do [`docker/compose.example.yml`](docker/compose.example.yml): quatro programas em uma GPU e a [API de controle](docs/api.md).
+
+Para ligar OBS, vMix, YouTube ou um receptor de hardware: [o que preencher em cada lado](docs/connecting.md) (em inglês).
 
 Se for usar um servidor com GPU, leia antes o [guia de hardware](docs/hardware.md). Ele explica por que uma entrada 1080i sai em 1080p.
 

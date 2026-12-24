@@ -2,7 +2,7 @@
 
 ## Status
 
-Version 0.2 is in development. The engine runs end to end and has survived 8 h of injected failures on a GPU. **It has not been on air yet.** Try it in parallel with what you use today, not instead of it.
+The engine runs end to end and has survived 8 h of injected failures on a GPU. **It has not been on air yet.** Try it in parallel with what you use today, not instead of it.
 
 ## Next
 

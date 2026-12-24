@@ -66,7 +66,7 @@ Each profile is encoded **once**, however many destinations use it.
 | `bitrate_kbps` | | Video alone |
 | `vbv_buffer_ms` | 100 to 10000 | Default 1000 |
 | `gop_frames` | 1 to 600 | Keyframe interval |
-| `preset`, `tune` | `p1`–`p7`; `hq`, `ll`, `ull` | NVENC only |
+| `preset`, `tune` | `p1`–`p7`; `hq`, `ll`, `ull` | Always required, but only NVENC uses them |
 | `bframes`, `lookahead` | | `openh264` accepts no B-frames |
 
 ## `destinations`

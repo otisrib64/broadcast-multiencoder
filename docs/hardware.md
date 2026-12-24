@@ -15,6 +15,17 @@ Have another card? [A report](../CONTRIBUTING.md) helps, even when everything wo
 
 Per 1080p59.94 program on the RTX 4070 Ti: about 0.25 CPU core, 650 MB of memory, and 0.5 GB of GPU memory. Each video profile takes one NVENC session, and GeForce cards limit how many can run at once (8 according to [NVIDIA's application note](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-application-note/index.html)). Sharing a profile between destinations takes no extra session.
 
+## Input formats
+
+| Input | Decoded by |
+|---|---|
+| H.264 4:2:0 8-bit | The GPU |
+| H.264 4:2:2 or 10-bit | The CPU: the RTX 4070 Ti does not decode it |
+| H.265 4:2:0, 8 or 10 bits | The GPU |
+| H.265 4:2:2 | The CPU |
+
+The engine chooses by itself. Leave spare CPU for programs in the CPU rows. Whatever comes in, the output is 4:2:0 8-bit. NVIDIA announces 4:2:2 decoding for the RTX 50; not tested here.
+
 ## 1080i
 
 **NVIDIA cards from the Turing generation (2018) to the RTX 40 cannot encode interlaced video.** The dangerous part is how it fails: on the RTX 4070 Ti, GStreamer accepts 1080i, reports no error, and weaves both fields into progressive frames, with combing on every movement.

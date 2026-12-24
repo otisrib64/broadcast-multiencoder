@@ -63,7 +63,7 @@ RUN /collect/collect-runtime.sh /rootfs
 
 FROM base
 ARG GIT_REVISION=unknown
-ARG VERSION=0.2.0-dev
+ARG VERSION=dev
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
       org.opencontainers.image.version="${VERSION}" \

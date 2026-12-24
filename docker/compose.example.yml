@@ -4,12 +4,14 @@
 # Each engine receives only its own program's secrets: never use `env_file: .env` here, or one
 # compromised program would expose the stream keys of all the others.
 #
+# Program files: copy config/examples/program-4x-8ch-cbr.yaml to docker/programs/pgmN/config.yaml,
+# once per program, and change `pgm1` and `PGM1_` to that program's number.
+#
 # Prepare the server first: docs/hardware.md.
 name: broadcast-multiencoder
 
 x-hardening: &hardening
-  # docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
-  image: broadcast-multiencoder:engine
+  image: ghcr.io/otisrib64/broadcast-multiencoder:0.2.0
   restart: unless-stopped
   read_only: true
   tmpfs: [/tmp]
