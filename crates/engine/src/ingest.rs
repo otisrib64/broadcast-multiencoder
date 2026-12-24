@@ -337,12 +337,8 @@ impl Ingest {
         pipeline: &gst::Pipeline,
         pad: &gst::Pad,
         parser: &str,
-        decoders: &[&str],
+        decoders: &'static [&'static str],
     ) -> Result<()> {
-        let decoder = decoders
-            .iter()
-            .find(|name| gst::ElementFactory::find(name).is_some())
-            .with_context(|| format!("no decoder available among {decoders:?}"))?;
         let canvas = self.feed.video_caps().context("program canvas caps")?;
         let raster = canvas.structure(0).context("canvas structure")?;
         let deinterlace = if self.deinterlace {
@@ -350,17 +346,24 @@ impl Ingest {
         } else {
             ""
         };
-        // GPU decoders negotiate system memory through the raw caps below.
-        let branch = link_branch(
+        let coded = link_branch(
             pipeline,
             pad,
             &format!(
                 "queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 \
-                 ! {parser} ! {decoder} ! {deinterlace} videoconvert name=convert ! videoscale \
+                 ! {parser} ! capsfilter name=coded"
+            ),
+        )?;
+        // GPU decoders negotiate system memory through the raw caps below.
+        let branch = gst::parse::bin_from_description(
+            &format!(
+                "{deinterlace} videoconvert name=convert ! videoscale \
                  ! capsfilter name=canvas ! videobalance name=range \
                  ! appsink name=out sync=false async=false"
             ),
+            true,
         )?;
+        decode_when_known(&coded, &branch, decoders)?;
         let canvas = gst::Caps::builder("video/x-raw")
             .field("format", raster.get::<&str>("format")?)
             .field("width", raster.get::<i32>("width")?)
@@ -523,6 +526,64 @@ fn remove_branch(pipeline: &gst::Pipeline, pad: &gst::Pad) {
     }
 }
 
+/// The first decoder that takes this exact stream. GPUs refuse 4:2:2 and 10-bit H.264, which
+/// contribution encoders send all the time.
+fn pick_decoder(decoders: &[&str], coded: &gst::CapsRef) -> Option<gst::ElementFactory> {
+    decoders
+        .iter()
+        .filter_map(|name| gst::ElementFactory::find(name))
+        .find(|factory| factory.can_sink_any_caps(coded))
+}
+
+/// Links `coded` to `decoded` through a decoder once the parser has told what the stream is.
+fn decode_when_known(
+    coded: &gst::Bin,
+    decoded: &gst::Bin,
+    decoders: &'static [&'static str],
+) -> Result<()> {
+    let ghost = coded.static_pad("src").context("parsed video pad")?;
+    coded.remove_pad(&ghost)?;
+    coded.add(decoded)?;
+    decoded.sync_state_with_parent()?;
+    let output = coded
+        .by_name("coded")
+        .and_then(|filter| filter.static_pad("src"))
+        .context("parsed video pad")?;
+    let (coded, decoded) = (coded.downgrade(), decoded.downgrade());
+    output.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |output, info| {
+        let caps = match info.event().map(|event| event.view()) {
+            Some(gst::EventView::Caps(event)) if !output.is_linked() => event.caps_owned(),
+            _ => return gst::PadProbeReturn::Ok,
+        };
+        let (Some(coded), Some(decoded)) = (coded.upgrade(), decoded.upgrade()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if let Err(err) = plug_decoder(&coded, output, &decoded, decoders, &caps) {
+            gst::element_error!(coded, gst::StreamError::Decode, ["decode {caps}: {err:#}"]);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
+fn plug_decoder(
+    coded: &gst::Bin,
+    output: &gst::Pad,
+    decoded: &gst::Bin,
+    decoders: &[&str],
+    caps: &gst::CapsRef,
+) -> Result<()> {
+    let decoder = pick_decoder(decoders, caps)
+        .with_context(|| format!("none of {decoders:?} takes this stream"))?
+        .create()
+        .build()?;
+    coded.add(&decoder)?;
+    decoder.link(decoded)?;
+    decoder.sync_state_with_parent()?;
+    output.link(&decoder.static_pad("sink").context("decoder sink pad")?)?;
+    Ok(())
+}
+
 fn link_branch(pipeline: &gst::Pipeline, pad: &gst::Pad, description: &str) -> Result<gst::Bin> {
     let branch = gst::parse::bin_from_description(description, true)?;
     branch.set_property("name", branch_name(pad));
@@ -566,6 +627,23 @@ fn on_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_first_decoder_that_takes_the_profile() {
+        gst::init().unwrap();
+        let picked = |profile: &str| {
+            let coded = gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .field("profile", profile)
+                .build();
+            pick_decoder(&["missing", "openh264dec", "avdec_h264"], &coded)
+                .map(|factory| factory.name().to_string())
+        };
+        assert_eq!(picked("high").as_deref(), Some("openh264dec"));
+        assert_eq!(picked("high-4:2:2").as_deref(), Some("avdec_h264"));
+        assert_eq!(picked("high-10").as_deref(), Some("avdec_h264"));
+    }
 
     #[test]
     fn groups_audio_map_by_track_keeping_gaps() {
