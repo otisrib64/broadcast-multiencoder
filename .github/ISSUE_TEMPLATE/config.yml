@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/otisrib64/broadcast-multiencoder/security/advisories/new
+    about: Privately, please. Never in a public issue.

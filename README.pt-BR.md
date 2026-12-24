@@ -1,0 +1,164 @@
+> [English](README.md) | **Português**
+
+<div align="center">
+
+# broadcast-multiencoder
+
+**Um encoder ao vivo que continua no ar quando a entrada, a rede ou um destino falha.**
+
+[![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
+![Rust](https://img.shields.io/badge/Rust-stable-b7410e?logo=rust&logoColor=white)
+![GStreamer](https://img.shields.io/badge/GStreamer-1.28-c4122f)
+![Status](https://img.shields.io/badge/status-pre--release-orange)
+
+**8 h com 48 falhas provocadas** &bull; **0 quadros perdidos** &bull; **até 64 canais de áudio** &bull; **0,25 núcleo de CPU por programa**
+
+</div>
+
+<img src="docs/images/input-loss.png" alt="A câmera é desligada e religada. A saída passa de ao vivo para a tela de espera e volta, sem perder um quadro.">
+
+Quando o link da câmera cai, a maioria dos encoders derruba a transmissão junto. A plataforma encerra a sessão e o público vê uma mensagem de erro.
+
+Aqui a saída nunca depende da entrada. Quem envia o sinal se conecta a um pipeline descartável, e o programa por trás dele continua gerando quadros, ao vivo ou com a tela de espera (slate). Os destinos RTMP e SRT saem desse programa, cada um isolado dos outros.
+
+Roda em Linux, com Docker, um container por programa, em GPU NVIDIA ou só na CPU. O engine é escrito em Rust, sobre o GStreamer.
+
+> [!WARNING]
+> **Pré-lançamento.** Passou por 8 h de falhas em GPU, mas ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
+
+## Teste em casa
+
+Você só precisa do Docker com Compose. Não precisa de GPU, câmera nem conta em plataforma: o demo traz uma câmera de teste e um servidor local.
+
+```bash
+git clone https://github.com/otisrib64/broadcast-multiencoder.git
+cd broadcast-multiencoder
+docker compose -f docker/compose.demo.yml up --build -d
+```
+
+A primeira compilação leva vários minutos. Depois, abra as duas transmissões. A imagem é a mesma, codificada uma vez só, e o som é diferente:
+
+- http://localhost:8888/live/portuguese
+- http://localhost:8888/live/english
+
+Agora desligue a câmera e ligue de novo:
+
+```bash
+docker compose -f docker/compose.demo.yml stop camera
+docker compose -f docker/compose.demo.yml start camera
+```
+
+A tela de espera entra cerca de um segundo depois, e os players não desconectam. Para encerrar: `docker compose -f docker/compose.demo.yml down`.
+
+## Como funciona
+
+```mermaid
+flowchart LR
+  CAM[SRT sender] --> IN
+  subgraph engine [One container per program]
+    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live or slate, never stops]
+    PGM --> ENC[One video encode<br/>one audio mix per destination]
+    ENC --> A[RTMP pipeline]
+    ENC --> B[RTMP pipeline]
+    ENC --> C[SRT pipeline]
+  end
+  A --> YT[Platform A]
+  B --> TW[Platform B]
+  C --> RX[SRT receiver]
+  CTL[Control API] <--> PGM
+```
+
+| Quando isto acontece | O público recebe |
+|---|---|
+| Quem envia o sinal cai ou congela | A tela de espera, depois do tempo que você definir, e o ao vivo de volta quando a entrada estabilizar |
+| Um destino cai | Nada muda nos outros. Ele reconecta sozinho, começando em um keyframe |
+| Um destino está lento demais | Um salto até o próximo keyframe, em vez de imagem quebrada |
+| O relógio de quem envia está desviando | O áudio é reamostrado e a imagem desliza um quadro por vez |
+| O serviço de controle para | Nada muda. Os programas não dependem dele |
+
+[Arquitetura](docs/architecture.md) · [Contingência](docs/contingency.md) · [Saídas](docs/outputs-srt-rtmp.md) (documentação em inglês)
+
+## Um mix para cada destino
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/audio-matrix-dark.svg">
+  <img src="docs/images/audio-matrix-light.svg" alt="Oito canais do programa alimentando três destinos, cada um com seu mix">
+</picture>
+
+Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
+
+## Testado na base da pancada
+
+Quatro programas rodaram por 8 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
+  <img src="docs/images/soak-sync-light.svg" alt="Sincronia de áudio e vídeo de quatro engines em oito horas: todas as medidas entre -17,2 e +9,5 ms">
+</picture>
+
+| Medida | Resultado |
+|---|---|
+| Quadros perdidos pelos engines | 0 |
+| Falhas recuperadas | 48 de 48. Nova entrada no ar em 3,1–4,2 s, RTMP de volta em 0,5–0,7 s |
+| Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
+| Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
+| Qualidade de imagem contra NVENC configurado como no OBS | Empate |
+
+O CI repete os testes de falha a cada mudança, na própria imagem de produção. [Todas as medições](docs/measurements.md)
+
+## Serve para você?
+
+| | OBS Studio | Este projeto |
+|---|---|---|
+| Cenas, overlays, captura de tela | **Sim** | Não: ele entra depois do seu switcher ou do OBS |
+| Roda sem monitor, um container por programa | Precisa de sessão gráfica | **Sim** |
+| Áudio | 6 mixes, até 7.1 | **Até 64 canais discretos, um mix por destino** |
+| Entrada | Quase tudo | Só SRT. SDI é um dos [próximos passos](docs/roadmap.md) |
+| Controle | Janela própria, WebSocket | HTTP, WebSocket e Prometheus. Ainda sem tela |
+| Maturidade | **Anos no ar** | Pré-lançamento |
+
+## Rode o seu programa
+
+1. Gere a imagem: `docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .`
+2. Escreva o arquivo do programa a partir de um [exemplo](config/examples/). [Todos os campos](docs/configuration.md)
+3. Coloque endereços e chaves no `.env`, a partir do [`.env.example`](.env.example). Eles nunca vão no arquivo do programa.
+4. Parta do [`docker/compose.example.yml`](docker/compose.example.yml): quatro programas em uma GPU e a [API de controle](docs/api.md).
+
+Se for usar um servidor com GPU, leia antes o [guia de hardware](docs/hardware.md). Ele explica por que uma entrada 1080i sai em 1080p.
+
+## Desenvolvimento
+
+Você precisa do Rust estável e dos pacotes de desenvolvimento do GStreamer, versão 1.24 ou mais nova.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+pytest -q tests                      # precisa do numpy
+```
+
+Os testes de ponta a ponta usam SRT, RTMP e falhas de verdade. Eles rodam na imagem de testes:
+
+```bash
+docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
+docker build -f docker/Dockerfile.qa -t broadcast-multiencoder:qa .
+docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x264
+```
+
+| Pasta | Conteúdo |
+|---|---|
+| `crates/engine` | O engine de mídia, `bme-engine` |
+| `crates/control` | A API de controle, `bme-control` |
+| `crates/core`, `crates/service` | Configuração e tipos comuns; token e logs |
+| `tests/` | Analisadores de mídia e testes de ponta a ponta |
+| `bench/` | Ferramentas para qualificar um servidor |
+| `docs/` | [Toda a documentação](docs/README.md) |
+
+## Como ajudar
+
+O que mais ajuda é um relato de equipamento que não temos: outras placas NVIDIA, encoders e receptores SRT de verdade, redes ruins. Para isso você não precisa programar, e pode escrever em português. [Como contribuir](CONTRIBUTING.md) · [Relatar uma vulnerabilidade](SECURITY.md)
+
+## Licença
+
+[GPL-2.0-or-later](LICENSE). Use para o que quiser, inclusive trabalho pago. Se distribuir uma versão modificada, compartilhe o código dela sob a mesma licença. A imagem de produção não contém codec GPL nem SDK proprietário: [componentes de terceiros](THIRD_PARTY_NOTICES.md).

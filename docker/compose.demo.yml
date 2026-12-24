@@ -1,0 +1,47 @@
+# The whole chain on one computer, without a GPU:
+#
+#   camera (FFmpeg test signal) --SRT--> engine --RTMP--> server (MediaMTX) --> your browser
+#
+#   docker compose -f docker/compose.demo.yml up --build
+#
+# Watch http://localhost:8888/live/portuguese and http://localhost:8888/live/english, then unplug the camera:
+#
+#   docker compose -f docker/compose.demo.yml stop camera     # the slate takes over, the stream goes on
+#   docker compose -f docker/compose.demo.yml start camera    # back to live
+name: broadcast-multiencoder-demo
+
+services:
+  camera:
+    image: bluenviron/mediamtx:1.23.0-ffmpeg
+    entrypoint: [ffmpeg]
+    restart: always
+    stop_grace_period: 1s
+    # Four audio channels: two "stadium" tones and one tone per commentary language.
+    command: >-
+      -hide_banner -loglevel warning -re
+      -f lavfi -i testsrc2=size=1280x720:rate=60000/1001
+      -f lavfi -i "aevalsrc=0.1*sin(2*PI*220*t)|0.1*sin(2*PI*277*t):s=48000"
+      -f lavfi -i "aevalsrc=0.1*sin(2*PI*440*t)*lt(mod(t\,1)\,0.5)|0.1*sin(2*PI*880*t)*lt(mod(t\,0.5)\,0.25):s=48000"
+      -map 0:v -map 1:a -map 2:a
+      -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 60 -b:v 4M
+      -colorspace bt709 -color_primaries bt709 -color_trc bt709
+      -c:a aac -b:a 192k -f mpegts "srt://engine:9001?mode=caller"
+
+  engine:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.engine
+    image: broadcast-multiencoder:engine
+    command: [bme-engine, run, /app/config/examples/demo.yaml]
+    stop_grace_period: 10s
+    depends_on: [server]
+    environment:
+      DEMO_SRT_IN_PORT: "9001"
+      DEMO_RTMP_URL: rtmp://server:1935/live
+      DEMO_KEY_PT: portuguese
+      DEMO_KEY_EN: english
+
+  server:
+    image: bluenviron/mediamtx:1.23.0-ffmpeg
+    stop_grace_period: 1s
+    ports: ["127.0.0.1:8888:8888"]

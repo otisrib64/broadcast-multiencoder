@@ -13,7 +13,7 @@ flowchart LR
 ```
 
 - **`bme-engine`**: one process and container per program. Owns the media, the state, and a local HTTP API (`/v1/status`, `/v1/command`, `/healthz`).
-- **`bme-control`**: stateless mirror. Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; Docker's restart policy does.
+- **`bme-control`**: stateless mirror ([API](api.md)). Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; Docker's restart policy does.
 - **`bme-core`**: configuration, validation, commands, and status types shared by both.
 
 ## Inside the engine
@@ -55,7 +55,7 @@ flowchart LR
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
 - A frame may arrive up to **150 ms** after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
 - The SRT window is not added to that budget: `srtsrc` stamps packets as they leave the window.
-- Measured source-to-decoded-output latency: about **0.73 s**, of which 0.32 s are the two SRT windows ([measurements](audit-2026-12.md#measurements)).
+- Measured source-to-decoded-output latency: about **0.73 s**, of which 0.32 s are the two SRT windows ([measurements](measurements.md)).
 
 ## Failure handling
 

@@ -11,7 +11,6 @@ This project is licensed under **`GPL-2.0-or-later`** ([LICENSE](LICENSE)). Revi
 | **GStreamer** (`core`, `base`, `good`, `bad`, `libav`) | LGPL-2.1+ | Dynamically linked (`.so`) at runtime; allowlisted plugins only | Kept dynamically replaceable in the production image (`docker/Dockerfile.engine`). |
 | **FFmpeg** (`libavcodec`, `libavutil`, `libavformat`, `libavfilter`) | LGPL-2.1+ | Built from Ubuntu's source package with `--disable-gpl --disable-nonfree --disable-version3` | Decoders AAC/H.264/HEVC and the AAC encoder only. Source: `apt-get source ffmpeg` on Ubuntu 26.04; flags in `docker/Dockerfile.engine`. |
 | **OpenH264** | BSD-2-Clause | CPU encoder in the production image | Distribution build: Cisco's binary patent license does not apply. Check H.264 patent terms before distributing. |
-| **`gst-plugins-rs`** (`fallbackswitch`) | MPL-2.0 | Used only by the PoCs in `docker/Dockerfile.qa` | Not in the production image. |
 | **`libsrt`** | MPL-2.0 | Dynamic library loaded via `gst-plugins-bad` | File-level copyleft, unmodified upstream library. |
 | **`Eyevinn/strom`** | MIT OR Apache-2.0 | Architectural pattern reference (`srt_uri_check`, `wait-for-connection`, `StromBranchGuard`, `liveaudiorouter`) | Copyright (c) Eyevinn Technology AB. |
 | **`bluenviron/mediamtx`** | MIT | Optional sidecar in a separate container | Copyright (c) 2019 aler9. |

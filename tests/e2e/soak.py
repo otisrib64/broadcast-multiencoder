@@ -102,7 +102,7 @@ class Station:
     def start_sender(self) -> None:
         destination = f"srt://127.0.0.1:{self.rig.in_port}?mode=caller&passphrase={PASSPHRASE}"
         self.rig._spawn("sender", [
-            sys.executable, "poc/02-srt/sender.py", "--destination", destination, "--clock-ppm", str(self.role.clock_ppm),
+            sys.executable, "tests/media/sender.py", "--destination", destination, "--clock-ppm", str(self.role.clock_ppm),
             "--duration", str(self.sender_seconds), "--height", "1080"])
 
     def _slice(self) -> None:

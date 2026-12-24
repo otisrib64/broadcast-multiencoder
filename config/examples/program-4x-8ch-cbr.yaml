@@ -1,11 +1,5 @@
-# Reference configuration for the operational baseline:
-# - 1 container per program (4 simultaneous independent encoders share GPU)
-# - 8 discrete audio channels per program (expandable to 16..64 without schema changes)
-# - 1080p59.94 or 1080i59.94 with explicit interlace policy (no mandatory conversion)
-# - Independent configurable video and audio delays
-# - Strict CBR with distinct elementary video bitrate (6000 kbps) and MPEG-TS transport muxrate (8000 kbps)
-# - Isolated RTMP and SRT destinations with exponential-backoff reconnection
-# NO secrets: all endpoints/keys/passphrases reference env vars via `*_env`.
+# One of four equal programs that share a GPU (docker/compose.example.yml).
+# Every field: docs/configuration.md.
 config_version: 1
 
 program:
@@ -56,7 +50,7 @@ video_profiles:
     resolution: 1920x1080
     fps: 60000/1001
     interlaced: preserve
-    chroma: yuv420          # yuv420 on Ada Lovelace; yuv422 reserved for Blackwell validation
+    chroma: yuv420
     rate_control: cbr
     bitrate_kbps: 6000
     vbv_buffer_ms: 1000

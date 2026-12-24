@@ -1,0 +1,34 @@
+name: Something went wrong
+description: A crash, a bad picture, lost sound, a stream that did not come back
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: English or Portuguese. **Remove stream keys, passphrases, and private addresses before you paste anything.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Program file
+      render: yaml
+  - type: textarea
+    id: log
+    attributes:
+      label: Engine log
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Ubuntu 26.04, RTX 4070 Ti, driver 620.70, Docker 29

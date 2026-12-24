@@ -25,7 +25,7 @@ STREAM_KEY: Final[str] = "e2e-secret-key"
 # May be a whole command line, e.g. "docker run ... <image> bme-engine", to test a built image.
 ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme-engine"))
 
-sys.path.insert(0, str(ROOT / "poc" / "01-synthetic"))
+sys.path.insert(0, str(ROOT / "tests" / "media"))
 from channels import create_channel  # noqa: E402
 from transport import PTS_CYCLE, shift_timestamps  # noqa: E402
 
@@ -100,7 +100,7 @@ def feed(interlaced: bool) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(".partial")
         subprocess.run(
-            [sys.executable, "poc/02-srt/sender.py", "--destination", f"file:{partial}",
+            [sys.executable, "tests/media/sender.py", "--destination", f"file:{partial}",
              "--duration", str(FEED_SECONDS), "--format", "i" if interlaced else "p", "--height", str(height)],
             check=True, timeout=300, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         partial.rename(path)
@@ -306,7 +306,7 @@ def expected_mix() -> dict:
 
 
 def run_tool(script: str, *args: str) -> tuple[bool, str]:
-    command = [sys.executable, f"poc/tools/{script}", *args]
+    command = [sys.executable, f"tests/media/{script}", *args]
     result = subprocess.run(command, capture_output=True, text=True, timeout=120, cwd=ROOT)
     return result.returncode == 0, (result.stdout + result.stderr).strip()
 

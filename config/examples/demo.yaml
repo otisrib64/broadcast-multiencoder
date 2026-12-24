@@ -1,0 +1,69 @@
+# Runs without a GPU: used by docker/compose.demo.yml.
+config_version: 1
+
+program:
+  id: demo
+  name: "Demo"
+
+input:
+  type: srt
+  mode: listener
+  port_env: DEMO_SRT_IN_PORT
+  latency_ms: 200
+  video: { format: 720p5994, color: bt709-limited }
+  audio_map:
+    - { track: 0, channel: 0, to: 1 }
+    - { track: 0, channel: 1, to: 2 }
+    - { track: 1, channel: 0, to: 3 }
+    - { track: 1, channel: 1, to: 4 }
+
+channels:
+  1: "Stadium L"
+  2: "Stadium R"
+  3: "Commentary PT"
+  4: "Commentary EN"
+
+contingency:
+  slate: /app/config/examples/slate.png
+  failover_confirm_ms: 1000
+  recovery_confirm_ms: 1000
+  recovery: automatic
+  audio: silence
+
+video_profiles:
+  cpu-3m:
+    codec: h264
+    encoder: openh264       # BSD software encoder; use nvenc in production
+    resolution: 1280x720
+    fps: 60000/1001
+    interlaced: preserve
+    rate_control: cbr
+    bitrate_kbps: 3000
+    gop_frames: 60
+    preset: p5
+    tune: hq
+
+destinations:
+  # One picture, two audiences: each destination has its own audio mix.
+  - id: portuguese
+    protocol: rtmp
+    url_env: DEMO_RTMP_URL
+    key_env: DEMO_KEY_PT
+    video_profile: cpu-3m
+    tracks:
+      - name: "Stadium + commentary PT"
+        codec: aac
+        bitrate_kbps: 192
+        L: [ { channel: 1, gain_db: -6 }, { channel: 3, gain_db: 0 } ]
+        R: [ { channel: 2, gain_db: -6 }, { channel: 3, gain_db: 0 } ]
+  - id: english
+    protocol: rtmp
+    url_env: DEMO_RTMP_URL
+    key_env: DEMO_KEY_EN
+    video_profile: cpu-3m
+    tracks:
+      - name: "Stadium + commentary EN"
+        codec: aac
+        bitrate_kbps: 192
+        L: [ { channel: 1, gain_db: -6 }, { channel: 4, gain_db: 0 } ]
+        R: [ { channel: 2, gain_db: -6 }, { channel: 4, gain_db: 0 } ]

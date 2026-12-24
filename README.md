@@ -1,94 +1,164 @@
+> **English** | [Português](README.pt-BR.md)
+
+<div align="center">
+
 # broadcast-multiencoder
 
-Free software (`GPL-2.0-or-later`) multichannel broadcast encoder for Linux built on **Rust + GStreamer ≥ 1.28**: runs **one isolated Docker container per program**, ingests SRT (and planned Blackmagic DeckLink SDI), processes video + discrete audio channels (`channel-mask=0`), supports independent configurable A/V delays and strict CBR (distinct elementary video bitrate vs. MPEG-TS transport muxrate), and delivers to isolated **SRT** and **RTMP** destinations with input keep-alive and centralized API/Prometheus control.
+**A live encoder that stays on air when the input, the network, or a destination fails.**
 
-## Current status (`v0.2.0-dev`)
+[![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
+![Rust](https://img.shields.io/badge/Rust-stable-b7410e?logo=rust&logoColor=white)
+![GStreamer](https://img.shields.io/badge/GStreamer-1.28-c4122f)
+![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-Works end to end on CPU (in CI) and on an RTX 4070 Ti. **Not yet tested with DeckLink hardware, nor for a full 24 h**: do not put it on air before that ([roadmap](docs/plan.md#roadmap)).
+**8 h with 48 injected failures** &bull; **0 frames dropped** &bull; **up to 64 audio channels** &bull; **0.25 CPU core per program**
 
-| Area | Status | Evidence |
-|---|---|---|
-| Live engine: SRT in, SRT/RTMP out, slate, delays, 8-channel matrix | ✅ CPU and NVENC | `tests/e2e/run.py`: real senders, servers, and failures |
-| Control API, WebSocket, Prometheus, bearer token | ✅ CPU | `crates/control/tests`, E2E |
-| Production image without GPL codecs | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
-| Four and eight engines on one GPU | ✅ RTX 4070 Ti | [Measurements](docs/audit-2026-12.md#measurements) |
-| 1080i output | ⛔ impossible on RTX 40 and earlier: 1080i input is deinterlaced to 1080p59.94 | [Why](docs/research/ada-vs-blackwell-decklink.md) |
-| 8 h soak with failures and drifting clocks | ✅ RTX 4070 Ti, no frame lost | `tests/e2e/soak.py` |
-| DeckLink SDI input | ⬜ not implemented | |
+</div>
 
-## Operational baseline (initial targets, not architectural ceilings)
+<img src="docs/images/input-loss.png" alt="The camera is unplugged and plugged back. The output goes from live to slate to live without a missing frame.">
 
-- **4 simultaneous independent encoders** (1 container per program; topology scales to 8+ containers).
-- **8 discrete audio channels per program** (48 kHz unpositioned bus; schema/bus scales to 16–64 channels).
-- **1080i and 1080p** without mandatory conversions (explicit `interlaced: preserve | deinterlace`; see [Ada vs. Blackwell research](docs/research/ada-vs-blackwell-decklink.md) for Ada's lack of native field NVENC).
-- **Independent configurable video and audio delays** (`0..=10000 ms`, bounded queues).
-- **CBR** explicitly separating elementary video bitrate (`video_profiles[].bitrate_kbps`) and MPEG-TS transport bitrate (`destinations[].transport_bitrate_kbps`).
-- **OBS-comparable CBR visual quality**, measured via `bench/e4_picture_quality.sh` (VMAF and XPSNR).
-- **SRT and RTMP outputs** with automatic exponential-backoff reconnection and failure isolation.
-- **Reference lab environment:** Ubuntu Server 26.04 LTS in a Proxmox VM with RTX 4070 Ti 12 GB (Ada Lovelace) GPU passthrough and Blackmagic DeckLink Duo 2 (expansion: Blackwell + DeckLink Quad 2).
+When a camera link drops, most encoders drop the stream with it. The platform closes the session, and viewers see an error.
 
-HDR, 4K UHD, and ST 2110 are deprioritized for this milestone while their contracts remain intact in `crates/core`.
+Here the output never depends on the input. A sender connects to a pipeline that can be thrown away, and the program behind it keeps producing frames, live or slate. RTMP and SRT destinations hang from that program, each on its own.
 
-## Architecture
+It runs on Linux, in Docker, one container per program, on an NVIDIA GPU or on the CPU. The engine is written in Rust on top of GStreamer.
+
+> [!WARNING]
+> **Pre-release.** It passed 8 h of failures on a GPU, but it has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
+
+## Quick start
+
+You need Docker with Compose. No GPU, camera, or streaming account: the demo brings a test camera and a local server.
+
+```bash
+git clone https://github.com/otisrib64/broadcast-multiencoder.git
+cd broadcast-multiencoder
+docker compose -f docker/compose.demo.yml up --build -d
+```
+
+The first build takes several minutes. Then open both streams. They have the same picture, encoded once, and different sound:
+
+- http://localhost:8888/live/portuguese
+- http://localhost:8888/live/english
+
+Now unplug the camera, and plug it back:
+
+```bash
+docker compose -f docker/compose.demo.yml stop camera
+docker compose -f docker/compose.demo.yml start camera
+```
+
+The slate appears about a second later and the players never disconnect. To clean up: `docker compose -f docker/compose.demo.yml down`.
+
+## How it works
 
 ```mermaid
 flowchart LR
-  IN[SRT input<br/>one pipeline per connection] --> PGM[Program: live or slate<br/>never stops]
-  PGM --> ENC[Shared video encode<br/>+ audio mix per destination]
-  ENC --> FAN[Delay + fan-out]
-  FAN --> D1[Isolated RTMP pipeline]
-  FAN --> D2[Isolated SRT CBR pipeline]
-  CTL[bme-control] <-->|status, commands| PGM
+  CAM[SRT sender] --> IN
+  subgraph engine [One container per program]
+    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live or slate, never stops]
+    PGM --> ENC[One video encode<br/>one audio mix per destination]
+    ENC --> A[RTMP pipeline]
+    ENC --> B[RTMP pipeline]
+    ENC --> C[SRT pipeline]
+  end
+  A --> YT[Platform A]
+  B --> TW[Platform B]
+  C --> RX[SRT receiver]
+  CTL[Control API] <--> PGM
 ```
 
-Details in [docs/architecture.md](docs/architecture.md).
+| When this happens | Viewers get |
+|---|---|
+| The sender dies or freezes | The slate after a time you choose, then live again once the input is steady |
+| One destination goes down | Nothing changes on the others. That one reconnects by itself, starting on a keyframe |
+| A destination is too slow | It skips to the next keyframe instead of showing a broken picture |
+| The sender's clock drifts | The audio is resampled and the picture slips one frame at a time |
+| The control service stops | Nothing. The programs do not depend on it |
 
-## Run
+[Architecture](docs/architecture.md) · [Contingency](docs/contingency.md) · [Outputs](docs/outputs-srt-rtmp.md)
+
+## A mix for each destination
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/audio-matrix-dark.svg">
+  <img src="docs/images/audio-matrix-light.svg" alt="Eight program channels feeding three destinations, each with its own mix">
+</picture>
+
+Channels are discrete: numbered and named, never treated as surround. Gains change on air without a click. [Audio matrix](docs/audio-matrix.md)
+
+## Tested by breaking it
+
+Four programs ran for 8 h on one RTX 4070 Ti. Two of the senders had clocks that were wrong on purpose, and a third sender and its RTMP server were killed or frozen every 10 minutes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
+  <img src="docs/images/soak-sync-light.svg" alt="A/V sync of four engines over eight hours: every measurement stays between -17.2 and +9.5 ms">
+</picture>
+
+| Measured | Result |
+|---|---|
+| Frames dropped by the engines | 0 |
+| Recovered failures | 48 of 48. New sender on air in 3.1–4.2 s, RTMP back in 0.5–0.7 s |
+| Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
+| Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
+| Picture quality against OBS-like NVENC settings | A tie |
+
+CI repeats the failure tests on every change, against the production image itself. [All measurements](docs/measurements.md)
+
+## Is it for you?
+
+| | OBS Studio | This project |
+|---|---|---|
+| Scenes, overlays, screen capture | **Yes** | No: it comes after your switcher or OBS |
+| Runs without a screen, one container per program | Needs a graphics session | **Yes** |
+| Audio | 6 mixes, up to 7.1 | **Up to 64 discrete channels, one mix per destination** |
+| Input | Almost anything | SRT only. SDI is [next](docs/roadmap.md) |
+| Control | Its own window, WebSocket | HTTP, WebSocket, Prometheus. No screen yet |
+| Maturity | **Years on air** | Pre-release |
+
+## Run your own program
+
+1. Build the image: `docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .`
+2. Write a program file from an [example](config/examples/). [Every field](docs/configuration.md)
+3. Put addresses and keys in `.env`, from [`.env.example`](.env.example). They never go in the program file.
+4. Start from [`docker/compose.example.yml`](docker/compose.example.yml): four programs on one GPU and the [control API](docs/api.md).
+
+For a GPU server, read the [hardware guide](docs/hardware.md) first. It explains why 1080i input leaves as 1080p.
+
+## Development
+
+You need stable Rust and the GStreamer development packages, version 1.24 or later.
 
 ```bash
-docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
-cp .env.example .env     # then fill in real endpoints, keys, and BME_API_TOKEN
-docker compose -f docker/compose.example.yml --env-file .env up -d
-```
-
-A single engine without Docker: `bme-engine run config.yaml` (API on `127.0.0.1:9100`).
-
-## Quick validation (local / CI)
-
-```bash
-# Rust workspace (requires Rust stable)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p bme-engine -- validate config/examples/program-4x-8ch-cbr.yaml
-cargo run -p bme-engine -- plan config/examples/program-4x-8ch-cbr.yaml
-
-# Analyzer unit tests
-pytest -q poc tests
+pytest -q tests                      # needs numpy
 ```
 
-The workspace needs the GStreamer ≥ 1.24 development packages. The end-to-end suite and the benchmark run in the QA image:
+The end-to-end tests use real SRT and RTMP peers and real failures. They run in the test image:
 
 ```bash
+docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
 docker build -f docker/Dockerfile.qa -t broadcast-multiencoder:qa .
 docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x264
-docker run --rm broadcast-multiencoder:qa python3 tests/e2e/bench.py --engines 4
 ```
 
-## Documentation
-
-- **[Technical audit, December 2026](docs/audit-2026-12.md)**: findings, fixes, measurements, open items
-- [Consolidated Requirements](docs/requirements.md) · [Development Plan & Evidence](docs/plan.md) · [CHANGELOG](CHANGELOG.md)
-- [Architecture](docs/architecture.md) · [ADR 0001: Media Engine](docs/adr/0001-media-engine.md) · [ADR 0002: Live Engine](docs/adr/0002-live-engine-architecture.md)
-- Research: [Ada vs. Blackwell & DeckLink](docs/research/ada-vs-blackwell-decklink.md) · [NVENC & Docker](docs/research/nvenc-docker.md) · [Inputs](docs/research/inputs.md) · [libobs](docs/research/libobs.md) · [Licenses](docs/research/licenses.md)
-- Subsystem guides: [Audio matrix](docs/audio-matrix.md) · [SRT/RTMP outputs](docs/outputs-srt-rtmp.md) · [Contingency](docs/contingency.md) · [Qualification bench E1–E4](bench/README.md) · [Risks](docs/risks.md)
+| Directory | Contents |
+|---|---|
+| `crates/engine` | The media engine, `bme-engine` |
+| `crates/control` | The control API, `bme-control` |
+| `crates/core`, `crates/service` | Configuration and shared types; token and logs |
+| `tests/` | Media analyzers and end-to-end tests |
+| `bench/` | Tools to qualify a server |
+| `docs/` | [All documentation](docs/README.md) |
 
 ## Contributing
 
-Contributions are welcome, and so are test reports from real hardware: DeckLink, Blackwell GPUs, and real SRT receivers are exactly what is missing. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+What helps most is a report from hardware we do not have: other NVIDIA cards, real SRT encoders and receivers, bad networks. You do not need to write code for that. [How to contribute](CONTRIBUTING.md) · [Report a vulnerability](SECURITY.md)
 
-## Security & Licensing
+## License
 
-- Free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License**, version 2 or (at your option) any later version ([LICENSE](LICENSE)). It comes with no warranty. If you distribute a modified version, you must offer its source code under the same license.
-- Third-party components: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- RTMP stream keys, SRT passphrases, and `.env` files are **never** committed; YAML configs accept only uppercase `*_env` variable names, and logs/API errors enforce fail-closed redaction.
+[GPL-2.0-or-later](LICENSE). Use it for anything, including paid work. If you distribute a modified version, share its source under the same license. The production image contains no GPL codec and no proprietary SDK: [third-party notices](THIRD_PARTY_NOTICES.md).

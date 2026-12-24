@@ -1,0 +1,36 @@
+"""The tone that identifies each audio channel: prime frequencies, so sums and swaps always show."""
+from __future__ import annotations
+
+import math
+from typing import Final
+
+CHANNEL_FREQUENCIES_HZ: Final[tuple[int, ...]] = (
+    211,
+    307,
+    401,
+    503,
+    601,
+    701,
+    809,
+    907,
+    1009,
+    1103,
+    1201,
+    1301,
+    1409,
+    1511,
+    1601,
+    1709,
+)
+TONE_LEVEL_DBFS: Final[float] = -20.0
+TONE_VOLUME_LINEAR: Final[float] = math.pow(10.0, TONE_LEVEL_DBFS / 20.0)
+
+
+def create_channel(number: int) -> dict[str, object]:
+    frequency = CHANNEL_FREQUENCIES_HZ[number - 1]
+    return {
+        "name": str(number),
+        "contributions": [
+            {"freq_hz": frequency, "gain_db": TONE_LEVEL_DBFS},
+        ],
+    }

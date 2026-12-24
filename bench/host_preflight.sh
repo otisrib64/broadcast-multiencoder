@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Read-only Linux host prerequisites audit for bench experiments E1–E4
-# (target: Ubuntu Server 26.04 LTS, Proxmox VM GPU passthrough, RTX 4070 Ti / Blackwell, DeckLink Duo 2 / Quad 2).
+# Read-only Linux host prerequisites audit: see docs/hardware.md.
 set -euo pipefail
 
 warn=0
@@ -21,7 +20,7 @@ fi
 if command -v systemd-detect-virt >/dev/null 2>&1; then
   virt=$(systemd-detect-virt || true)
   if [[ "$virt" == "kvm" || "$virt" == "qemu" ]]; then
-    ok "Virtualization=${virt} (Proxmox/KVM VFIO guest detected — verify PCIe passthrough IRQ & IOMMU)"
+    ok "Virtualization=${virt} (check that the GPU is passed through)"
   else
     echo "Virtualization: ${virt:-none}"
   fi
@@ -42,7 +41,7 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   gpu_info=$(nvidia-smi --query-gpu=name,driver_version,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader | paste -sd '; ' -)
   ok "NVIDIA GPU detected: ${gpu_info}"
   if echo "$gpu_info" | grep -qiE 'RTX 40|L4|L40|Ada'; then
-    warn "Ada Lovelace GPU detected: no native hardware 4:2:2 or field-based interlaced NVENC (see docs/research/ada-vs-blackwell-decklink.md)"
+    warn "Ada Lovelace GPU detected: no native hardware 4:2:2 or field-based interlaced NVENC (see docs/hardware.md#1080i)"
   elif echo "$gpu_info" | grep -qiE 'RTX 50|RTX PRO|B100|B200|Blackwell'; then
     ok "Blackwell-class GPU detected: verify Video Codec SDK >= 13.0 and GStreamer nvcodec 4:2:2/interlaced support empirically"
   fi

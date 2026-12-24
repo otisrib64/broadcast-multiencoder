@@ -1,22 +1,22 @@
 # Contributing
 
-Bug reports, test results from real hardware, documentation, and code are all welcome. You do not need to be a Rust programmer: a log and a clear description from a real production is worth a lot.
+Bug reports, test results from real hardware, documentation, and code are all welcome, in English or Portuguese. You do not need to be a Rust programmer: a log and a clear description from a real production is worth a lot.
 
 ## Where help matters most
 
-- **Hardware we have not tested:** NVENC generations, DeckLink cards, real SRT encoders. Report the model, driver version, configuration, and what happened, including when it worked.
+- **Hardware we have not tested:** other NVIDIA cards, real SRT encoders and receivers. Report the model, driver version, configuration, and what happened, including when it worked.
 - **Bad networks:** SRT behavior with packet loss and jitter.
-- **The [roadmap](docs/plan.md#roadmap) and the [open items of the audit](docs/audit-2026-12.md).** Open an issue before starting something large, so that nobody works twice.
+- **The [roadmap and known limitations](docs/roadmap.md).** Open an issue before starting something large, so that nobody works twice.
 
 ## Reporting a problem
 
-Open an issue with the version or commit, the configuration, and the engine log. **Remove stream keys, SRT passphrases, and private addresses first.** Report security problems privately to the maintainer, not in a public issue.
+Open an issue with the version or commit, the configuration, and the engine log. **Remove stream keys, SRT passphrases, and private addresses first.** Report security problems [privately](SECURITY.md).
 
 ## Changing the code
 
 1. Fork the repository and branch from `main`, for example `fix/srt-reconnect`.
 2. Add a test that fails without your change.
-3. Run the checks listed in the [README](README.md#quick-validation-local--ci). CI repeats them and tests the production image end to end; everything must pass before a merge.
+3. Run the checks listed in the [README](README.md#development). CI repeats them and tests the production image end to end; everything must pass before a merge.
 4. Use [Conventional Commits](https://www.conventionalcommits.org/) in lowercase, for example `fix(engine): keep the session when audio tracks change`.
 5. Open the pull request and say what changed, why, and how you tested it.
 
