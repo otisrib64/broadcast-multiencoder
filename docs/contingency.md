@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/input-loss-dark.svg">
-  <img src="images/input-loss-light.svg" alt="The camera is unplugged for four seconds. The stream goes from live to slate to live and never stops.">
+  <img src="images/input-loss-light.svg" alt="The camera is unplugged for four seconds. Three destinations go from live to slate to live and never stop.">
 </picture>
 
 - **Confirmed input loss** (no new frame for `failover_confirm_ms`) → hard cut to the slate (PNG, or black) and silence. Resolution, frame rate, and timestamps continue unchanged.

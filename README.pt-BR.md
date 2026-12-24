@@ -18,7 +18,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss.pt-BR-dark.svg">
-  <img src="docs/images/input-loss.pt-BR-light.svg" alt="A câmera fica desligada por quatro segundos. A transmissão passa de ao vivo para a tela de espera e volta, sem parar.">
+  <img src="docs/images/input-loss.pt-BR-light.svg" alt="A câmera fica desligada por quatro segundos. Três destinos passam de ao vivo para a tela de espera e voltam, sem parar.">
 </picture>
 
 Quando o link da câmera cai, a maioria dos encoders derruba a transmissão junto. A plataforma encerra a sessão e o público vê uma mensagem de erro.
@@ -29,6 +29,12 @@ Roda em Linux, com Docker, um container por programa, em GPU NVIDIA ou só na CP
 
 > [!WARNING]
 > **Pré-lançamento.** Passou por 8 h de falhas em GPU, mas ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
+
+## Por que ele existe
+
+OBS e vMix são bons para produzir um programa. Nenhum dos dois atende bem a uma demanda que vemos no mercado: um encoder estável, baseado em Linux, que rode sozinho, com muitos canais de áudio, vários destinos e alta qualidade de imagem. Este projeto quer ser esse encoder, aberto a todos e baseado no [GStreamer](https://gstreamer.freedesktop.org/).
+
+**Ele é feito com IA e precisa do apoio da comunidade** para chegar a esse nível: gente que trabalha com transmissão ao vivo, conhece GStreamer ou Rust, ou tem equipamento para testar. Críticas são tão bem-vindas quanto código. Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
 
 ## Teste em casa
 
@@ -82,14 +88,14 @@ flowchart LR
 
 [Arquitetura](docs/architecture.md) · [Contingência](docs/contingency.md) · [Saídas](docs/outputs-srt-rtmp.md) (documentação em inglês)
 
-## Um mix para cada destino
+## Mesmo vídeo, áudio diferente
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/audio-matrix-dark.svg">
   <img src="docs/images/audio-matrix-light.svg" alt="Oito canais do programa alimentando três destinos, cada um com seu mix">
 </picture>
 
-Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
+Todos os destinos recebem o mesmo vídeo. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
 
 ## Testado na base da pancada
 
