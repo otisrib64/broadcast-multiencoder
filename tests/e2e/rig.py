@@ -110,13 +110,14 @@ def cpu_times() -> tuple[int, int]:
 
 class Rig:
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
-                 bframes: int = 0, recovery_ms: int = 500) -> None:
+                 bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in self.dir.rglob("*.*"):
             if stale.is_file():
                 stale.unlink()
         self.in_port, self.srt_port, self.api_port, self.rtmp_port = port, port + 1, port + 2, port + 3
+        self.record_rtmp = record_rtmp
         self.interlaced = interlaced
         self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
@@ -171,7 +172,7 @@ webrtc: no
 srt: no
 moq: no
 pathDefaults:
-  record: yes
+  record: {"yes" if self.record_rtmp else "no"}
   recordFormat: mpegts
   recordPath: {self.dir}/rtmp/%path/%Y-%m-%d_%H-%M-%S-%f
   recordPartDuration: 200ms

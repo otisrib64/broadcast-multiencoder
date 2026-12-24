@@ -49,6 +49,7 @@ class Config:
     format: Format
     compensate_aac_delay_samples: int
     height: int = 1080
+    clock_ppm: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,9 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", choices=("p", "i"), default="p")
     parser.add_argument(
         "--height", type=int, choices=(720, 1080), default=1080, help="raster; 720 is progressive only"
+    )
+    parser.add_argument(
+        "--clock-ppm", type=int, default=0, help="run this many parts per million fast (or slow, if negative)"
     )
     parser.add_argument(
         "--compensate-aac-delay-samples",
@@ -115,6 +119,7 @@ def read_config() -> Config:
         format=video_format,
         compensate_aac_delay_samples=args.compensate_aac_delay_samples,
         height=args.height,
+        clock_ppm=args.clock_ppm,
     )
 
 
@@ -347,6 +352,14 @@ def log_markers(markers_ns: tuple[int, ...]) -> None:
         )
 
 
+def drifting_clock(ppm: int) -> Gst.Clock:
+    """A clock like another machine's: it starts together with ours and slowly walks away."""
+    clock = Gst.SystemClock(name="drifting")
+    now = clock.get_internal_time()
+    clock.set_calibration(now, now, 1_000_000 + ppm, 1_000_000)
+    return clock
+
+
 def run_pipeline(pipeline: Gst.Pipeline) -> int:
     loop = GLib.MainLoop()
     result = {"code": 0}
@@ -393,6 +406,8 @@ def main() -> int:
             config.compensate_aac_delay_samples,
         )
         schedule_markers(pipeline, markers, config.format)
+        if config.clock_ppm:
+            pipeline.use_clock(drifting_clock(config.clock_ppm))
         log_markers(markers)
         print(
             f"sender: format={config.format!r} destination={config.destination} "
