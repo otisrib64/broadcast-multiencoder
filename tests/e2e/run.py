@@ -114,13 +114,17 @@ def _live_spans(levels: list[tuple[float, float]], threshold: float) -> list[tup
     return spans
 
 
+def _luma(capture: Path) -> list[tuple[float, float]]:
+    return _levels(capture, "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "YAVG")
+
+
 def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0) -> list[tuple[float, float]]:
     """Spans of live picture, read from the content itself.
 
     Sound must come up with the picture. On a loss it falls silent first, by design:
     the last frame is held until the failover is confirmed.
     """
-    luma = _levels(capture, "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "YAVG")
+    luma = _luma(capture)
     volume = _levels(capture, "0:a:0", "-af",
                      "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level", "RMS_level")
     origin = min(luma[0][0], volume[0][0])
@@ -188,8 +192,12 @@ def growing_input(rig: Rig, report: Report) -> None:
     report.check("one input session", not ended, "; ".join(event["reason"] for event in ended))
     finish(report, rig)
     check_continuous(report, "SRT", capture)
-    _, stopped_at = live_spans(report, "SRT", capture)[-1]
-    check_channels(report, "SRT with every track", cut(capture, stopped_at - 3.5, 3, "grown.ts"), expected_tracks(4))
+    # Sound is judged once every track is there: until then output track 1 changes source.
+    luma = _luma(capture)
+    pictures = [(start - luma[0][0], end - luma[0][0]) for start, end in _live_spans(luma, BLACK_LUMA)]
+    report.check("SRT: live picture never interrupted", len(pictures) == 1, f"{len(pictures)} spans")
+    grown = cut(capture, pictures[-1][1] - 3.5, 3, "grown.ts")
+    check_channels(report, "SRT with every track", grown, expected_tracks(4))
 
 
 def input_loss(rig: Rig, report: Report) -> None:
