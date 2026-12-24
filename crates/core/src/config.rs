@@ -182,7 +182,7 @@ pub enum VideoEncoder {
     Nvenc,
     /// GPL; present only in the QA image.
     X264,
-    /// BSD CPU encoder: progressive, constrained baseline. Zero-GPL fallback without a GPU.
+    /// BSD CPU encoder: progressive, constrained baseline. Reviewed production fallback without a GPU.
     Openh264,
 }
 

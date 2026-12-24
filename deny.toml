@@ -1,4 +1,5 @@
-# Zero-GPL / Zero-AGPL license & supply-chain gate for Rust crates.
+# Reviewed license and supply-chain gate: GPL-2.0-or-later for first-party crates;
+# new third-party copyleft dependencies require a documented compatibility review.
 [graph]
 all-features = true
 
@@ -20,6 +21,13 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
+]
+# Keep external dependencies on the existing allowlist until reviewed individually.
+exceptions = [
+    { crate = "bme-core", allow = ["GPL-2.0-or-later"] },
+    { crate = "bme-engine", allow = ["GPL-2.0-or-later"] },
+    { crate = "bme-service", allow = ["GPL-2.0-or-later"] },
+    { crate = "bme-control", allow = ["GPL-2.0-or-later"] },
 ]
 
 [bans]

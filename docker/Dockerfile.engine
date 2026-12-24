@@ -1,4 +1,4 @@
-# PRODUCTION image — Zero-GPL media stack.
+# PRODUCTION image — GPL project binaries with reviewed third-party media stack.
 #
 # The final stage never installs GStreamer packages: Ubuntu's gstreamer1.0-libav pulls an FFmpeg
 # built with --enable-gpl, which loads x264/x265/xvid/rubberband into the engine process.
@@ -67,7 +67,7 @@ ARG VERSION=0.2.0-dev
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
+      org.opencontainers.image.licenses="GPL-2.0-or-later"
 ENV GST_REGISTRY=/tmp/gst-registry.bin \
     BME_REQUIRE_GPU=0
 
@@ -83,7 +83,8 @@ RUN ldconfig \
     && install -d --owner app --group app /app
 
 WORKDIR /app
-COPY LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
+COPY LICENSE COPYRIGHT THIRD_PARTY_NOTICES.md ./
+COPY docs/licensing/legacy/ ./docs/licensing/legacy/
 COPY config/examples/ ./config/examples/
 
 USER app

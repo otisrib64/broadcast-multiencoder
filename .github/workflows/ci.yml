@@ -61,7 +61,7 @@ jobs:
       - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
 
   images:
-    name: Production image (Zero-GPL gate + E2E) and QA E2E
+    name: Production image (media dependency gate + E2E) and QA E2E
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [rust, tooling]
@@ -70,7 +70,7 @@ jobs:
       BME_E2E_HEIGHT: "720"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: build production image (runs the Zero-GPL gate)
+      - name: build production image (runs the third-party media gate)
         run: >
           docker build -f docker/Dockerfile.engine -t "$ENGINE_IMAGE"
           --build-arg GIT_REVISION=${{ github.sha }}
@@ -80,7 +80,7 @@ jobs:
           docker build -f docker/Dockerfile.qa -t "$QA_IMAGE"
           --build-arg ENGINE_IMAGE="$ENGINE_IMAGE"
           --build-arg GIT_REVISION=${{ github.sha }} .
-      - name: Zero-GPL gate accepts the image and rejects injected GPL codecs
+      - name: Media dependency gate accepts the image and rejects injected unreviewed GPL codecs
         run: |
           docker run --rm "$ENGINE_IMAGE" bme-zero-gpl-gate
           lib=/usr/lib/x86_64-linux-gnu

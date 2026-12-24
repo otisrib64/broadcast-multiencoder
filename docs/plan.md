@@ -1,5 +1,7 @@
 # Development Plan
 
+Current licensing: [GPL-2.0-or-later (ADR 0003)](adr/0003-project-licensing.md). The original licensing recorded in the completed stages is historical.
+
 Status legend: ⬜ not started · 🟨 in progress · ✅ proven (with evidence) · ⏸ blocked on hardware
 
 ### Operational Milestone (updated 2026-12-23)

@@ -22,7 +22,7 @@ The Python PoCs proved feasibility, but their structure does not hold for 24/7 o
 5. **Delay and fan-out act on encoded units.** One thread retimes units and releases them to every destination. Ten seconds of delay cost megabytes, and timestamps are rewritten in a single place, strictly monotonic.
 6. **Each destination owns a pipeline** and a gate. When a destination cannot keep up, the gate discards up to the next keyframe, never part of a GOP. Connect timeout 10 s, stall timeout 5 s (from sink statistics, not from our push count), exponential backoff reset after 20 s of healthy streaming.
 7. **The engine is the only source of truth.** `bme-control` polls each engine, forwards commands, and reports `unreachable` instead of guessing. Commands check the program ID of the engine that answers.
-8. **Zero-GPL by construction.** The production image takes its media files from an allowlist plus their `ldd` closure. FFmpeg is built from Ubuntu's source with `--disable-gpl`. A gate checks licenses, codecs, and forbidden symbols of what is really in the image.
+8. **Reviewed third-party media dependencies by construction.** (The original Zero-GPL media dependency policy remains a conservative allowlist; first-party code is now GPL-2.0-or-later. See [ADR 0003](0003-project-licensing.md).) The production image takes its media files from an allowlist plus their `ldd` closure. FFmpeg is built from Ubuntu's source with `--disable-gpl`. A gate checks licenses, codecs, and forbidden symbols of what is really in the image.
 
 ## Consequences
 

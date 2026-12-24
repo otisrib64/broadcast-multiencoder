@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Zero-GPL gate: runs inside the production image and proves what can be loaded into the
-# engine process. Scope: the media process. Ubuntu's own shell tools (bash, coreutils) are
-# separate GPL programs merely aggregated in the image.
+# engine process. The historical gate name covers unreviewed third-party GPL/nonfree
+# media components, not first-party GPL-2.0-or-later binaries. Ubuntu's own shell
+# tools (bash, coreutils) are separate GPL programs merely aggregated in the image.
 set -euo pipefail
 
 MANIFEST=/usr/share/doc/broadcast-multiencoder/runtime-manifest.tsv

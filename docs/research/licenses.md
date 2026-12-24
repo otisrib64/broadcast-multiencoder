@@ -6,11 +6,11 @@ This is not legal advice; it is an engineering matrix for deciding what may be b
 |---|---|---|---|
 | GStreamer core / base / good | LGPL-2.1+ | Yes | Dynamically linked |
 | `gst-plugins-bad` (`srt`, `decklink`, `nvcodec`, `mpegtsmux`) | LGPL-2.1+ | Yes | |
-| `gst-plugins-ugly` (`x264enc`) | GPL (via `libx264`) | Yes, but makes the image contain GPL | Used only in CPU/test profile |
+| `gst-plugins-ugly` (`x264enc`) | GPL (via `libx264`) | QA only (pending compatibility and redistribution review) | Used only in CPU/test profile |
 | `gst-plugins-rs` (`fallbackswitch`, `livesync`, `ndi`) | MPL-2.0 / LGPL / Apache (per plugin) | Yes | Check per plugin |
 | `libsrt` | MPL-2.0 | Yes | |
 | FFmpeg (test tools) | LGPL/GPL depending on build flags | Yes (without `--enable-nonfree`) | `fdk-aac` is nonfree: **do not redistribute** |
-| `libobs` / OBS | GPL-2.0-or-later | Yes, if the app is GPL | Quality reference only, outside the main image |
+| `libobs` / OBS | GPL-2.0-or-later | Not in production | Quality reference only; future integration requires compatibility review |
 | NVIDIA driver / `libnvidia-encode` | Proprietary | **No**: provided by host via Container Toolkit | |
 | `nv-codec-headers` | MIT | Yes | |
 | Blackmagic Desktop Video / DeckLink SDK | Proprietary EULA | **No** bundling in public images | Bind-mount from host |
@@ -18,4 +18,4 @@ This is not legal advice; it is an engineering matrix for deciding what may be b
 | `libomt` (OMT) | MIT | Yes | Maturity still to be assessed |
 | MediaMTX | MIT | Yes (separate container) | Optional |
 
-AAC encoder: `avenc_aac` (native FFmpeg, LGPL) and `fdkaacenc` (FDK license, nonfree) are the options. Quality comparison is scheduled for Stage 5. The project's own license is decided once production code begins (now finalized as dual `Apache-2.0 OR MIT`; see [ADR 0001](../adr/0001-media-engine.md) and [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)).
+AAC encoder: `avenc_aac` (native FFmpeg, LGPL) and `fdkaacenc` (FDK license, nonfree) are the options. Quality comparison is scheduled for Stage 5. The project now chooses `GPL-2.0-or-later`; see [ADR 0003](../adr/0003-project-licensing.md) and [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md). This does not automatically authorize every GPL dependency or proprietary SDK.

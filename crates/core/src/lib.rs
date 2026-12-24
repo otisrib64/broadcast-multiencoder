@@ -1,7 +1,7 @@
 //! Core domain contracts, typed configuration validation, delay planning,
 //! URI guards, and fail-closed secret redaction for `broadcast-multiencoder`.
 //!
-//! Licensed under `Apache-2.0 OR MIT` (Zero-GPL).
+//! Licensed under `GPL-2.0-or-later`.
 
 pub mod config;
 pub mod contracts;

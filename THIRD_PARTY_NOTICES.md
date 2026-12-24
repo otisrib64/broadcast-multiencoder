@@ -1,6 +1,6 @@
 # Third-Party Notices & License Boundaries
 
-This project is dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LICENSE-APACHE) / [LICENSE-MIT](LICENSE-MIT)).
+The project's own code is licensed under **`GPL-2.0-or-later`** ([LICENSE](LICENSE), [COPYRIGHT](COPYRIGHT)). Third-party components keep their original licenses. Historical project notices are preserved in [docs/licensing/legacy](docs/licensing/legacy/README.md) without offering a permissive alternative for new code.
 
 ## Third-Party Components and Referenced Patterns
 
@@ -16,7 +16,7 @@ This project is dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LI
 | **`TSDuck`** | BSD-2-Clause | External tool used only in `docker/Dockerfile.qa` / CI | Excluded from the production image. |
 | **`nv-codec-headers`** | MIT | Headers for runtime NVENC/NVDEC access | Proprietary driver is provided by the host. |
 
-## Mandatory Image Boundaries (Zero-GPL / No Bundled Proprietary SDKs)
+## Mandatory Image Boundaries (reviewed media dependencies / no bundled proprietary SDKs)
 
 1. **Production image (`docker/Dockerfile.engine`):**
    - **Must not** include `gstreamer1.0-plugins-ugly`, `libx264`, `libx265`, `fdk-aac`, `libobs`, or FFmpeg builds compiled with `--enable-gpl` / `--enable-nonfree`.
@@ -28,3 +28,11 @@ This project is dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LI
 3. **Proprietary SDKs (Blackmagic DeckLink, NVIDIA Driver/CUDA Runtime, NDI SDK):**
    - **Never** commit to this repository or bake into published Docker images.
    - Must be installed on the Linux host by the operator and exposed at runtime via the NVIDIA Container Toolkit or explicit `:ro` bind mounts.
+
+## Redistribution checklist
+
+- Provide recipients with the complete corresponding source for covered binaries and modifications, including relevant build/install scripts and dependencies where required, using a method permitted by the applicable GPL version. A private repository link alone is insufficient when recipients cannot access that source.
+- Review the effective GPL version of each combined work: GPL-2.0-only cannot be combined with Apache-2.0; GPL-2.0-or-later permits choosing GPLv3 when required. Preserve applicable third-party notices and license files.
+- Review proprietary SDK linking/driver exceptions and codec patent obligations separately before distribution. Host injection alone does not establish legal compatibility.
+- Keep the current runtime allowlist and QA separation until any new GPL dependency is explicitly approved and tested. Do not redistribute the historical v0.1.0 image until its licensing and source-distribution obligations are resolved.
+- See [ADR 0003](docs/adr/0003-project-licensing.md). No automated allowlist by itself proves complete legal compliance.

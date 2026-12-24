@@ -17,6 +17,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - A sender that announces its audio tracks gradually no longer loses the connection, nor waits 8 s to reconnect.
 
 ### Changed
+- Project license changed to **GPL-2.0-or-later**; contributions welcome. Historical permissive grants are preserved, the third-party media allowlist remains enforced, and binary redistribution requires corresponding source. See [ADR 0003](docs/adr/0003-project-licensing.md).
 - `bme-control` mirrors the real engines instead of simulating them. The telemetry ingest endpoint and the `Simulated` mode are gone; WebSocket sends full snapshots.
 - Configuration is strict: unknown fields and invalid names are errors. `fps` is in frames, so 1080i59.94 is `30000/1001`.
 - Releases publish the exact image that passed CI, and no longer run without CI.

@@ -1,6 +1,6 @@
 # broadcast-multiencoder
 
-Open-source (`Apache-2.0 OR MIT`, Zero-GPL production image) multichannel broadcast encoder for Linux built on **Rust + GStreamer ≥ 1.28**: runs **one isolated Docker container per program**, ingests SRT (and planned Blackmagic DeckLink SDI), processes video + discrete audio channels (`channel-mask=0`), supports independent configurable A/V delays and strict CBR (distinct elementary video bitrate vs. MPEG-TS transport muxrate), and delivers to isolated **SRT** and **RTMP** destinations with input keep-alive and centralized API/Prometheus control.
+Open-source (`GPL-2.0-or-later`, reviewed production dependencies) multichannel broadcast encoder for Linux built on **Rust + GStreamer ≥ 1.28**: runs **one isolated Docker container per program**, ingests SRT (and planned Blackmagic DeckLink SDI), processes video + discrete audio channels (`channel-mask=0`), supports independent configurable A/V delays and strict CBR (distinct elementary video bitrate vs. MPEG-TS transport muxrate), and delivers to isolated **SRT** and **RTMP** destinations with input keep-alive and centralized API/Prometheus control.
 
 ## Current status (`v0.2.0-dev`)
 
@@ -10,7 +10,7 @@ Works on CPU, end to end, in CI. **Not yet run on NVENC or DeckLink hardware**, 
 |---|---|---|
 | Live engine: SRT in, SRT/RTMP out, slate, delays, 8-channel matrix | ✅ CPU | `tests/e2e/run.py`: real senders, servers, and failures |
 | Control API, WebSocket, Prometheus, bearer token | ✅ CPU | `crates/control/tests`, E2E |
-| Zero-GPL production image | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
+| Reviewed production media dependencies | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
 | Four engines on one machine | ✅ CPU | [Measurements](docs/audit-2026-12.md#measurements) |
 | NVENC (RTX 4070 Ti), 1080i on Ada, picture quality vs. OBS | ⏸ needs hardware | `bench/` |
 | DeckLink SDI input | ⬜ not implemented | |
@@ -84,5 +84,8 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/bench.py --engines 4
 
 ## Security & Licensing
 
-- Dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- Licensed under **GNU GPL v2 or later** (`GPL-2.0-or-later`): [LICENSE](LICENSE), [COPYRIGHT](COPYRIGHT), [third-party notices](THIRD_PARTY_NOTICES.md).
+- Individuals, broadcasters, integrators, and companies are welcome to use, modify, and sell this software. Distributors of covered binaries and derivative works must comply with the GPL, including making the corresponding source available to recipients under compatible GPL terms.
+- Upstream pull requests, issue reports, hardware test results, and documentation are strongly encouraged; private use does not require publication and upstream contributions are voluntary. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- The production media dependency allowlist and negative codec tests remain in place; additional GPL components require explicit compatibility, source-distribution, and patent review. See [licensing decision](docs/adr/0003-project-licensing.md).
 - RTMP stream keys, SRT passphrases, and `.env` files are **never** committed; YAML configs accept only uppercase `*_env` variable names, and logs/API errors enforce fail-closed redaction.
