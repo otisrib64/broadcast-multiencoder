@@ -32,7 +32,6 @@ RUN apt-get update \
         ffmpeg \
         gir1.2-gst-plugins-base-1.0 \
         gir1.2-gstreamer-1.0 \
-        gstreamer1.0-fallbackswitch \
         gstreamer1.0-libav \
         gstreamer1.0-plugins-bad \
         gstreamer1.0-plugins-base \
@@ -46,7 +45,6 @@ RUN apt-get update \
         python3-numpy \
         python3-pytest \
     && rm -rf /var/lib/apt/lists/* \
-    && gst-inspect-1.0 fallbackswitch >/dev/null \
     && gst-inspect-1.0 --version \
     && ffmpeg -version | head -n 1 \
     && python3 --version \
@@ -72,7 +70,6 @@ RUN groupadd --gid 10001 app \
     && install -d --owner app --group app /app
 
 WORKDIR /app
-COPY --chown=app:app poc/ ./poc/
 COPY --chown=app:app bench/ ./bench/
 COPY --chown=app:app tests/ ./tests/
 

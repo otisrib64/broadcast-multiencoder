@@ -1,0 +1,32 @@
+name: Hardware or network report
+description: It worked, or did not, on a GPU, SRT device, platform, or network we have not tested
+labels: [hardware report]
+body:
+  - type: markdown
+    attributes:
+      value: English or Portuguese. Good news counts too. **Remove stream keys, passphrases, and private addresses.**
+  - type: input
+    id: equipment
+    attributes:
+      label: Equipment
+      description: GPU and driver, SRT encoder or receiver, platform, or kind of network
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you run, for how long, and how did it go?
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the test tools, if you ran them
+      description: See bench/README.md
+      render: text

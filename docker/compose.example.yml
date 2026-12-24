@@ -1,19 +1,15 @@
 # Secret-free example: one isolated container per program sharing the host GPU.
-# Initial operational target: 4 simultaneous independent programs (pgm1..pgm4),
-# expandable to 8+ programs without changing the container or control topology.
 # Real values belong in .env (untracked by git). See .env.example.
 #
 # Each engine receives only its own program's secrets: never use `env_file: .env` here, or one
 # compromised program would expose the stream keys of all the others.
 #
-# Target Linux host prerequisites (Ubuntu Server 26.04 LTS, Proxmox VM with VFIO GPU passthrough;
-# validate with bench/host_preflight.sh):
-#   1. NVIDIA Container Toolkit with Docker using cgroupfs (avoids bug #48 after daemon-reload)
-#   2. sysctl: net.core.rmem_max=104857600 and net.core.wmem_max=104857600 (100 MB)
+# Prepare the server first: docs/hardware.md.
 name: broadcast-multiencoder
 
 x-hardening: &hardening
-  image: ghcr.io/otisrib64/broadcast-multiencoder:0.2.0-dev   # pin an immutable release or sha tag in production
+  # docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
+  image: broadcast-multiencoder:engine
   restart: unless-stopped
   read_only: true
   tmpfs: [/tmp]

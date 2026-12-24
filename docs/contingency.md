@@ -1,4 +1,6 @@
-# Video Contingency
+# Contingency: when the input fails
+
+<img src="images/input-loss.png" alt="Output frames before, during, and after losing the input: live, slate, live">
 
 - **Confirmed input loss** (no new frame for `failover_confirm_ms`) → hard cut to the slate (PNG, or black) and silence. Resolution, frame rate, and timestamps continue unchanged.
 - **Recovery** when frames arrive without gaps for `recovery_confirm_ms`. A gap longer than 250 ms restarts the window, so an unstable link does not flap on air.

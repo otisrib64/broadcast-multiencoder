@@ -55,10 +55,11 @@ jobs:
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet numpy pytest
-          /tmp/venv/bin/pytest -q poc tests
-      - run: bash -n docker/*.sh bench/*.sh poc/*/*.sh
-      - run: shellcheck docker/*.sh
+          /tmp/venv/bin/pytest -q tests
+      - run: bash -n docker/*.sh bench/*.sh tests/e2e/*.sh
+      - run: shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh
       - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
+      - run: docker compose -f docker/compose.demo.yml config --quiet
 
   images:
     name: Production image (Zero-GPL gate + E2E) and QA E2E
@@ -104,6 +105,10 @@ jobs:
             echo "::error::started without GPU"
             exit 1
           fi
+      - name: the README demo plays, and survives losing its camera
+        run: |
+          docker tag "$ENGINE_IMAGE" broadcast-multiencoder:engine
+          tests/e2e/demo.sh
       - name: E2E of the production image itself (OpenH264)
         run: |
           mkdir -p /tmp/e2e
@@ -119,16 +124,6 @@ jobs:
           docker run --rm --network host --user 0 -v /tmp/e2e:/tmp/e2e
           -e BME_E2E_OUT=/tmp/e2e/qa -e BME_E2E_HEIGHT "$QA_IMAGE"
           python3 tests/e2e/run.py --encoder x264 baseline_progressive baseline_interlaced input_loss
-      - name: PoC regression (16-channel identity and input keep-alive)
-        run: |
-          mkdir -p out
-          run() { docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/out:/app/out" "$QA_IMAGE" "$@"; }
-          run python3 -m pytest -q -p no:cacheprovider poc
-          for f in p i; do
-            run poc/01-synthetic/generate.sh --format "$f" --duration 4
-            run python3 poc/tools/analyze_channels.py "out/ts_8x2_$f.ts" out/expected_ts.json
-          done
-          run poc/04-keepalive/run_stage7.sh --duration 12 --drop-start 3 --drop-end 8 --timeout-ms 500
       - name: keep E2E logs on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

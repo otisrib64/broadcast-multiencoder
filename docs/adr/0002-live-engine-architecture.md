@@ -1,11 +1,11 @@
 # ADR 0002 — Live engine architecture
 
 - **Status:** accepted (2026-12-23)
-- **Supersedes:** the `fallbackswitch → audiomixer` invariant and the "tee per encoder" fan-out of [ADR 0001](0001-media-engine.md) (Addendum 3). GStreamer, Rust, and one container per program stay as decided there.
+- **Builds on** [ADR 0001](0001-media-engine.md): GStreamer, Rust, and one container per program.
 
 ## Context
 
-The Python PoCs proved feasibility, but their structure does not hold for 24/7 operation:
+The first prototypes proved feasibility, but their structure does not hold for 24/7 operation:
 
 - One pipeline from input to output ties the output clock and lifetime to the sender: a bad sender could stop or re-time the program.
 - `fallbackswitch` returns to the input at the first frame, with no recovery confirmation, so a flapping link flaps on air.

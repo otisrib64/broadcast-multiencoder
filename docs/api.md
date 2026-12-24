@@ -1,0 +1,65 @@
+# API
+
+`bme-control` is one address for all programs. It keeps no state of its own: it asks each engine every 500 ms, and answers a command only after the engine has applied it. If it stops, the programs stay on air.
+
+```bash
+export API=http://127.0.0.1:8080/api/v1
+export AUTH="Authorization: Bearer $BME_API_TOKEN"
+
+curl -H "$AUTH" $API/programs
+```
+
+## Commands
+
+Every command answers with the new state of the program.
+
+| Method and path | Body | Effect |
+|---|---|---|
+| `GET /programs`, `GET /programs/{id}` | | State |
+| `POST /programs/{id}/start`, `/stop` | | All destinations on or off air. Input and encoder keep running |
+| `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto` |
+| `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | A missing field becomes 0 |
+| `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination |
+| `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
+
+Bring the commentary (channel 5) down 6 dB on the left side of one destination, over 200 ms:
+
+```bash
+curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/audio/matrix \
+  -d '{"destination_id": "rtmp-primary", "input_channel": 5, "output_channel": 1,
+       "gain_db": -6, "muted": false, "ramp_ms": 200}'
+```
+
+`output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0. Changes made through the API are not written to the YAML file: a restart goes back to the file.
+
+| Status | Meaning |
+|---|---|
+| 401 | Missing or wrong token |
+| 404 | No such program or destination |
+| 422 | The engine refused the command, and says why |
+| 502, 503 | The engine does not answer, or is not configured |
+
+## Live state
+
+`GET /api/v1/events` is a WebSocket. It sends the complete state when you connect and after each change.
+
+## Bitfocus Companion
+
+There is no dedicated module yet. The *Generic HTTP Requests* connection sends the commands above, with the `Authorization` header.
+
+## Prometheus
+
+`GET /metrics`, with the same token. The ones worth an alert:
+
+| Metric | Alert when |
+|---|---|
+| `bme_engine_up` | 0 |
+| `bme_program_ingest_locked` | 0: no healthy input |
+| `bme_contingency_slate_active` | 1: viewers see the slate |
+| `bme_destination_state` | the `streaming` state is 0 |
+| `bme_ingest_frames_dropped_total`, `bme_destination_dropped_units_total` | increasing |
+| `bme_audio_clipped_samples_total` | increasing: the mix is too loud |
+
+## The engine's own API
+
+Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1/status`, `POST /v1/command`, and `GET /healthz`. Beyond the local machine, both services refuse to start without `BME_API_TOKEN`. Only `/healthz` is open.

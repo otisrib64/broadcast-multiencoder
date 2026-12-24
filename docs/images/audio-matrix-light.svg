@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-label="Audio mix per destination">
+<rect width="960" height="430" rx="8" fill="#ffffff"/>
+<text x="24" y="36" font-size="19" font-weight="650" fill="#191919">One picture, encoded once. A different mix for each destination.</text>
+<rect x="24" y="68" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="89" font-size="14" fill="#191919" xml:space="preserve">1  Program L</text>
+<rect x="24" y="110" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="131" font-size="14" fill="#191919" xml:space="preserve">2  Program R</text>
+<rect x="24" y="152" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="173" font-size="14" fill="#191919" xml:space="preserve">3  Clean feed L</text>
+<rect x="24" y="194" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="215" font-size="14" fill="#191919" xml:space="preserve">4  Clean feed R</text>
+<rect x="24" y="236" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="257" font-size="14" fill="#191919" xml:space="preserve">5  Commentary PT</text>
+<rect x="24" y="278" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="299" font-size="14" fill="#191919" xml:space="preserve">6  Commentary EN</text>
+<rect x="24" y="320" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="341" font-size="14" fill="#191919" xml:space="preserve">7  Ambience L</text>
+<rect x="24" y="362" width="190" height="32" rx="6" fill="#f6f7f9"/><text x="38" y="383" font-size="14" fill="#191919" xml:space="preserve">8  Ambience R</text>
+<path d="M214 84C420 84 460 104.0 640 104.0" fill="none" stroke="#257de0" stroke-width="2" stroke-opacity="1"/>
+<path d="M214 126C420 126 460 120.0 640 120.0" fill="none" stroke="#257de0" stroke-width="2" stroke-opacity="1"/>
+<path d="M214 252C420 252 460 136.0 640 136.0" fill="none" stroke="#257de0" stroke-width="2" stroke-opacity="1"/>
+<path d="M214 84C420 84 460 216.0 640 216.0" fill="none" stroke="#f47230" stroke-width="2" stroke-opacity="1"/>
+<path d="M214 126C420 126 460 232.0 640 232.0" fill="none" stroke="#f47230" stroke-width="2" stroke-opacity="1"/>
+<path d="M214 294C420 294 460 248.0 640 248.0" fill="none" stroke="#f47230" stroke-width="2" stroke-opacity="1"/>
+<path d="M214 84C420 84 460 316.0 640 316.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 126C420 126 460 324.0 640 324.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 168C420 168 460 332.0 640 332.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 210C420 210 460 340.0 640 340.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 252C420 252 460 348.0 640 348.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 294C420 294 460 356.0 640 356.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 336C420 336 460 364.0 640 364.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<path d="M214 378C420 378 460 372.0 640 372.0" fill="none" stroke="#00b894" stroke-width="2" stroke-opacity="0.55"/>
+<rect x="640" y="82" width="296" height="76" rx="8" fill="#f6f7f9"/><rect x="640" y="82" width="5" height="76" rx="2" fill="#257de0"/><text x="660" y="114" font-size="16" font-weight="600" fill="#191919">RTMP · Portuguese</text>
+<text x="660" y="137" font-size="13.5" fill="#666666">channels 1, 2 at 0 dB, 5 at −3 dB</text>
+<rect x="640" y="194" width="296" height="76" rx="8" fill="#f6f7f9"/><rect x="640" y="194" width="5" height="76" rx="2" fill="#f47230"/><text x="660" y="226" font-size="16" font-weight="600" fill="#191919">RTMP · English</text>
+<text x="660" y="249" font-size="13.5" fill="#666666">channels 1, 2 at 0 dB, 6 at −3 dB</text>
+<rect x="640" y="306" width="296" height="76" rx="8" fill="#f6f7f9"/><rect x="640" y="306" width="5" height="76" rx="2" fill="#00b894"/><text x="660" y="338" font-size="16" font-weight="600" fill="#191919">SRT · all channels</text>
+<text x="660" y="361" font-size="13.5" fill="#666666">4 stereo tracks, unmixed</text>
+</svg>

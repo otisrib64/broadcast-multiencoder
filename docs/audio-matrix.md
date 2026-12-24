@@ -1,30 +1,39 @@
-# Audio Matrix
+# Audio matrix
 
-## Model
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/audio-matrix-dark.svg">
+  <img src="images/audio-matrix-light.svg" alt="Eight program channels feeding three destinations, each with its own mix">
+</picture>
 
-Each program has **N input channels** (N ≥ 16), identified by index (`1..N`) and by a human-readable name. Each destination has one or more **tracks**; each track has M output channels (RTMP: M = 2). A track is defined by an `M × N` matrix of **contributions**:
+A program has up to 64 **discrete** channels: mono signals with a number and a name, never treated as surround. Each destination has its own mix, made of gains from program channels to left and right:
 
+```yaml
+destinations:
+  - id: youtube-pt
+    # …
+    tracks:
+      - name: "Stadium + commentary PT"
+        codec: aac
+        bitrate_kbps: 192
+        L: [ { channel: 1, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
+        R: [ { channel: 2, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
 ```
-output[m] = Σ_n  linear_gain(m, n) · input[n]     (muted cell ⇒ 0)
-```
 
-- Stereo pair 3–4: `L ← 3 (0 dB)`, `R ← 4 (0 dB)`.
-- Mono 5 duplicated to stereo: `L ← 5 (0 dB)`, `R ← 5 (0 dB)`.
-- International feed + PT commentary: `L ← 1 (0 dB) + 7 (−3 dB)`, `R ← 2 (0 dB) + 7 (−3 dB)`.
+| To get | Write |
+|---|---|
+| A stereo pair | `L: [3]`, `R: [4]`, both at 0 dB |
+| Mono on both sides | the same channel in `L` and `R` |
+| Sound plus commentary | two channels on each side, with their gains |
+| Every channel, untouched | `audio_format: aac-4x2` or `aac-8x2`, SRT only |
 
-Implementation: `crates/engine/src/mixer.rs`. `PATCH …/audio/matrix` changes one cell on air through a linear gain ramp (`ramp_ms`), so nothing restarts and nothing clicks.
+## On air
 
-## Gain and saturation rules
+`PATCH …/audio/matrix` ([API](api.md#commands)) changes one gain with a linear ramp. Nothing restarts and nothing clicks.
 
-- All internal processing runs in 32-bit floating point; no internal clipping occurs.
-- Final conversion into the audio encoder **hard-clips** at ±1.0. Every clipping event increments a per-track counter exposed via the API and logged at `WARN` level with rate limiting.
-- **No** compressor, limiter, or loudness normalization is applied unless explicitly configured.
-- Summed channels are never auto-normalized: the operator configuring the matrix has full control over gains.
+## Rules
 
-## Persistence
+- Mixing runs in 32-bit floating point, so nothing clips inside.
+- What goes above full scale is clipped at the encoder, counted, and logged.
+- There is no automatic gain, limiter, compressor, or loudness correction. Two channels at 0 dB add up: leave room.
 
-Channel maps and mixes are stored in the program's YAML configuration (see `config/examples/`) with stable channel names. Mix "presets" can be saved and reapplied to other destinations within the same program.
-
-## Validation
-
-`poc/tools/analyze_channels.py` + a per-destination `expected.json`: each output channel must contain the exact configured tone frequencies at the expected levels.
+The end-to-end tests give each channel its own tone and look for exactly the expected tones, at the expected level, in every output.

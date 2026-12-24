@@ -2,16 +2,9 @@
 
 ## SRT
 
-SRT is **transport only**. The payload is MPEG-TS, so audio layout depends on what the downstream receiver expects:
+SRT is transport only: it carries MPEG-TS, and the receiver has to understand what is inside. Several audio channels travel as **stereo AAC tracks**, one PID each, in a fixed order: track 1 is channels 1–2, track 2 is channels 3–4, and so on. FFmpeg and MediaMTX read this layout. SMPTE 302M, Opus, and 8-channel AAC are not implemented.
 
-| Format | Layout | Expected compatibility |
-|---|---|---|
-| **8 stereo AAC PIDs** (proposed default) | PID *k* = channels `(2k−1, 2k)` | Broad (FFmpeg, vMix, MediaMTX). Fixed, documented PID order [E] |
-| 2× 8-channel AAC PIDs | Borrowed 7.1 layout | Risky: receivers interpret channels as surround and may downmix [E] |
-| SMPTE 302M PCM | Up to 8 channels per PID (`4×4` or `2×8`) | Lossless; limited support in software receivers [O] |
-| Multichannel Opus (mapping family 255) | Unassigned discrete channels | Limited support in broadcast receivers [O] |
-
-Each PID carries an ISO 639 language/name descriptor when configured so downstream receivers can identify tracks. Per-destination SRT parameters: mode (`caller`/`listener`), latency, `passphrase`/`pbkeylen` (loaded from secrets), and `streamid`.
+The address, in the environment variable, takes the usual SRT parameters: `srt://host:port?mode=caller&latency=200&streamid=…`. The passphrase has its own variable.
 
 ### Choosing the SRT window
 
@@ -23,16 +16,16 @@ Each PID carries an ISO 639 language/name descriptor when configured so downstre
 | up to 50 ms | 200 ms |
 | up to 100 ms | 400 ms |
 
-Double it above 5% loss. A window that is too short does not disconnect anything: it damages the picture for an instant at each packet that arrives late. [Measurements](audit-2026-12.md#network).
+Double it above 5% loss. A window that is too short does not disconnect anything: it damages the picture for an instant at each packet that arrives late. [Measurements](measurements.md#network).
 
 ## RTMP
 
-- Classic FLV: **one** stereo AAC audio stream per destination. Multitrack / Enhanced RTMP support is not assumed.
-- Stream keys live exclusively in `.env`/secrets—never in YAML files, logs, or API responses.
+- Classic RTMP: H.264 and **one** stereo AAC mix per destination. Enhanced RTMP is not implemented.
+- The stream key comes from the environment and never appears in logs or API answers.
 
 ## Recovery
 
-Each destination runs in its own pipeline: `stopped → connecting → streaming → reconnecting → failed`.
+Each destination runs in its own pipeline: `stopped → connecting → streaming ⇄ reconnecting`.
 
 | Rule | Value |
 |---|---|
