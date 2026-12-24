@@ -12,14 +12,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - `bme-engine run`: live SRT ingest, slate, 8–64 channel matrix, A/V delay, and isolated SRT/RTMP destinations ([ADR 0002](docs/adr/0002-live-engine-architecture.md)).
 - `tests/e2e`: acceptance suite with real SRT/RTMP peers and injected failures, plus a latency and load benchmark. CI runs it against the production image.
 - OpenH264 as CPU encoder in the production image.
+- End-to-end tests on NVENC, over a bad network, and across the 26.5 h clock wrap; `tests/e2e/soak.py` for endurance.
 
 ### Fixed
+- **1080i output on NVENC was silently wrong**: RTX 40 cards and earlier cannot encode fields, and the driver wove both into progressive frames without an error. `interlaced: preserve` is now refused with 1080i input on every encoder but x264; use `deinterlace`, as the example does.
+- NVENC H.264 is always High profile; left alone it chose Constrained Baseline.
+- Memory no longer grows with each input reconnection (it was 120 MB after 24 of them).
 - A sender that announces its audio tracks gradually no longer loses the connection, nor waits 8 s to reconnect.
 
 ### Changed
 - **License: `GPL-2.0-or-later`**, replacing `Apache-2.0 OR MIT`. The production image still carries no GPL codec. See `CONTRIBUTING.md` to take part.
 - `bme-control` mirrors the real engines instead of simulating them. The telemetry ingest endpoint and the `Simulated` mode are gone; WebSocket sends full snapshots.
 - Configuration is strict: unknown fields and invalid names are errors. `fps` is in frames, so 1080i59.94 is `30000/1001`.
+- `bench/e1`, `e3`, and the old `e4` are gone: the end-to-end tools do the same with the real engine.
 - Releases publish the exact image that passed CI, and no longer run without CI.
 
 ### Added (earlier in this cycle)

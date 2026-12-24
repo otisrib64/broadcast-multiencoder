@@ -78,9 +78,9 @@ HDR, 4K, and ST 2110 are **explicitly deprioritized** for the current milestone,
 Browser Source / Chromium, text overlays, artistic transitions, slides/playlists/media players, virtual camera, screen/window/game capture, platform chat/login, replay buffer, scene editor / studio mode, Lua/Python scripting. HDR, 4K, ST 2110, and panel preview remain preserved architecturally but deprioritized for the initial operational milestone.
 
 ## Non-functional requirements
-- Encoding quality comparable to an equivalent OBS CBR configuration, **measured** (VMAF/PSNR/SSIM via `bench/e4_obs_vmaf_compare.sh`) rather than assumed.
+- Encoding quality comparable to an equivalent OBS CBR configuration, **measured** (VMAF/PSNR/SSIM via `bench/e4_picture_quality.sh`) rather than assumed.
 - Continuous 24/7 operation (target: 24–27 hour soak test covering 33-bit MPEG-TS PTS rollover with zero frame drops and zero memory/FD leaks).
-- No per-GPU channel density or 1080i NVENC claims before running real hardware benchmarks on the target RTX 4070 Ti / Blackwell GPUs.
+- Performance claims come only from measurements on the hardware they name.
 
 ## Explicit hypotheses
 - `H1`: Downstream SRT receivers accept MPEG-TS carrying multiple stereo AAC PIDs (`aac-4x2` for 8ch, `aac-8x2` for 16ch). SMPTE 302M PCM or multichannel AAC depends on the specific receiver.

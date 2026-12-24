@@ -13,6 +13,18 @@ SRT is **transport only**. The payload is MPEG-TS, so audio layout depends on wh
 
 Each PID carries an ISO 639 language/name descriptor when configured so downstream receivers can identify tracks. Per-destination SRT parameters: mode (`caller`/`listener`), latency, `passphrase`/`pbkeylen` (loaded from secrets), and `streamid`.
 
+### Choosing the SRT window
+
+`latency` must hold at least **4 round trips**, on the input and on each destination. SRT can then ask for a lost packet again more than once.
+
+| Round trip | Window |
+|---|---|
+| up to 30 ms | 120 ms |
+| up to 50 ms | 200 ms |
+| up to 100 ms | 400 ms |
+
+Double it above 5% loss. A window that is too short does not disconnect anything: it damages the picture for an instant at each packet that arrives late. [Measurements](audit-2026-12.md#network).
+
 ## RTMP
 
 - Classic FLV: **one** stereo AAC audio stream per destination. Multitrack / Enhanced RTMP support is not assumed.

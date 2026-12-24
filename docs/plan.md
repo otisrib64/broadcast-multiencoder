@@ -35,17 +35,14 @@ In order. Each step has a condition to move on.
 
 | # | Step | Needs | Done when |
 |---|---|---|---|
-| 1 | **NVENC on the lab GPU**: one engine, then four | Access to the Proxmox GPU | E2E passes with `encoder: nvenc`; sessions, VRAM, and latency recorded (`bench/e1`) |
-| 2 | **1080i decision on Ada**: deinterlace, or change GPU | Step 1 | `--probe-interlaced` result recorded and an ADR written |
-| 3 | **Clock drift with a real sender** (the servo is proven in unit tests) | A sender on another machine | One hour with a sender about 100 ppm off: no click, sync unchanged |
-| 4 | **24–27 h soak** with input and destination failures | Steps 1 and 3 | No growth in RSS or descriptors, no unexplained drop (`bench/e3`) |
-| 5 | **Impaired network**: loss, jitter, and reordering on SRT | Linux `netem` | Limits documented per latency window |
-| 6 | **Picture quality vs. OBS** | Step 1 | VMAF/PSNR recorded (`bench/e4`) |
-| 7 | **Off-air pilot** in parallel with the current encoder | Steps 1–5 | Several full events without intervention |
-| 8 | **DeckLink SDI input** | DeckLink Duo 2 | Same E2E criteria with an SDI source |
-| 9 | Web UI and Companion module | — | Operators can run a program without the API |
+| 1 | **24–27 h soak** with input and destination failures (`tests/e2e/soak.py`) | A day with the lab GPU free | No growth in RSS or descriptors, no unexplained drop |
+| 2 | **1080i decision**: deliver 1080p59.94, or buy a GPU that encodes fields | Owner | ADR written |
+| 3 | **Picture quality vs. a real OBS capture** (`bench/e4_picture_quality.sh`) | A reference clip from the plant | VMAF within 1 point |
+| 4 | **Off-air pilot** in parallel with the current encoder, with the real SRT receiver | Steps 1–3 | Several full events without intervention |
+| 5 | **DeckLink SDI input** | DeckLink Duo 2 | Same E2E criteria with an SDI source |
+| 6 | Web UI and Companion module | — | Operators can run a program without the API |
 
-`v0.2.0` can be tagged after step 1, `v1.0.0` after step 7.
+Done in December 2026: NVENC with four and eight engines, senders ±100 ppm off, impaired network, and the 26.5 h clock wrap ([audit](audit-2026-12.md)). `v0.2.0` can be tagged now, `v1.0.0` after step 4.
 
 ## Test signals
 
