@@ -73,7 +73,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--destination",
         required=True,
-        help="HOST:PORT or URI srt://HOST:PORT?mode=caller",
+        help="HOST:PORT, URI srt://HOST:PORT?mode=caller, or file:PATH (as fast as possible)",
     )
     parser.add_argument("--duration", type=positive_float, default=12.0)
     parser.add_argument("--format", choices=("p", "i"), default="p")
@@ -92,6 +92,8 @@ def create_parser() -> argparse.ArgumentParser:
 def normalize_destination(destination: str) -> str:
     if any(ch.isspace() for ch in destination):
         raise ValueError("--destination must not contain whitespace")
+    if destination.startswith("file:"):
+        return destination
     uri = destination if destination.startswith("srt://") else f"srt://{destination}"
     if "?" not in uri:
         return f"{uri}?mode=caller"
@@ -237,21 +239,27 @@ def create_pipeline(config: Config, counts: BufferCounts) -> Gst.Pipeline:
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=16,"
         "channel-mask=(bitmask)0x0000000000000000"
     )
+    path = config.destination.removeprefix("file:")
+    is_file = path != config.destination
+    sink = "filesink name=output" if is_file else "srtsink name=output"
     parts = [
-        "mpegtsmux name=ts_mux alignment=7 ! queue ! srtsink name=srt_output sync=false",
+        f"mpegtsmux name=ts_mux alignment=7 ! queue ! {sink} sync=false",
         video_description(config, counts),
         "interleave name=audio_16ch channel-positions-from-input=false "
         f"! {caps_16} ! tee name=audio_tee",
         *audio_sources_description(counts),
         *audio_outputs_description(),
     ]
-    pipeline = Gst.parse_launch(" ".join(parts))
+    description = " ".join(parts)
+    if is_file:
+        description = description.replace("is-live=true", "is-live=false")
+    pipeline = Gst.parse_launch(description)
     if not isinstance(pipeline, Gst.Pipeline):
         raise RuntimeError("GStreamer did not create a pipeline")
-    output = pipeline.get_by_name("srt_output")
+    output = pipeline.get_by_name("output")
     if output is None:
-        raise RuntimeError("missing srtsink element")
-    output.set_property("uri", config.destination)
+        raise RuntimeError("missing output element")
+    output.set_property("location" if is_file else "uri", path)
     link_channels_to_interleave(pipeline)
     return pipeline
 

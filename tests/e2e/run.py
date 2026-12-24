@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
-from rig import (PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, run_tool)
+from rig import (PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, feed, run_tool)
 from transport import analyze_timeline, analyze_transport
 
 BASE_PORT: Final[int] = 21000
@@ -141,6 +141,7 @@ def finish(report: Report, rig: Rig) -> None:
     status = rig.status() or {}
     report.info("engine", {k: status.get("liveness", {}).get(k) for k in (
         "ingest_frames_dropped_total", "audio_clipped_samples_total", "process_open_fds", "process_rss_bytes")})
+    report.info("machine CPU in use", f"{rig.cpu_busy():.0%}")
     code = rig.stop_engine()
     report.check("engine: clean exit on SIGTERM", code == 0, f"code {code}")
     log = rig.engine_log.read_text()
@@ -233,6 +234,7 @@ def destination_loss(rig: Rig, report: Report) -> None:
     capture = on_air(rig)
     rig.start_sender(30)
     rig.wait_live()
+    time.sleep(2.5)  # The server opens its recording only after a full GOP.
 
     def rtmp_state(state: str) -> Callable[[], bool]:
         return lambda: rig.destination("rtmp")["state"]["state"] == state
@@ -337,6 +339,8 @@ def main() -> int:
     unknown = set(selected) - set(available)
     if unknown:
         parser.error(f"unknown scenario {sorted(unknown)}; available: {sorted(available)}")
+    for interlaced in {bool(available[name][1].get("interlaced")) for name in selected}:
+        feed(interlaced)
     with ThreadPoolExecutor(args.jobs) as pool:
         futures = [pool.submit(run_scenario, i, name, available[name], args.encoder) for i, name in enumerate(selected)]
         results = [future.result() for future in futures]

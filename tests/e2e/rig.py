@@ -18,6 +18,8 @@ ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 TOKEN: Final[str] = "e2e-test-token-0123456789"
 # 720 lets a 2-core CI runner keep real time; the interlaced scenario is always 1080i.
 PROGRESSIVE_HEIGHT: Final[int] = int(os.environ.get("BME_E2E_HEIGHT", "1080"))
+# Longer than any scenario keeps a sender on air.
+FEED_SECONDS: Final[int] = 32
 PASSPHRASE: Final[str] = "e2e-passphrase-42"
 STREAM_KEY: Final[str] = "e2e-secret-key"
 # May be a whole command line, e.g. "docker run ... <image> bme-engine", to test a built image.
@@ -80,6 +82,31 @@ destinations:
 """
 
 
+def feed(interlaced: bool) -> Path:
+    """The synthetic signal, encoded once per run and before any engine starts.
+
+    Encoding it live competes with the engine for CPU; the sender then falls behind real time,
+    and a healthy engine looks like it drops frames.
+    """
+    height = 1080 if interlaced else PROGRESSIVE_HEIGHT
+    path = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / f"feed-{height}{'i' if interlaced else 'p'}.ts"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(".partial")
+        subprocess.run(
+            [sys.executable, "poc/02-srt/sender.py", "--destination", f"file:{partial}",
+             "--duration", str(FEED_SECONDS), "--format", "i" if interlaced else "p", "--height", str(height)],
+            check=True, timeout=300, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        partial.rename(path)
+    return path
+
+
+def cpu_times() -> tuple[int, int]:
+    """Total and idle jiffies of the whole machine."""
+    fields = [int(value) for value in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    return sum(fields), fields[3] + fields[4]
+
+
 class Rig:
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False,
                  bframes: int = 0, recovery_ms: int = 500) -> None:
@@ -94,6 +121,7 @@ class Rig:
         self.config.write_text(program_yaml(encoder, interlaced, bframes, recovery_ms))
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
+        self.cpu_at_start = cpu_times()
 
     def __enter__(self) -> "Rig":
         return self
@@ -156,10 +184,7 @@ paths:
     def start_sender(self, seconds: float) -> None:
         destination = f"srt://127.0.0.1:{self.in_port}?mode=caller&passphrase={PASSPHRASE}"
         self._spawn("sender", [
-            sys.executable, "poc/02-srt/sender.py", "--destination", destination,
-            "--duration", str(seconds), "--format", "i" if self.interlaced else "p",
-            "--height", str(1080 if self.interlaced else PROGRESSIVE_HEIGHT),
-        ])
+            sys.executable, "tests/e2e/replay.py", destination, str(feed(self.interlaced)), str(seconds)])
 
     def start_growing_sender(self, seconds: float) -> None:
         destination = f"srt://127.0.0.1:{self.in_port}?mode=caller&passphrase={PASSPHRASE}"
@@ -168,6 +193,11 @@ paths:
 
     def signal(self, name: str, signum: int) -> None:
         self.processes[name].send_signal(signum)
+
+    def cpu_busy(self) -> float:
+        """Share of the machine in use since the scenario started."""
+        (total, idle), (total_before, idle_before) = cpu_times(), self.cpu_at_start
+        return 1 - (idle - idle_before) / max(1, total - total_before)
 
     def wait_exit(self, name: str, timeout: float) -> int:
         return self.processes[name].wait(timeout=timeout)
