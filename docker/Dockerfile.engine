@@ -67,7 +67,7 @@ ARG VERSION=0.2.0-dev
 LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-multiencoder" \
       org.opencontainers.image.revision="${GIT_REVISION}" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
+      org.opencontainers.image.licenses="GPL-2.0-or-later"
 ENV GST_REGISTRY=/tmp/gst-registry.bin \
     BME_REQUIRE_GPU=0
 
@@ -83,7 +83,7 @@ RUN ldconfig \
     && install -d --owner app --group app /app
 
 WORKDIR /app
-COPY LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md ./
+COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY config/examples/ ./config/examples/
 
 USER app

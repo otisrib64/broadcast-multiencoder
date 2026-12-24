@@ -1,4 +1,4 @@
-# Zero-GPL / Zero-AGPL license & supply-chain gate for Rust crates.
+# License & supply-chain gate for Rust crates: only this project's own crates are GPL.
 [graph]
 all-features = true
 
@@ -20,6 +20,12 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0",
     "Zlib",
+]
+exceptions = [
+    { crate = "bme-control", allow = ["GPL-2.0-or-later"] },
+    { crate = "bme-core", allow = ["GPL-2.0-or-later"] },
+    { crate = "bme-engine", allow = ["GPL-2.0-or-later"] },
+    { crate = "bme-service", allow = ["GPL-2.0-or-later"] },
 ]
 
 [bans]

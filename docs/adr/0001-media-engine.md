@@ -60,7 +60,7 @@ Following the deep source-code audit campaign across 12 repositories (355 docume
 - **Production engine:** **Rust + `gstreamer-rs`** (GStreamer ≥ 1.28.5 on Ubuntu 26.04 LTS, pure headless CUDA with no X11/EGL). Eliminates GC pauses in 24/7 operation, avoids `gst-python`'s `NotWritableMiniObject` limitation in pad probes, and enables a native `StromBranchGuard` implementation with zero overhead.
 - **Control service:** **Rust (`axum`)** in the same workspace as the engine (sharing configuration types, state models, and fail-closed secret redaction).
 - **QA / CI suite:** remains in **Python (`pytest`, `numpy`) + `TSDuck`** inside the dedicated `docker/Dockerfile.qa` image.
-- **Official license:** **Dual `Apache-2.0 OR MIT`** ([LICENSE-APACHE](../../LICENSE-APACHE), [LICENSE-MIT](../../LICENSE-MIT), [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)).
+- **Official license:** **`GPL-2.0-or-later`** since 2026-12-23 ([LICENSE](../../LICENSE)), so that improvements to distributed versions stay open; before that, dual `Apache-2.0 OR MIT`. See [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
 - **Image separation (Zero-GPL in production):** `docker/Dockerfile.engine` prohibits `gstreamer1.0-plugins-ugly`, `libx264`, `fdk-aac`, and `libobs` (enforced in CI); `docker/Dockerfile.qa` houses CPU test tools, `TSDuck`, and `FFmpeg`.
 - **IP edge & HA:** 1 container per program + optional `MediaMTX` sidecar (MIT) + `keepalived` VRRP; for SPOF-free SDI HA, use a physical SDI distribution amplifier (avoiding `unixfdsink` in production until the `memfd:gst-shm` leak is patched and verified).
 

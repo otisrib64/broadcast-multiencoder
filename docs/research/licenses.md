@@ -18,4 +18,4 @@ This is not legal advice; it is an engineering matrix for deciding what may be b
 | `libomt` (OMT) | MIT | Yes | Maturity still to be assessed |
 | MediaMTX | MIT | Yes (separate container) | Optional |
 
-AAC encoder: `avenc_aac` (native FFmpeg, LGPL) and `fdkaacenc` (FDK license, nonfree) are the options. Quality comparison is scheduled for Stage 5. The project's own license is decided once production code begins (now finalized as dual `Apache-2.0 OR MIT`; see [ADR 0001](../adr/0001-media-engine.md) and [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)).
+AAC encoder: `avenc_aac` (native FFmpeg, LGPL) and `fdkaacenc` (FDK license, nonfree) are the options. Quality comparison is scheduled for Stage 5. The project's own license is decided once production code begins (`GPL-2.0-or-later` since 2026-12-23; see [ADR 0001](../adr/0001-media-engine.md) and [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)).

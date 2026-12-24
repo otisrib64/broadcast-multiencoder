@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Zero-GPL gate: runs inside the production image and proves what can be loaded into the
-# engine process. Scope: the media process. Ubuntu's own shell tools (bash, coreutils) are
+# engine process. The project itself is GPL-2.0-or-later; its media libraries must not be, so
+# that no GPL or nonfree codec comes in unnoticed. Scope: the media process. Ubuntu's own shell tools (bash, coreutils) are
 # separate GPL programs merely aggregated in the image.
 set -euo pipefail
 
