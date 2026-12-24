@@ -24,6 +24,8 @@ MIN_FLASH_LUMA: Final[float] = 220.0
 BEEP_FREQUENCY_HZ: Final[float] = 3_000.0
 SAMPLE_RATE: Final[int] = 48_000
 BEEP_WINDOW_MS: Final[float] = 1.0
+# Markers are 1 s apart: a flash and a beep further apart than half of that are not the same marker.
+MAX_PAIR_DISTANCE_S: Final[float] = 0.5
 MIN_BEEP_AMPLITUDE: Final[float] = 0.04
 PTS_RE: Final[re.Pattern[str]] = re.compile(
     r"\bn:\s*(\d+).*?\bpts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
@@ -154,10 +156,10 @@ def pair_events(
     pairs: list[SyncPair] = []
     unmatched_flashes: list[float] = []
     for flash in flashes_seconds:
-        if not available:
+        index = min(available, key=lambda item: abs(beeps_seconds[item] - flash), default=None)
+        if index is None or abs(beeps_seconds[index] - flash) > MAX_PAIR_DISTANCE_S:
             unmatched_flashes.append(flash)
             continue
-        index = min(available, key=lambda item: abs(beeps_seconds[item] - flash))
         available.remove(index)
         pairs.append(SyncPair(flash, beeps_seconds[index]))
     return SyncResult(

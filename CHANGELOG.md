@@ -27,6 +27,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - An SRT client that connects and sends nothing no longer keeps the real sender out: it is dropped after 5 s.
 - An SRT destination in `listener` mode delivers the present to its receiver. It used to start with 2 s of old video, then a gap as long as the wait. It also reopens at once when the receiver leaves.
 - An input in `caller` mode calls again within 2 s, instead of up to 30 s, and no longer delays the shutdown.
+- **4:2:2 and 10-bit H.264 input never went on air on a GPU server**: the GPU does not decode it, and the engine reconnected forever. Such input is now decoded on the CPU.
 - Full-range input leaves as limited range. It used to be relabeled only, with wrong contrast.
 - A stuck log reader no longer freezes the engine: lines are dropped and counted.
 - Gain changes too small for their ramp now reach their target, and a gain on a channel the program does not have is refused.

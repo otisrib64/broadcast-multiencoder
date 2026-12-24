@@ -5,6 +5,14 @@ import pytest
 from measure_sync import pair_events
 
 
+def test_leaves_markers_cut_at_the_edges_unmatched() -> None:
+    result = pair_events((2.0, 3.0, 4.0), (1.0, 2.0, 3.0), 16.683)
+
+    assert result.offsets_ms == (0, 0)
+    assert result.unmatched_flashes == (4.0,)
+    assert result.unmatched_beeps == (1.0,)
+
+
 @pytest.mark.parametrize(
     ("flashes", "beeps", "frame_period_ms", "expected"),
     (
