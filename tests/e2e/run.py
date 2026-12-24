@@ -24,6 +24,8 @@ from transport import analyze_timeline, analyze_transport
 BASE_PORT: Final[int] = 21000
 PORTS_PER_SCENARIO: Final[int] = 10
 FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
+# About 40 ms of round trip, inside the 200 ms (input) and 120 ms (output) SRT windows.
+BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "10", "--jitter", "10", "--cut-every", "5", "--cut", "30")
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
 MUXRATE_KBPS: Final[int] = 8000
@@ -212,6 +214,16 @@ def growing_input(rig: Rig, report: Report) -> None:
     check_channels(report, "SRT with every track", grown, expected_tracks(4))
 
 
+def bad_network(rig: Rig, report: Report) -> None:
+    """SRT must hide packet loss, jitter, reordering, and short cuts on both sides of the engine."""
+    rig.start_network()
+    baseline(rig, report)
+    sessions = rig.events("ingest_session_ended")
+    report.check("input ends only when the sender does", len(sessions) <= 1, f"{len(sessions)} sessions")
+    failures = [e for e in rig.events("destination_state") if e["status"]["state"] == "reconnecting"]
+    report.check("no destination reconnected", not failures, f"{len(failures)} reconnections")
+
+
 def input_loss(rig: Rig, report: Report) -> None:
     """Kills the contribution encoder mid-stream; a new one arrives with a new timeline."""
     capture = on_air(rig)
@@ -318,6 +330,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "baseline_progressive": (baseline, {"bframes": bframes}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "growing_input": (growing_input, {}),
+        "clock_rollover": (baseline, {"has_rollover": True, "bframes": bframes}),
+        "bad_network": (bad_network, {"network": BAD_NETWORK}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
     }
