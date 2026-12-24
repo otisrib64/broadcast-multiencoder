@@ -56,8 +56,8 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet numpy pytest
           /tmp/venv/bin/pytest -q tests
-      - run: bash -n docker/*.sh bench/*.sh
-      - run: shellcheck docker/*.sh bench/*.sh
+      - run: bash -n docker/*.sh bench/*.sh tests/e2e/*.sh
+      - run: shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh
       - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
       - run: docker compose -f docker/compose.demo.yml config --quiet
 
@@ -105,6 +105,10 @@ jobs:
             echo "::error::started without GPU"
             exit 1
           fi
+      - name: the README demo plays, and survives losing its camera
+        run: |
+          docker tag "$ENGINE_IMAGE" broadcast-multiencoder:engine
+          tests/e2e/demo.sh
       - name: E2E of the production image itself (OpenH264)
         run: |
           mkdir -p /tmp/e2e
