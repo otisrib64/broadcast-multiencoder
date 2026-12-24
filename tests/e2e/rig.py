@@ -38,7 +38,7 @@ class CheckFailed(AssertionError):
     pass
 
 
-def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int) -> str:
+def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int, calls_sender: bool) -> str:
     scan = "1080i5994" if interlaced else f"{PROGRESSIVE_HEIGHT}p5994"
     height = 1080 if interlaced and not deinterlace else PROGRESSIVE_HEIGHT
     fps, gop = ("30000/1001", 30) if interlaced and not deinterlace else ("60000/1001", 60)
@@ -50,8 +50,8 @@ config_version: 1
 program: {{ id: pgm1, name: E2E }}
 input:
   type: srt
-  mode: listener
-  port_env: IN_PORT
+  {"mode: caller" if calls_sender else "mode: listener"}
+  {"url_env: IN_URL" if calls_sender else "port_env: IN_PORT"}
   passphrase_env: IN_PASS
   latency_ms: 200
   video: {{ format: {scan}, field_order: tff, color: bt709-limited }}
@@ -120,6 +120,26 @@ def rollover_feed() -> Path:
     return path
 
 
+# Y, U, V as decoded, before anyone interprets them.
+FULL_RANGE_COLOR: Final[tuple[int, int, int]] = (200, 100, 160)
+
+
+def full_range_feed() -> Path:
+    """One flat color, sent as full range the way a badly set up OBS does."""
+    path = feed(interlaced=False).with_name("feed-full-range.ts")
+    if not path.exists():
+        luma, blue, red = FULL_RANGE_COLOR
+        partial = path.with_suffix(".partial")
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+             f"color=c=gray:s=1280x720:r=60000/1001,format=yuv420p,geq=lum={luma}:cb={blue}:cr={red},"
+             "setparams=range=pc:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+             "-f", "lavfi", "-i", "sine=r=48000", "-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0",
+             "-g", "60", "-c:a", "aac", "-f", "mpegts", str(partial)], check=True, timeout=60)
+        partial.rename(path)
+    return path
+
+
 def cpu_times() -> tuple[int, int]:
     """Total and idle jiffies of the whole machine."""
     fields = [int(value) for value in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
@@ -129,7 +149,8 @@ def cpu_times() -> tuple[int, int]:
 class Rig:
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
-                 network: Sequence[str] = (), has_rollover: bool = False) -> None:
+                 network: Sequence[str] = (), has_rollover: bool = False,
+                 calls_sender: bool = False, is_output_listener: bool = False) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in self.dir.rglob("*.*"):
@@ -141,10 +162,12 @@ class Rig:
         self.sender_port, self.output_port = (port + 4, port + 5) if network else (self.in_port, self.srt_port)
         self.network = network
         self.has_rollover = has_rollover
+        self.calls_sender = calls_sender
+        self.is_output_listener = is_output_listener
         self.interlaced = interlaced
         self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
-        self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms))
+        self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms, calls_sender))
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
         self.cpu_at_start = cpu_times()
@@ -171,9 +194,11 @@ class Rig:
             self._spawn(name, [sys.executable, "tests/e2e/bad_network.py", str(listen), str(target), *self.network])
 
     def start_engine(self, *options: str) -> None:
+        output = f"srt://:{self.srt_port}?latency=120" if self.is_output_listener else (
+            f"srt://127.0.0.1:{self.output_port}?mode=caller&latency=120")
         env = {
-            "IN_PORT": str(self.in_port), "IN_PASS": PASSPHRASE,
-            "SRT_URL": f"srt://127.0.0.1:{self.output_port}?mode=caller&latency=120",
+            "IN_PORT": str(self.in_port), "IN_PASS": PASSPHRASE, "IN_URL": f"srt://127.0.0.1:{self.in_port}?mode=caller",
+            "SRT_URL": output,
             "SRT_PASS": PASSPHRASE,
             "RTMP_URL": f"rtmp://127.0.0.1:{self.rtmp_port}/live", "RTMP_KEY": STREAM_KEY,
             "BME_API_TOKEN": TOKEN,
@@ -185,7 +210,7 @@ class Rig:
     def start_srt_receiver(self, capture: str = "srt.ts") -> Path:
         path = self.dir / capture
         self._spawn("srt_receiver", [
-            "gst-launch-1.0", "-q", "srtsrc", f"uri=srt://127.0.0.1:{self.srt_port}?mode=listener",
+            "gst-launch-1.0", "-q", "srtsrc", f"uri=srt://127.0.0.1:{self.srt_port}?mode={'caller' if self.is_output_listener else 'listener'}",
             f"passphrase={PASSPHRASE}", "latency=120", "!", "filesink", f"location={path}", "buffer-mode=unbuffered",
         ])
         return path
@@ -212,10 +237,15 @@ paths:
     def rtmp_recordings(self) -> list[Path]:
         return sorted(self.dir.glob("rtmp/**/*.ts"))
 
-    def start_sender(self, seconds: float) -> None:
-        destination = f"srt://127.0.0.1:{self.sender_port}?mode=caller&passphrase={PASSPHRASE}"
-        self._spawn("sender", [
-            sys.executable, "tests/e2e/replay.py", destination, str(rollover_feed() if self.has_rollover else feed(self.interlaced)), str(seconds)])
+    def _input_uri(self) -> str:
+        return f"srt://127.0.0.1:{self.sender_port}?mode={'listener' if self.calls_sender else 'caller'}&passphrase={PASSPHRASE}"
+
+    def start_sender(self, seconds: float, source: Path | None = None) -> None:
+        recorded = source or (rollover_feed() if self.has_rollover else feed(self.interlaced))
+        self._spawn("sender", [sys.executable, "tests/e2e/replay.py", self._input_uri(), str(recorded), str(seconds)])
+
+    def start_silent_client(self) -> None:
+        self._spawn("silent_client", [sys.executable, "tests/e2e/silent_client.py", self._input_uri()])
 
     def start_growing_sender(self, seconds: float) -> None:
         destination = f"srt://127.0.0.1:{self.sender_port}?mode=caller&passphrase={PASSPHRASE}"
