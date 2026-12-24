@@ -161,6 +161,11 @@ paths:
             "--height", str(1080 if self.interlaced else PROGRESSIVE_HEIGHT),
         ])
 
+    def start_growing_sender(self, seconds: float) -> None:
+        destination = f"srt://127.0.0.1:{self.in_port}?mode=caller&passphrase={PASSPHRASE}"
+        self._spawn("sender", [
+            sys.executable, "tests/e2e/growing_sender.py", destination, str(PROGRESSIVE_HEIGHT), str(seconds)])
+
     def signal(self, name: str, signum: int) -> None:
         self.processes[name].send_signal(signum)
 

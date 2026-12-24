@@ -177,6 +177,21 @@ def baseline(rig: Rig, report: Report) -> None:
         check_channels(report, "RTMP mix", live, expected_mix())
 
 
+def growing_input(rig: Rig, report: Report) -> None:
+    """The sender announces its audio tracks one by one; the connection must survive that."""
+    capture = on_air(rig)
+    rig.start_growing_sender(12)
+    live_after = rig.wait_live(20)
+    report.check("on air within 5 s", live_after < 5, f"{live_after:.2f} s")
+    time.sleep(7)
+    ended = rig.events("ingest_session_ended")
+    report.check("one input session", not ended, "; ".join(event["reason"] for event in ended))
+    finish(report, rig)
+    check_continuous(report, "SRT", capture)
+    _, stopped_at = live_spans(report, "SRT", capture)[-1]
+    check_channels(report, "SRT with every track", cut(capture, stopped_at - 3.5, 3, "grown.ts"), expected_tracks(4))
+
+
 def input_loss(rig: Rig, report: Report) -> None:
     """Kills the contribution encoder mid-stream; a new one arrives with a new timeline."""
     capture = on_air(rig)
@@ -282,6 +297,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available: dict[str, Scenario] = {
         "baseline_progressive": (baseline, {"bframes": bframes}),
         "input_loss": (input_loss, {"bframes": bframes}),
+        "growing_input": (growing_input, {}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
     }

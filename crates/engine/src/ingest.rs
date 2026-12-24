@@ -36,6 +36,8 @@ const NO_BYTES_TIMEOUT_MS: i64 = 2_000;
 const LOST_AFTER_MS: u64 = 500;
 /// A listener must reopen its port quickly so the sender's next attempt lands.
 const LISTENER_RETRY: Duration = Duration::from_millis(200);
+/// After repeated failures. Longer would only keep a sender that recovered off the air.
+const LISTENER_RETRY_SLOW: Duration = Duration::from_secs(1);
 const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
 const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 
@@ -157,10 +159,13 @@ impl Ingest {
             let had_video = started.elapsed() > Duration::from_secs(5)
                 && self.monitor.last_frame_ms().is_some();
             attempt = if had_video { 1 } else { attempt + 1 };
-            let wait = if self.endpoint.is_srt_listener() && attempt <= 3 {
-                LISTENER_RETRY
-            } else {
-                Duration::from_millis(next_backoff_ms(ReconnectPolicy::default(), attempt, 0.5))
+            let wait = match (self.endpoint.is_srt_listener(), attempt) {
+                (true, ..=3) => LISTENER_RETRY,
+                (true, _) => LISTENER_RETRY_SLOW,
+                (false, _) => {
+                    let policy = ReconnectPolicy::default();
+                    Duration::from_millis(next_backoff_ms(policy, attempt, 0.5))
+                }
             };
             log_event(
                 Level::Warn,
@@ -248,7 +253,7 @@ impl Ingest {
         Ok(pipeline)
     }
 
-    /// Tracks declared audio PIDs ahead of the demuxer; a changed map restarts the session.
+    /// Tracks declared audio PIDs ahead of the demuxer. Senders may announce them one by one.
     fn watch_program_map(
         self: &Arc<Self>,
         source: &gst::Element,
@@ -256,7 +261,6 @@ impl Ingest {
     ) -> Result<()> {
         let monitor = self.monitor.clone();
         let reader = Mutex::new(ProgramMapReader::default());
-        let weak_source = source.downgrade();
         let pad = source.static_pad("src").context("srtsrc src pad")?;
         let ended_source = source.downgrade();
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
@@ -270,14 +274,8 @@ impl Ingest {
         pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             monitor.mark(&monitor.last_bytes_ms);
             let map = info.buffer().and_then(|b| b.map_readable().ok());
-            let Some(pids) = map.and_then(|m| lock(&reader).push(m.as_slice())) else {
-                return gst::PadProbeReturn::Ok;
-            };
-            let mut known = lock(&audio_pids);
-            let has_changed = !known.is_empty() && *known != pids;
-            *known = pids;
-            if let (true, Some(source)) = (has_changed, weak_source.upgrade()) {
-                gst::element_error!(source, gst::StreamError::Demux, ["audio PIDs changed"]);
+            if let Some(pids) = map.and_then(|m| lock(&reader).push(m.as_slice())) {
+                *lock(&audio_pids) = pids;
             }
             gst::PadProbeReturn::Ok
         });
@@ -288,7 +286,7 @@ impl Ingest {
         self: &Arc<Self>,
         pipeline: &gst::Pipeline,
         pad: &gst::Pad,
-        audio_pids: &Mutex<Vec<u16>>,
+        audio_pids: &Arc<Mutex<Vec<u16>>>,
     ) -> Result<()> {
         let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
         let structure = caps.structure(0).context("demuxed pad without caps")?;
@@ -401,15 +399,8 @@ impl Ingest {
         pad: &gst::Pad,
         pid: u16,
         decode: &str,
-        audio_pids: &Mutex<Vec<u16>>,
+        audio_pids: &Arc<Mutex<Vec<u16>>>,
     ) -> Result<()> {
-        let track = lock(audio_pids).iter().position(|&known| known == pid);
-        let routes = track
-            .and_then(|t| self.routes.get(t))
-            .filter(|r| !r.is_empty());
-        let (Some(track), Some(routes)) = (track, routes.cloned()) else {
-            return link_branch(pipeline, pad, "fakesink sync=false async=false").map(drop);
-        };
         let branch = link_branch(
             pipeline,
             pad,
@@ -421,7 +412,8 @@ impl Ingest {
             ),
         )?;
         let ingest = self.clone();
-        let servo: Mutex<Option<ClockServo>> = Mutex::new(None);
+        let audio_pids = audio_pids.clone();
+        let mut playing: Option<(usize, ClockServo)> = None;
         on_sample(&branch, move |sample| {
             let channels = sample
                 .caps()
@@ -430,13 +422,17 @@ impl Ingest {
             let (Some(buffer), Some(channels)) = (sample.buffer(), channels) else {
                 return;
             };
+            // Looked up every time: a new PID may move this one to another track.
+            let track = lock(&audio_pids).iter().position(|&known| known == pid);
+            let Some((track, routes)) = track.and_then(|t| Some((t, ingest.routes.get(t)?))) else {
+                return;
+            };
             let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
             if let (Some(at), Some(samples)) = (stamp, read_f32(buffer)) {
-                let mut servo = lock(&servo);
-                let servo = servo.get_or_insert_with(|| ClockServo::new(channels));
+                playing = playing.take().filter(|(current, _)| *current == track);
+                let (_, servo) = playing.get_or_insert_with(|| (track, ClockServo::new(channels)));
                 let mut block = servo.push(&samples, at);
-                block.samples =
-                    route_to_bus(&block.samples, channels, &routes, ingest.bus_channels);
+                block.samples = route_to_bus(&block.samples, channels, routes, ingest.bus_channels);
                 ingest.feed.push_audio(track, block);
             }
         })
