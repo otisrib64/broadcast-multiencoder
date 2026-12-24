@@ -4,14 +4,13 @@
 //! supervisor thread connects, proves liveness from sink statistics, detects
 //! stalls, and reconnects with capped exponential backoff.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use bme_core::config::next_backoff_ms;
 use bme_core::{
     DestinationAction, DestinationProtocol, DestinationState, DestinationStatus, ReconnectPolicy,
 };
@@ -150,6 +149,24 @@ impl UnitConsumer for Inlet {
     }
 }
 
+/// What the supervisor thread watches while a session runs.
+struct Monitored<'a> {
+    pipeline: &'a gst::Pipeline,
+    sink: &'a gst::Element,
+    sources: &'a [gst_app::AppSrc],
+    receivers: Option<Arc<AtomicI64>>,
+    /// Held back until a receiver connects to our listener.
+    waiting: Option<Session>,
+}
+
+impl Monitored<'_> {
+    /// The muxer waits for the emptiest stream, so with one of them dry nothing can be sent. That
+    /// is our own delay line filling up, not a peer that stopped reading.
+    fn is_starved(&self) -> bool {
+        self.sources.iter().any(|s| s.current_level_buffers() == 0)
+    }
+}
+
 enum SessionEnd {
     Failed(String),
     Command(DestinationCommand),
@@ -266,13 +283,14 @@ impl Destination {
     /// Waits before the next attempt; an operator command interrupts the wait.
     fn back_off(&self, attempt: u32, reason: &str) -> Option<DestinationCommand> {
         self.inlet.failures.fetch_add(1, Ordering::Relaxed);
-        let wait_ms = next_backoff_ms(self.spec.reconnect, attempt, jitter_unit());
+        let endpoint = &self.spec.endpoint;
+        let wait = endpoint.retry_wait(self.spec.reconnect, attempt, jitter_unit());
         self.inlet.set_state(DestinationState::Reconnecting {
             attempt,
-            next_retry_ms: wait_ms,
-            last_error_redacted: self.spec.endpoint.redactor.apply(reason),
+            next_retry_ms: wait.as_millis() as u64,
+            last_error_redacted: endpoint.redactor.apply(reason),
         });
-        match self.commands.recv_timeout(Duration::from_millis(wait_ms)) {
+        match self.commands.recv_timeout(wait) {
             Ok(command) => Some(command),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(DestinationCommand::Shutdown),
@@ -285,11 +303,24 @@ impl Destination {
             .chain(&session.audio)
             .cloned()
             .collect();
-        *lock(&self.inlet.session) = Some(session);
+        let receivers = self.watch_receivers(&sink);
+        let mut waiting = Some(session);
+        if receivers.is_none() {
+            self.open_inlet(&mut waiting);
+        }
         let started = pipeline.set_state(gst::State::Playing);
         (self.request_keyframe)();
         let end = match started {
-            Ok(_) => self.monitor(&pipeline, &sink, healthy),
+            Ok(_) => {
+                let mut session = Monitored {
+                    pipeline: &pipeline,
+                    sink: &sink,
+                    sources: &sources,
+                    receivers,
+                    waiting,
+                };
+                self.monitor(&mut session, healthy)
+            }
             Err(_) => SessionEnd::Failed(
                 self.pop_error(&pipeline, gst::ClockTime::ZERO)
                     .unwrap_or_else(|| "pipeline rejected PLAYING".into()),
@@ -306,6 +337,28 @@ impl Destination {
         Ok(end)
     }
 
+    fn open_inlet(&self, waiting: &mut Option<Session>) {
+        if let Some(session) = waiting.take() {
+            *lock(&self.inlet.session) = Some(session);
+        }
+    }
+
+    /// Counts the receivers connected to a listener; `None` when we are the one calling.
+    fn watch_receivers(&self, sink: &gst::Element) -> Option<Arc<AtomicI64>> {
+        if !self.spec.endpoint.is_srt_listener() {
+            return None;
+        }
+        let receivers = Arc::new(AtomicI64::new(0));
+        for (signal, change) in [("caller-added", 1), ("caller-removed", -1)] {
+            let receivers = receivers.clone();
+            sink.connect(signal, false, move |_| {
+                receivers.fetch_add(change, Ordering::Relaxed);
+                None
+            });
+        }
+        Some(receivers)
+    }
+
     fn pop_error(&self, pipeline: &gst::Pipeline, timeout: gst::ClockTime) -> Option<String> {
         let kinds = [gst::MessageType::Error, gst::MessageType::Eos];
         let message = pipeline.bus()?.timed_pop_filtered(timeout, &kinds)?;
@@ -315,12 +368,7 @@ impl Destination {
         })
     }
 
-    fn monitor(
-        &self,
-        pipeline: &gst::Pipeline,
-        sink: &gst::Element,
-        healthy: &mut bool,
-    ) -> SessionEnd {
+    fn monitor(&self, session: &mut Monitored, healthy: &mut bool) -> SessionEnd {
         let started = Instant::now();
         let mut streaming_since: Option<Instant> = None;
         let mut last_bytes = 0;
@@ -331,14 +379,26 @@ impl Destination {
                 Ok(DestinationCommand::Action(DestinationAction::Start)) | Err(_) => {}
                 Ok(command) => return SessionEnd::Command(command),
             }
-            if let Some(reason) = self.pop_error(pipeline, POLL) {
+            if let Some(reason) = self.pop_error(session.pipeline, POLL) {
                 return SessionEnd::Failed(reason);
             }
-            let progress = sink_progress(sink, self.spec.protocol);
+            if let Some(receivers) = &session.receivers {
+                let has_receiver = receivers.load(Ordering::Relaxed) > 0;
+                match (has_receiver, session.waiting.is_some()) {
+                    // Not before: media queued for nobody would reach the first receiver stale.
+                    (true, true) => {
+                        self.open_inlet(&mut session.waiting);
+                        (self.request_keyframe)();
+                    }
+                    (false, false) => return SessionEnd::Failed("receiver disconnected".into()),
+                    _ => {}
+                }
+            }
+            let progress = sink_progress(session.sink, self.spec.protocol);
             self.inlet
                 .bytes_this_session
                 .store(progress.bytes_sent, Ordering::Relaxed);
-            if progress.bytes_sent > last_bytes {
+            if progress.bytes_sent > last_bytes || session.is_starved() {
                 last_bytes = progress.bytes_sent;
                 last_progress = Instant::now();
             }

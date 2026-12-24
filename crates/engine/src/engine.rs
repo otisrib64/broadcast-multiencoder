@@ -31,6 +31,7 @@ const ENCODER_START_GRACE_MS: u64 = 15_000;
 
 pub struct Engine {
     program_id: String,
+    bus_channels: u16,
     clock: ProgramClock,
     program: Arc<ProgramPipeline>,
     contingency: Mutex<Contingency>,
@@ -111,6 +112,7 @@ impl Engine {
 
         let engine = Arc::new(Self {
             program_id: cfg.program.id.clone(),
+            bus_channels: cfg.declared_channel_count(),
             clock,
             program,
             contingency: Mutex::new(Contingency::new(&cfg.contingency)),
@@ -213,6 +215,12 @@ impl Engine {
             }
             EngineCommand::SetGain { update } => {
                 update.validate()?;
+                if update.input_channel > self.bus_channels {
+                    return Err(CoreError::InvalidChannelNumber {
+                        channel: update.input_channel,
+                        max: self.bus_channels,
+                    });
+                }
                 if !self.program.apply_gain(&update) {
                     return Err(CoreError::invalid_field(
                         "destination_id/track",

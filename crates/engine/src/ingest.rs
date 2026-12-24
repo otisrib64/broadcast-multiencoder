@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bme_core::config::{next_backoff_ms, AudioMapEntry};
+use bme_core::config::AudioMapEntry;
 use bme_core::{IngestHealth, ProgramConfig, ReconnectPolicy};
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -34,10 +34,14 @@ const NO_VIDEO_TIMEOUT_MS: i64 = 8_000;
 const NO_BYTES_TIMEOUT_MS: i64 = 2_000;
 /// Input considered lost for health reporting.
 const LOST_AFTER_MS: u64 = 500;
-/// A listener must reopen its port quickly so the sender's next attempt lands.
-const LISTENER_RETRY: Duration = Duration::from_millis(200);
-/// After repeated failures. Longer would only keep a sender that recovered off the air.
-const LISTENER_RETRY_SLOW: Duration = Duration::from_secs(1);
+/// A connected client that never sent anything: it holds the only place of a listener.
+const FIRST_BYTES_TIMEOUT_MS: i64 = 5_000;
+/// The slate is on air meanwhile, so a longer wait would only prolong the outage.
+const CALLER_RETRY: ReconnectPolicy = ReconnectPolicy {
+    initial_backoff_ms: 500,
+    max_backoff_ms: 2_000,
+};
+const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
 const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
 const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 
@@ -46,6 +50,7 @@ pub struct IngestMonitor {
     clock: ProgramClock,
     last_frame_ms: AtomicI64,
     last_bytes_ms: AtomicI64,
+    client_since_ms: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
 }
@@ -56,6 +61,7 @@ impl IngestMonitor {
             clock,
             last_frame_ms: AtomicI64::new(NEVER),
             last_bytes_ms: AtomicI64::new(NEVER),
+            client_since_ms: AtomicI64::new(NEVER),
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
         }
@@ -160,26 +166,23 @@ impl Ingest {
             let had_video = started.elapsed() > Duration::from_secs(5)
                 && self.monitor.last_frame_ms().is_some();
             attempt = if had_video { 1 } else { attempt + 1 };
-            let wait = match (self.endpoint.is_srt_listener(), attempt) {
-                (true, ..=3) => LISTENER_RETRY,
-                (true, _) => LISTENER_RETRY_SLOW,
-                (false, _) => {
-                    let policy = ReconnectPolicy::default();
-                    Duration::from_millis(next_backoff_ms(policy, attempt, 0.5))
-                }
-            };
+            let wait = self.endpoint.retry_wait(CALLER_RETRY, attempt, 0.5);
             log_event(
                 Level::Warn,
                 "ingest_session_ended",
                 json!({ "session": session, "reason": reason, "retry_ms": wait.as_millis() as u64 }),
             );
-            thread::sleep(wait);
+            let retry_at = Instant::now() + wait;
+            while Instant::now() < retry_at && !shutdown.load(Ordering::Relaxed) {
+                thread::sleep(SHUTDOWN_POLL.min(wait));
+            }
         }
     }
 
     /// Runs one connection to its end. `Ok` means shutdown was requested.
     fn run_session(self: &Arc<Self>, shutdown: &AtomicBool) -> Result<()> {
         self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
+        self.monitor.client_since_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.set_degraded(None);
         let pipeline = self.build_session()?;
         let _teardown = NullOnDrop(pipeline.clone());
@@ -200,10 +203,14 @@ impl Ingest {
                 }
             }
             let last_bytes = self.monitor.last_bytes_ms.load(Ordering::Relaxed);
+            let now = self.clock.now_ms() as i64;
             if last_bytes == NEVER {
+                let client_since = self.monitor.client_since_ms.load(Ordering::Relaxed);
+                if client_since != NEVER && now - client_since > FIRST_BYTES_TIMEOUT_MS {
+                    bail!("client connected but sent nothing for {FIRST_BYTES_TIMEOUT_MS} ms");
+                }
                 continue;
             }
-            let now = self.clock.now_ms() as i64;
             if now - last_bytes > NO_BYTES_TIMEOUT_MS {
                 bail!("sender silent for {NO_BYTES_TIMEOUT_MS} ms");
             }
@@ -230,6 +237,11 @@ impl Ingest {
         let demux = gst::ElementFactory::make("tsdemux")
             .build()
             .context("create tsdemux")?;
+        let monitor = self.monitor.clone();
+        source.connect("caller-added", false, move |_| {
+            monitor.mark(&monitor.client_since_ms);
+            None
+        });
         pipeline.add_many([&source, &demux])?;
         source.link(&demux)?;
 
@@ -344,14 +356,18 @@ impl Ingest {
             pad,
             &format!(
                 "queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 \
-                 ! {parser} ! {decoder} ! {deinterlace} videoconvert ! videoscale \
-                 ! video/x-raw,format={},width={},height={},pixel-aspect-ratio=1/1 \
-                 ! appsink name=out sync=false async=false",
-                raster.get::<&str>("format")?,
-                raster.get::<i32>("width")?,
-                raster.get::<i32>("height")?,
+                 ! {parser} ! {decoder} ! {deinterlace} videoconvert name=convert ! videoscale \
+                 ! capsfilter name=canvas ! videobalance name=range \
+                 ! appsink name=out sync=false async=false"
             ),
         )?;
+        let canvas = gst::Caps::builder("video/x-raw")
+            .field("format", raster.get::<&str>("format")?)
+            .field("width", raster.get::<i32>("width")?)
+            .field("height", raster.get::<i32>("height")?)
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+        normalize_color(&branch, canvas)?;
         let ingest = self.clone();
         let mut checked_caps: Option<gst::Caps> = None;
         on_sample(&branch, move |sample| {
@@ -448,6 +464,44 @@ fn release_freed_memory() {
     unsafe {
         libc::malloc_trim(0);
     }
+}
+
+/// Brings any input to BT.709 limited range, which is what every encoder is told it gets.
+///
+/// `videoconvert` translates the matrix, but GStreamer 1.28 relabels full range as limited without
+/// touching a pixel. So the range stays as it came, and `videobalance` scales it afterwards.
+fn normalize_color(branch: &gst::Bin, canvas: gst::Caps) -> Result<()> {
+    let element = |name: &str| branch.by_name(name).with_context(|| format!("find {name}"));
+    let (canvas_filter, range) = (element("canvas")?, element("range")?);
+    let input = element("convert")?
+        .static_pad("sink")
+        .context("converter sink pad")?;
+    let apply = move |is_full_range: bool| {
+        let colorimetry = if is_full_range { "1:3:5:1" } else { "bt709" };
+        let mut caps = canvas.clone();
+        caps.make_mut().set("colorimetry", colorimetry);
+        canvas_filter.set_property("caps", caps);
+        let (contrast, brightness, saturation) = if is_full_range {
+            // The element computes 16 + (Y - 16) * contrast + 255 * brightness.
+            let contrast = 219.0 / 255.0;
+            (contrast, 16.0 * contrast / 255.0, 224.0 / 255.0)
+        } else {
+            (1.0, 0.0, 1.0)
+        };
+        range.set_property("contrast", contrast);
+        range.set_property("brightness", brightness);
+        range.set_property("saturation", saturation);
+    };
+    apply(false);
+    input.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::EventView::Caps(event)) = info.event().map(|event| event.view()) {
+            if let Ok(video) = gst_video::VideoInfo::from_caps(event.caps()) {
+                apply(video.colorimetry().range() == gst_video::VideoColorRange::Range0_255);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
 }
 
 struct NullOnDrop(gst::Pipeline);

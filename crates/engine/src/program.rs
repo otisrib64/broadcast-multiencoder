@@ -667,6 +667,7 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         "tsdemux",
         "aacparse",
         "avdec_aac",
+        "videobalance",
         "compositor",
         "audiomixer",
         "avenc_aac",
