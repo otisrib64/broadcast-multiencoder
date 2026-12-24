@@ -24,8 +24,8 @@ from transport import analyze_timeline, analyze_transport
 BASE_PORT: Final[int] = 21000
 PORTS_PER_SCENARIO: Final[int] = 10
 FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
-# About 40 ms of round trip, inside the 200 ms (input) and 120 ms (output) SRT windows.
-BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "10", "--jitter", "10", "--cut-every", "5", "--cut", "30")
+# At most 30 ms of round trip: SRT needs a window of 4 round trips, and the output has 120 ms.
+BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
 MUXRATE_KBPS: Final[int] = 8000
