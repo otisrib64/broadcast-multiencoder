@@ -156,6 +156,7 @@ impl Ingest {
                 Ok(()) => return,
                 Err(err) => self.endpoint.redactor.apply(&format!("{err:#}")),
             };
+            release_freed_memory();
             let had_video = started.elapsed() > Duration::from_secs(5)
                 && self.monitor.last_frame_ms().is_some();
             attempt = if had_video { 1 } else { attempt + 1 };
@@ -436,6 +437,16 @@ impl Ingest {
                 ingest.feed.push_audio(track, block);
             }
         })
+    }
+}
+
+/// glibc keeps the memory of a closed session's frames. Reconnections spread over a long event
+/// would make the process grow (120 MB after 24 of them in 8 h).
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` is thread-safe and only returns pages that are already free.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
