@@ -62,14 +62,16 @@ flowchart LR
 | Failure | Reaction |
 |---|---|
 | Sender lost or silent | Slate after `failover_confirm_ms`; the listener is free again after 2 s of silence |
+| Client connected without sending anything | Dropped after 5 s, so that the real sender can enter |
 | Connected without decodable video | Session closed after 8 s |
 | Destination refused, dropped, or frozen | Only its pipeline is rebuilt, with backoff |
 | Destination slower than the stream | Whole GOP tails dropped and counted; the others are unaffected |
+| Nobody reads the log | Lines are dropped and counted (`log_lines_dropped`); the program goes on |
 | Encoder stops producing | Process exits with an error; the container restarts it |
 | `SIGTERM` | Destinations close cleanly and all threads end within 5 s |
 
 ## Security
 
-- The engine and control APIs require a bearer token (`BME_API_TOKEN`, at least 16 characters) on any non-loopback address. Only `/healthz` is open.
+- The engine and control APIs require a bearer token (`BME_API_TOKEN`, at least 16 characters) on any non-loopback address. Only `/healthz` is open. Without a token, on loopback, requests from web pages are refused.
 - Keys and passphrases come from the environment and are redacted from logs and errors.
 - Containers run as an unprivileged user, read-only, without capabilities, each with only its own program's secrets.

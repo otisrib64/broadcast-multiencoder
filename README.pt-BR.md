@@ -139,7 +139,7 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 | Cenas, overlays, captura de tela | **Sim** | Não: ele entra depois do seu switcher ou do OBS |
 | Roda sem monitor, um container por programa | Precisa de sessão gráfica | **Sim** |
 | Áudio | 6 mixes, até 7.1 | **Até 64 canais discretos, um mix por destino** |
-| Entrada | Quase tudo | Só SRT. SDI é um dos [próximos passos](docs/roadmap.md) |
+| Entrada | Quase tudo | Só SRT. SDI está nos [planos](docs/roadmap.md) |
 | Controle | Janela própria, WebSocket | HTTP, WebSocket e Prometheus. Ainda sem tela |
 | Maturidade | **Anos no ar** | Pré-lançamento |
 

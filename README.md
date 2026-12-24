@@ -139,7 +139,7 @@ CI repeats the failure tests on every change, against the production image itsel
 | Scenes, overlays, screen capture | **Yes** | No: it comes after your switcher or OBS |
 | Runs without a screen, one container per program | Needs a graphics session | **Yes** |
 | Audio | 6 mixes, up to 7.1 | **Up to 64 discrete channels, one mix per destination** |
-| Input | Almost anything | SRT only. SDI is [next](docs/roadmap.md) |
+| Input | Almost anything | SRT only. SDI is [planned](docs/roadmap.md) |
 | Control | Its own window, WebSocket | HTTP, WebSocket, Prometheus. No screen yet |
 | Maturity | **Years on air** | Pre-release |
 

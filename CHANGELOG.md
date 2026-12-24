@@ -7,6 +7,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Security
 - **The production image contained GPL code.** Ubuntu's `libavcodec` is built with `--enable-gpl` and loaded x264, x265, and xvid into the engine process; the old gate checked only plugin and package names. The image is now built from an allowlist with an LGPL FFmpeg. **The published `v0.1.0` image has the same problem and must not be redistributed.**
 - Engine and control APIs require `BME_API_TOKEN` beyond loopback. Each container receives only its own program's secrets.
+- Without a token, the APIs now refuse web pages. Any site open in a browser on the same machine could send `stop` to a program.
+- Keys written inside the URL, instead of in `key_env`, are also removed from errors that quote them alone.
 
 ### Added
 - `bme-engine run`: live SRT ingest, slate, 8–64 channel matrix, A/V delay, and isolated SRT/RTMP destinations ([ADR 0002](docs/adr/0002-live-engine-architecture.md)).
@@ -21,6 +23,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - `measure_sync.py` decoded audio and video on different time origins; A/V sync results from before this fix are not reliable.
 - Memory no longer grows with each input reconnection (it was 120 MB after 24 of them).
 - A sender that announces its audio tracks gradually no longer loses the connection, nor waits 8 s to reconnect.
+- A delay above 5 s no longer takes every destination off the air while it fills up.
+- An SRT client that connects and sends nothing no longer keeps the real sender out: it is dropped after 5 s.
+- An SRT destination in `listener` mode delivers the present to its receiver. It used to start with 2 s of old video, then a gap as long as the wait. It also reopens at once when the receiver leaves.
+- An input in `caller` mode calls again within 2 s, instead of up to 30 s, and no longer delays the shutdown.
+- Full-range input leaves as limited range. It used to be relabeled only, with wrong contrast.
+- A stuck log reader no longer freezes the engine: lines are dropped and counted.
+- Gain changes too small for their ramp now reach their target, and a gain on a channel the program does not have is refused.
+- Configuration limits for `latency_ms`, `audio_map`, and `bitrate_kbps`; larger values used to overflow.
 
 ### Changed
 - **License: `GPL-2.0-or-later`**, replacing `Apache-2.0 OR MIT`. The production image still carries no GPL codec. See `CONTRIBUTING.md` to take part.
