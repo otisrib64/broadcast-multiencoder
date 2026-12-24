@@ -25,6 +25,14 @@ fn candidates(encoder: VideoEncoder, codec: VideoCodec) -> &'static [&'static st
     }
 }
 
+/// Left to choose, NVENC settles for constrained baseline or main, which look worse at the same rate.
+pub fn required_profile(profile: &VideoProfile) -> Option<&'static str> {
+    match (profile.encoder, profile.codec) {
+        (VideoEncoder::Nvenc, VideoCodec::H264) => Some("high"),
+        _ => None,
+    }
+}
+
 pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static str> {
     let names = candidates(encoder, codec);
     names

@@ -2,7 +2,7 @@
 
 Legend: **[P]** proven in this repo · **[E]** expected (from vendor documentation) · **[O]** open (unverified on real hardware)
 
-**Status warning:** Nothing in this document has been executed on physical GPU or SDI hardware yet. Every hardware capability listed below as `[E]` comes from official NVIDIA / Blackmagic documentation and **must be verified empirically** on the Proxmox Ubuntu Server 26.04 LTS VM via `bench/host_preflight.sh` and `bench/e1..e4`.
+**Status (2026-12-24):** NVENC was executed on an RTX 4070 Ti; rows marked `[P]` come from that ([audit](../audit-2026-12.md#gpu)). Blackwell and DeckLink are still untested.
 
 ---
 
@@ -23,10 +23,10 @@ Legend: **[P]** proven in this repo · **[E]** expected (from vendor documentati
 | Capability | Ada Lovelace (RTX 4070 Ti 12 GB) | Blackwell (Video Codec SDK ≥ 13.0) | Impact on `broadcast-multiencoder` |
 |---|---|---|---|
 | **NVENC Generation** | 8th Gen (**dual physical NVENC units** on RTX 4070 Ti) `[E]` | 9th Gen (1–3+ NVENC units depending on SKU) `[E]` | Dual NVENC on RTX 4070 Ti gives strong 1080p CBR throughput headroom for 4+ sessions `[E]` |
-| **VRAM** | 12 GB GDDR6X `[E]` | SKU-dependent (12–96 GB) `[E]` | Must measure VRAM/session under 4× and 8× runs via `bench/e1_nvenc_sessions.sh` `[O]` |
+| **VRAM** | 12 GB GDDR6X `[E]` | SKU-dependent (12–96 GB) `[E]` | 1.9 GB for 4 engines, 3.7 GB for 8 `[P]` |
 | **Native 4:2:2 Encode / Decode** | **NOT supported** in NVENC/NVDEC (4:2:0 & 4:4:4 only) `[E]` | **Native 4:2:2** 8-bit & 10-bit H.264/HEVC encode & decode in SDK 13.0 `[E]` | DeckLink SDI delivers 4:2:2 (`UYVY`/`v210`). Ada requires explicit CUDA 4:2:2→4:2:0 (`yuv420`) conversion before NVENC; Blackwell unlocks native `chroma: yuv422` once GStreamer `nvcodec` support is verified `[O]` |
 | **Native Interlaced (Field) H.264 Encode** | **NOT supported** natively (`NV_ENC_CAPS_SUPPORT_FIELD_ENCODING == 0` since Turing, including Ampere & Ada) `[E]` | Video Codec SDK 13.0 Release Notes announce **H.264 interlaced encoding support** on Blackwell `[E]` | **Critical architectural constraint for 1080i on RTX 4070 Ti** (see Section 3 below); GStreamer `nvcodec` exposure of SDK 13.0 interlaced encoding on Blackwell is **unverified** `[O]` |
-| **Concurrent GeForce NVENC Sessions** | Official NVIDIA baseline: **8 concurrent sessions** (driver ≥ 550.54.14; newer driver/SDK 13.0 reports up to 12) `[E]` | GeForce capped (8–12); RTX PRO / datacenter unrestricted `[E]` | 4 programs × 1 shared video profile = **4 sessions** (comfortably below 8). Confirm empirically with `bench/e1_nvenc_sessions.sh` `[O]` |
+| **Concurrent GeForce NVENC Sessions** | Official NVIDIA baseline: **8 concurrent sessions** (driver ≥ 550.54.14; newer driver/SDK 13.0 reports up to 12) `[E]` | GeForce capped (8–12); RTX PRO / datacenter unrestricted `[E]` | 4 programs × 1 shared video profile = **4 sessions**. 8 concurrent engines ran without a dropped frame `[P]` |
 
 ---
 
@@ -34,10 +34,10 @@ Legend: **[P]** proven in this repo · **[E]** expected (from vendor documentati
 
 The operational requirements call for supporting both **1080i and 1080p without mandatory conversions**, while the Zero-GPL production image prohibits `x264enc`.
 
-This creates a **hard silicon conflict on the RTX 4070 Ti (Ada Lovelace)** that Opus 5.6 must address empirically on the Proxmox VM:
+On the RTX 4070 Ti this is a **hard silicon limit**, confirmed on the card:
 
-1. **Verify empirically first:** Run `./bench/e1_nvenc_sessions.sh --probe-interlaced` on the RTX 4070 Ti to confirm `nvcudah264enc` / `nvh264enc` behavior with `interlace-mode=interleaved` input (`[O]`).
-2. **Expected outcome on Ada Lovelace (`[E]`):** NVENC rejects true field-based interlaced H.264 (`NV_ENC_CAPS_SUPPORT_FIELD_ENCODING == 0`).
+1. **Result `[P]`:** `nvh264enc` accepts `interlace-mode=interleaved` and reports no error, but the output is progressive 29.97 fps with the two fields woven together. FFmpeg refuses the same request: "Interlaced encoding is not supported". An exit code of zero proves nothing here; check the scan type of the output.
+2. **The engine refuses `interlaced: preserve` for 1080i** on every encoder but x264, which exists only in the QA image.
 3. **Engineering options (never silently convert behind the operator's back):**
    - **Option A — Explicit operator-configured deinterlacing on Ada (`interlaced: deinterlace`):** Deinterlace 1080i59.94 → 1080p59.94 on GPU (`cudadeinterlace` or `deinterlace` mode=yadif/greedyl) before NVENC. Preserves full 59.94 motion cadence and runs 100% Zero-GPL on Ada, at the cost of delivering 1080p instead of 1080i.
    - **Option B — Native hardware interlaced H.264 on Blackwell (`interlaced: preserve`):** Validate NVIDIA Video Codec SDK ≥ 13.0 + GStreamer ≥ 1.28 `nvcodec` on real Blackwell hardware. Note: even if NVENCODE SDK 13.0 supports it, check whether upstream GStreamer `gst-plugins-bad` (`nvcodec`) exposes the interlaced field-mode caps and properties yet (`[O]`).
@@ -54,7 +54,7 @@ Running RTX 4070 Ti + DeckLink Duo 2 inside a Proxmox Ubuntu Server 26.04 LTS VM
 - **Host driver binding:** Blacklist `nouveau` and bind GPU PCI IDs to `vfio-pci` on the Proxmox host so the host never grabs the card before the VM boots.
 - **DMA & PCIe link width:** `bench/host_preflight.sh` now prints `pcie.link.gen.current` and `pcie.link.width.current` — verify the VM sees full expected PCIe bandwidth (no accidental Gen1/x1 fallback).
 - **Docker `cgroupfs` (`nvidia-container-toolkit#48`):** Configure Docker inside the VM with `"exec-opts": ["native.cgroupdriver=cgroupfs"]` so `systemctl daemon-reload` during Ubuntu security updates never revokes `/dev/nvidia*` from running program containers.
-- **MSI interrupts & CPU pinning:** Pin vCPUs and verify zero audio/SDI drops under concurrent 4× encode + SRT network load (`bench/e3_soak_failover.sh`).
+- **MSI interrupts & CPU pinning:** Pin vCPUs and verify zero audio/SDI drops under concurrent 4× encode + SRT network load (`tests/e2e/soak.py`).
 
 ---
 

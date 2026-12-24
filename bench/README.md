@@ -1,7 +1,7 @@
-# Qualification Bench (Experiments E1–E4)
+# Hardware Qualification
 
 Reproducible scripts to validate real target hardware before promoting the production engine (`v1.0.0`).
-**None of these GPU/SDI experiments have been executed on real hardware yet** — every claim remains `[O]` open until run on the target Proxmox Linux VM.
+Results on the RTX 4070 Ti: [audit](../docs/audit-2026-12.md#gpu). DeckLink and Blackwell have not been tested.
 
 ## Reference Hardware Target
 
@@ -15,7 +15,7 @@ Reproducible scripts to validate real target hardware before promoting the produ
 
 ## 1. Linux Host Prerequisites
 
-Before running E1–E4, run the read-only preflight audit inside the Ubuntu Server 26.04 VM:
+Before anything else, run the read-only preflight audit inside the Ubuntu Server 26.04 VM:
 
 ```bash
 ./bench/host_preflight.sh
@@ -31,32 +31,21 @@ Required host setup:
    ```
 3. **DeckLink Duo 2 / Quad 2 without `--privileged`:** bind-mount only `/dev/blackmagic/ioN` and `/usr/lib/libDeckLinkAPI.so:ro` per program container.
 
-## 2. The 4 Experiments and PASS / FAIL Criteria
+## 2. Experiments
 
-| Exp. | Script | Objective | Pass Criteria (PASS) |
-| :--- | :--- | :--- | :--- |
-| **E1** | `bench/e1_nvenc_sessions.sh` | Concurrent CBR NVENC sessions (`4×` baseline, `8×` headroom), `% enc` + VRAM MB (`dmon`), plus `--probe-interlaced` check for Ada vs. Blackwell | 100% stable sessions, peak `% enc < 80%`, zero `NV_ENC_ERR_*` / OOM; empirical interlaced probe logged |
-| **E2** | `bench/e2_hdr_color_vui.sh` | Pure headless CUDA path (no EGL/`llvmpipe`) and exact VUI colorimetry (`BT.709 tv` SDR; optional future `BT.2100 HLG/PQ`) | `ffprobe` confirms exact `primaries`/`transfer`/`matrix`, `BME_REQUIRE_GPU=1` green |
-| **E3** | `bench/e3_soak_failover.sh` | DeckLink Duo 2 without `--privileged`, fault isolation, and 24–27 h soak (33-bit PTS rollover) | Zero monotonic FD/RSS growth, `UdpRcvbufErrors == 0`, zero freeze at 26.5 h rollover |
-| **E4** | `bench/e4_obs_vmaf_compare.sh` | CBR visual quality parity vs. OBS reference capture (PSNR/SSIM/VMAF) + distinct video vs. MPEG-TS transport muxrate | Quality within target delta of OBS on identical source; transport CBR matches configured muxrate |
+The first two drive the real engine, so they live with the end-to-end tests. `BME_ENGINE` selects the binary or a wrapper that runs the production image.
 
-## 3. Usage Examples
+| Experiment | Command | Pass |
+|---|---|---|
+| Function on NVENC | `python3 tests/e2e/run.py --encoder nvenc` | Every scenario passes, including the scan type of the output |
+| Density and latency | `python3 tests/e2e/bench.py --encoder nvenc --engines 8` | No dropped frame, no destination failure |
+| Endurance | `python3 tests/e2e/soak.py --encoder nvenc --seconds 97200` | `summary.json` says `passed` |
+| Color signaling (SDR and HLG) | `bench/e2_hdr_color_vui.sh --image ENGINE --qa-image QA` | Primaries, transfer, and matrix as sent |
+| Picture quality at the same bitrate | `bench/e4_picture_quality.sh CLIP.y4m...` | Close to the OBS-like reference |
+
+DeckLink access without `--privileged`:
 
 ```bash
-# 1) Build both images
-docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
-docker build -f docker/Dockerfile.qa -t broadcast-multiencoder:qa .
-
-# 2) E1 — 4x RTX 4070 Ti baseline (then test 8x headroom) + interlace capability probe
-./bench/e1_nvenc_sessions.sh --image broadcast-multiencoder:engine --sessions 4 --codec h264 --bitrate-kbps 6000 --seconds 60
-./bench/e1_nvenc_sessions.sh --image broadcast-multiencoder:engine --probe-interlaced
-
-# 3) E2 — Pure CUDA + BT.709/BT.2100 VUI check
-./bench/e2_hdr_color_vui.sh --image broadcast-multiencoder:engine --qa-image broadcast-multiencoder:qa
-
-# 4) E3 — DeckLink Duo 2 non-privileged probe + soak (300 s smoke or 97200 s = 27 h full)
-./bench/e3_soak_failover.sh --image broadcast-multiencoder:qa --decklink-device /dev/blackmagic/io0 --seconds 300
-
-# 5) E4 — CBR visual quality comparison vs. OBS reference capture
-./bench/e4_obs_vmaf_compare.sh --source /path/to/reference.mkv --obs-ref /path/to/obs_cbr_6m.ts --video-bitrate-kbps 6000 --transport-bitrate-kbps 8000
+docker run --rm --cap-drop=ALL --security-opt no-new-privileges:true --device /dev/blackmagic/io0 \
+  -v /usr/lib/libDeckLinkAPI.so:/usr/lib/libDeckLinkAPI.so:ro broadcast-multiencoder:qa gst-inspect-1.0 decklinkvideosrc
 ```

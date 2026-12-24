@@ -468,12 +468,13 @@ fn build_video_encoder(
     };
     let parse = make(parser)?;
     parse.set_property("config-interval", -1i32);
-    let sink = unit_sink(
-        &gst::Caps::builder(media)
-            .field("stream-format", "byte-stream")
-            .field("alignment", "au")
-            .build(),
-    );
+    let mut units = gst::Caps::builder(media)
+        .field("stream-format", "byte-stream")
+        .field("alignment", "au");
+    if let Some(name) = encoder::required_profile(profile) {
+        units = units.field("profile", name);
+    }
+    let sink = unit_sink(&units.build());
     let chain = [
         queue,
         make("videoconvert")?,

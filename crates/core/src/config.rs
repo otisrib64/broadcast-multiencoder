@@ -567,10 +567,15 @@ impl ProgramConfig {
         if profile.interlaced == InterlacePolicy::Deinterlace {
             return Ok(());
         }
-        if profile.encoder == VideoEncoder::Openh264 {
+        // Measured on an RTX 4070 Ti: the GPU has no field encoding, and GStreamer then weaves both
+        // fields into progressive frames without any error.
+        if profile.encoder != VideoEncoder::X264 {
             return reject(
                 "interlaced",
-                "openh264 cannot encode interlaced video".into(),
+                format!(
+                    "{:?} cannot encode interlaced video: use `deinterlace`",
+                    profile.encoder
+                ),
             );
         }
         let format = &self.input.video.format;
@@ -913,11 +918,36 @@ mod tests {
 
     #[test]
     fn requires_frame_rate_not_field_rate_when_preserving_interlace() {
-        let field_rate = EXAMPLE_YAML.replace("fps: 30000/1001", "fps: 60000/1001");
+        let field_rate = EXAMPLE_YAML
+            .replace("encoder: nvenc", "encoder: x264")
+            .replace("interlaced: deinterlace", "interlaced: preserve");
         assert!(ProgramConfig::from_yaml_str(&field_rate).is_err());
-        let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        let frame_rate = field_rate.replace("fps: 60000/1001", "fps: 30000/1001");
+        let cfg = ProgramConfig::from_yaml_str(&frame_rate).unwrap();
         assert!(cfg.output_interlaced());
         assert_eq!(cfg.program_frame_rate(), FrameRate::new(30_000, 1001));
+    }
+
+    #[test]
+    fn rejects_interlaced_output_on_encoders_without_field_encoding() {
+        let preserved = EXAMPLE_YAML
+            .replace("interlaced: deinterlace", "interlaced: preserve")
+            .replace("fps: 60000/1001", "fps: 30000/1001");
+        for encoder in ["nvenc", "openh264"] {
+            let yaml = preserved.replace("encoder: nvenc", &format!("encoder: {encoder}"));
+            let message = ProgramConfig::from_yaml_str(&yaml).unwrap_err().to_string();
+            assert!(
+                message.contains("cannot encode interlaced"),
+                "{encoder}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn composes_one_frame_per_field_when_deinterlacing() {
+        let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        assert!(!cfg.output_interlaced());
+        assert_eq!(cfg.program_frame_rate(), FrameRate::new(60_000, 1001));
     }
 
     #[test]

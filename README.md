@@ -4,15 +4,16 @@ Free software (`GPL-2.0-or-later`) multichannel broadcast encoder for Linux buil
 
 ## Current status (`v0.2.0-dev`)
 
-Works on CPU, end to end, in CI. **Not yet run on NVENC or DeckLink hardware**, and no 24 h soak has been done: do not put it on air before that ([roadmap](docs/plan.md#roadmap)).
+Works end to end on CPU (in CI) and on an RTX 4070 Ti. **Not yet tested with DeckLink hardware, nor for a full 24 h**: do not put it on air before that ([roadmap](docs/plan.md#roadmap)).
 
 | Area | Status | Evidence |
 |---|---|---|
-| Live engine: SRT in, SRT/RTMP out, slate, delays, 8-channel matrix | ✅ CPU | `tests/e2e/run.py`: real senders, servers, and failures |
+| Live engine: SRT in, SRT/RTMP out, slate, delays, 8-channel matrix | ✅ CPU and NVENC | `tests/e2e/run.py`: real senders, servers, and failures |
 | Control API, WebSocket, Prometheus, bearer token | ✅ CPU | `crates/control/tests`, E2E |
 | Production image without GPL codecs | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
-| Four engines on one machine | ✅ CPU | [Measurements](docs/audit-2026-12.md#measurements) |
-| NVENC (RTX 4070 Ti), 1080i on Ada, picture quality vs. OBS | ⏸ needs hardware | `bench/` |
+| Four and eight engines on one GPU | ✅ RTX 4070 Ti | [Measurements](docs/audit-2026-12.md#measurements) |
+| 1080i output | ⛔ impossible on RTX 40 and earlier: 1080i input is deinterlaced to 1080p59.94 | [Why](docs/research/ada-vs-blackwell-decklink.md) |
+| 8 h soak with failures and drifting clocks | ✅ RTX 4070 Ti, no frame lost | `tests/e2e/soak.py` |
 | DeckLink SDI input | ⬜ not implemented | |
 
 ## Operational baseline (initial targets, not architectural ceilings)
@@ -22,7 +23,7 @@ Works on CPU, end to end, in CI. **Not yet run on NVENC or DeckLink hardware**, 
 - **1080i and 1080p** without mandatory conversions (explicit `interlaced: preserve | deinterlace`; see [Ada vs. Blackwell research](docs/research/ada-vs-blackwell-decklink.md) for Ada's lack of native field NVENC).
 - **Independent configurable video and audio delays** (`0..=10000 ms`, bounded queues).
 - **CBR** explicitly separating elementary video bitrate (`video_profiles[].bitrate_kbps`) and MPEG-TS transport bitrate (`destinations[].transport_bitrate_kbps`).
-- **OBS-comparable CBR visual quality**, measured via `bench/e4_obs_vmaf_compare.sh` (PSNR/SSIM/VMAF).
+- **OBS-comparable CBR visual quality**, measured via `bench/e4_picture_quality.sh` (VMAF and XPSNR).
 - **SRT and RTMP outputs** with automatic exponential-backoff reconnection and failure isolation.
 - **Reference lab environment:** Ubuntu Server 26.04 LTS in a Proxmox VM with RTX 4070 Ti 12 GB (Ada Lovelace) GPU passthrough and Blackmagic DeckLink Duo 2 (expansion: Blackwell + DeckLink Quad 2).
 
@@ -84,7 +85,7 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/bench.py --engines 4
 
 ## Contributing
 
-Contributions are welcome, and so are test reports from real hardware: NVENC and DeckLink are exactly what is missing. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions are welcome, and so are test reports from real hardware: DeckLink, Blackwell GPUs, and real SRT receivers are exactly what is missing. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security & Licensing
 

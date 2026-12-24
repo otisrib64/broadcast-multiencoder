@@ -25,7 +25,7 @@ BUFFERS=$(( SECONDS_RUN * 60 ))
 
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found" >&2; exit 1; }
 
-echo "=== E2.1: Generating SDR sample (NV12 BT.709 tv -> nvcudah264enc -> TS) ==="
+echo "=== E2.1: Generating SDR sample (NV12 BT.709 tv -> nvh264enc -> TS) ==="
 docker run --rm --gpus "device=${GPU_ID}" \
   -e NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
   -e BME_REQUIRE_GPU=1 \
@@ -34,7 +34,7 @@ docker run --rm --gpus "device=${GPU_ID}" \
   gst-launch-1.0 -e \
     videotestsrc num-buffers="${BUFFERS}" pattern=smpte ! \
     "video/x-raw,format=NV12,width=1920,height=1080,framerate=60000/1001,colorimetry=bt709" ! \
-    cudaupload ! nvcudah264enc preset=p5 bitrate=6000 gop-size=120 b-frames=0 ! \
+    cudaupload ! nvh264enc preset=p5 bitrate=6000 gop-size=120 bframes=0 ! \
     h264parse config-interval=1 ! mpegtsmux alignment=7 ! filesink location=/out/e2_sdr.ts
 
 echo "=== E2.2: Generating HDR HLG 10-bit sample (P010_10LE BT.2100 HLG -> nvh265enc -> TS) ==="

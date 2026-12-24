@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measures glass-to-glass latency and the cost of N concurrent engines.
 
-Usage: bench.py [--encoder x264|openh264] [--engines N] [--seconds S] [--json FILE]
+Usage: bench.py [--encoder x264|openh264|nvenc] [--engines N] [--seconds S] [--json FILE]
 
 Latency is taken in one process with one clock: from the raw frame leaving the test source to
 the same frame decoded from the engine's SRT output. It includes both SRT latency windows and
@@ -172,7 +172,7 @@ def measure_load(encoder: str, engines: int, seconds: float) -> list[dict[str, f
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--encoder", choices=("x264", "openh264"), default="openh264")
+    parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="openh264")
     parser.add_argument("--engines", type=int, default=4)
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--json", type=Path)

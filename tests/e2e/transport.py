@@ -76,6 +76,39 @@ def analyze_transport(path: Path) -> TransportReport:
     )
 
 
+def _shift_stamp(field: bytes, ticks: int) -> bytes:
+    """Moves a 5-byte PTS or DTS field, keeping its marker bits."""
+    value = (field[0] >> 1 & 7) << 30 | field[1] << 22 | (field[2] >> 1) << 15 | field[3] << 7 | field[4] >> 1
+    value = (value + ticks) % PTS_CYCLE
+    return bytes([field[0] & 0xF1 | (value >> 30) << 1, value >> 22 & 0xFF, (value >> 15 & 0x7F) << 1 | 1,
+                  value >> 7 & 0xFF, (value & 0x7F) << 1 | 1])
+
+
+def shift_timestamps(data: bytes, ticks: int) -> bytes:
+    """Moves every PCR, PTS, and DTS by `ticks` of 90 kHz, wrapping at 33 bits as a real muxer does."""
+    out = bytearray(data)
+    for start in range(0, len(out) - 187, 188):
+        control = out[start + 3]
+        payload = start + 4
+        if control & 0x20:
+            length = out[start + 4]
+            if length and out[start + 5] & 0x10:
+                at = start + 6
+                base = (int.from_bytes(out[at:at + 4], "big") << 1 | out[at + 4] >> 7) + ticks
+                base %= PTS_CYCLE
+                out[at:at + 4] = (base >> 1).to_bytes(4, "big")
+                out[at + 4] = (base & 1) << 7 | out[at + 4] & 0x7F
+            payload += 1 + length
+        starts_pes = out[start + 1] & 0x40 and control & 0x10 and out[payload:payload + 3] == b"\x00\x00\x01"
+        if not starts_pes:
+            continue
+        flags = out[payload + 7] >> 6
+        for index in range({2: 1, 3: 2}.get(flags, 0)):
+            at = payload + 9 + 5 * index
+            out[at:at + 5] = _shift_stamp(bytes(out[at:at + 5]), ticks)
+    return bytes(out)
+
+
 @dataclass(frozen=True)
 class TimelineReport:
     packets: int

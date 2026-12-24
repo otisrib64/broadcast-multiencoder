@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end acceptance of bme-engine: real processes, real SRT/RTMP, real failures.
 
-Usage: run.py [--encoder x264|openh264] [--jobs N] [scenario...]
+Usage: run.py [--encoder x264|openh264|nvenc] [--jobs N] [scenario...]
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ from transport import analyze_timeline, analyze_transport
 BASE_PORT: Final[int] = 21000
 PORTS_PER_SCENARIO: Final[int] = 10
 FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
+# At most 30 ms of round trip: SRT needs a window of 4 round trips, and the output has 120 ms.
+BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
 MUXRATE_KBPS: Final[int] = 8000
@@ -65,6 +67,18 @@ def check_continuous(report: Report, name: str, capture: Path, interlaced: bool 
         ok = line.non_monotonic_dts == 0 and line.max_gap_ms <= period_ms + FLV_ROUNDING_MS
         report.check(f"{name}: uninterrupted {selector}", ok,
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms, {line.non_monotonic_dts} regressions")
+
+
+def check_scan(report: Report, capture: Path, interlaced: bool) -> None:
+    """Fields woven into progressive frames look like success to every other check."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+2",
+         "-show_entries", "stream=profile:frame=interlaced_frame", "-of", "json", str(capture)],
+        capture_output=True, text=True, check=True, timeout=60)
+    decoded = json.loads(result.stdout)
+    flags = {frame["interlaced_frame"] for frame in decoded["frames"]}
+    report.check("SRT: scan type", flags == {int(interlaced)},
+                 f"{'interlaced' if interlaced else 'progressive'} expected, profile {decoded['streams'][0]['profile']}")
 
 
 def check_channels(report: Report, name: str, capture: Path, expected: dict) -> None:
@@ -166,17 +180,18 @@ def baseline(rig: Rig, report: Report) -> None:
     rig.wait_exit("sender", 25)
     finish(report, rig)
     check_transport(report, capture)
-    check_continuous(report, "SRT", capture, rig.interlaced)
+    check_scan(report, capture, rig.output_interlaced)
+    check_continuous(report, "SRT", capture, rig.output_interlaced)
     live_at, _ = live_spans(report, "SRT", capture)[0]
     live = cut(capture, live_at + SETTLE_S, 7, "live.ts")
-    check_sync(report, "SRT", live, rig.interlaced)
+    check_sync(report, "SRT", live, rig.output_interlaced)
     check_channels(report, "SRT", live, expected_tracks(4))
     recordings = rig.rtmp_recordings()
     report.check("RTMP: one unbroken session", len(recordings) == 1, f"{len(recordings)} recordings")
     for recording in recordings:
-        check_continuous(report, "RTMP", recording, rig.interlaced)
+        check_continuous(report, "RTMP", recording, rig.output_interlaced)
         live = cut(recording, live_at + SETTLE_S, 7, "rtmp_live.ts")
-        check_sync(report, "RTMP", live, rig.interlaced)
+        check_sync(report, "RTMP", live, rig.output_interlaced)
         check_channels(report, "RTMP mix", live, expected_mix())
 
 
@@ -197,6 +212,16 @@ def growing_input(rig: Rig, report: Report) -> None:
     report.check("SRT: live picture never interrupted", len(pictures) == 1, f"{len(pictures)} spans")
     grown = cut(capture, pictures[-1][1] - 3.5, 3, "grown.ts")
     check_channels(report, "SRT with every track", grown, expected_tracks(4))
+
+
+def bad_network(rig: Rig, report: Report) -> None:
+    """SRT must hide packet loss, jitter, reordering, and short cuts on both sides of the engine."""
+    rig.start_network()
+    baseline(rig, report)
+    sessions = rig.events("ingest_session_ended")
+    report.check("input ends only when the sender does", len(sessions) <= 1, f"{len(sessions)} sessions")
+    failures = [e for e in rig.events("destination_state") if e["status"]["state"] == "reconnecting"]
+    report.check("no destination reconnected", not failures, f"{len(failures)} reconnections")
 
 
 def input_loss(rig: Rig, report: Report) -> None:
@@ -299,17 +324,19 @@ Scenario = tuple[Callable[[Rig, Report], None], dict[str, object]]
 
 
 def scenarios(encoder: str) -> dict[str, Scenario]:
-    # OpenH264 is progressive-only and has no B-frames.
-    full = encoder == "x264"
-    bframes = 2 if full else 0
+    # OpenH264 has no B-frames; only x264 encodes fields.
+    bframes = 0 if encoder == "openh264" else 2
     available: dict[str, Scenario] = {
         "baseline_progressive": (baseline, {"bframes": bframes}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "growing_input": (growing_input, {}),
+        "clock_rollover": (baseline, {"has_rollover": True, "bframes": bframes}),
+        "bad_network": (bad_network, {"network": BAD_NETWORK}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
     }
-    if full:
+    available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
+    if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
     return available
 
@@ -328,7 +355,7 @@ def run_scenario(index: int, name: str, scenario: Scenario, encoder: str) -> tup
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--encoder", choices=("x264", "openh264"), default="x264")
+    parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="x264")
     parser.add_argument("--jobs", type=int, default=1, help="scenarios at once; each needs about 3 CPU cores")
     parser.add_argument("scenario", nargs="*")
     args = parser.parse_args()
