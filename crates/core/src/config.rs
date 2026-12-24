@@ -17,6 +17,8 @@ const BACKOFF_JITTER: f64 = 0.2;
 const MIN_CONFIRM_MS: u64 = 100;
 const MAX_CONFIRM_MS: u64 = 60_000;
 const MAX_GOP_FRAMES: u32 = 600;
+const MAX_INPUT_LATENCY_MS: u32 = 10_000;
+const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -511,9 +513,21 @@ impl ProgramConfig {
                 format!("required for SRT mode {:?}", input.mode),
             ));
         }
+        if input.latency_ms > MAX_INPUT_LATENCY_MS {
+            return Err(CoreError::invalid_field(
+                "input.latency_ms",
+                format!("must be in 0..={MAX_INPUT_LATENCY_MS}"),
+            ));
+        }
         let mut routed = HashSet::with_capacity(input.audio_map.len());
         for entry in &input.audio_map {
             validate_channel(entry.to)?;
+            if entry.track.max(entry.channel) >= MAX_DISCRETE_CHANNELS {
+                return Err(CoreError::invalid_field(
+                    "input.audio_map",
+                    format!("track and channel must be below {MAX_DISCRETE_CHANNELS}"),
+                ));
+            }
             if !routed.insert(entry.to) {
                 return Err(CoreError::invalid_field(
                     "input.audio_map",
@@ -593,7 +607,7 @@ impl ProgramConfig {
 
     fn validate_video_profiles(&self) -> Result<(), CoreError> {
         for (name, profile) in &self.video_profiles {
-            if profile.bitrate_kbps == 0 {
+            if !(1..=MAX_VIDEO_BITRATE_KBPS).contains(&profile.bitrate_kbps) {
                 return Err(CoreError::InvalidBitrate {
                     profile: name.clone(),
                     bitrate_kbps: profile.bitrate_kbps,
@@ -902,6 +916,21 @@ mod tests {
                 "listener without port",
                 "  port_env: PGM1_SRT_IN_PORT\n",
                 "",
+            ),
+            (
+                "audio track beyond any real program map",
+                "track: 0, channel: 0, to: 1",
+                "track: 65535, channel: 0, to: 1",
+            ),
+            (
+                "bitrate that overflows bits per second",
+                "    bitrate_kbps: 6000\n",
+                "    bitrate_kbps: 4294968\n",
+            ),
+            (
+                "SRT window beyond what the socket accepts",
+                "latency_ms: 200",
+                "latency_ms: 4294967295",
             ),
             (
                 "instant failover",

@@ -14,7 +14,7 @@ export LD_LIBRARY_PATH="$FFMPEG/lib"
 PLUGINS=(
   app audioconvert audiomixer audioparsers audioresample compositor coreelements deinterlace
   flv libav mpegtsdemux mpegtsmux mpg123 nvcodec openh264 png rtmp2 srt videoconvertscale
-  videoparsersbad videorate
+  videofilter videoparsersbad videorate
 )
 
 roots=(/usr/local/bin/bme-engine /usr/local/bin/bme-control /usr/bin/gst-inspect-1.0

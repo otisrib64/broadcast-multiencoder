@@ -17,7 +17,7 @@ fn srt_secret_regex() -> &'static Regex {
 fn rtmp_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(rtmps?://[^/\s\x22']+/[^/\s\x22']+/)([^\s\x22']+)")
+        Regex::new(r"(?i)(rtmps?://[^/\s\x22']+/[^/?\s\x22']+[/?])([^\s\x22']+)")
             .expect("valid rtmp key regex")
     })
 }
@@ -58,6 +58,11 @@ mod tests {
                 "auth rtmp://operator:pass123@ingest.local/live/key99",
                 "auth rtmp://[REDACTED]@ingest.local/live/[REDACTED]",
                 "pass123",
+            ),
+            (
+                "failed at rtmp://cdn.example/live?auth=t0ken-1",
+                "failed at rtmp://cdn.example/live?[REDACTED]",
+                "t0ken-1",
             ),
         ];
 

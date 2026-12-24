@@ -113,7 +113,7 @@ jobs:
         run: |
           mkdir -p /tmp/e2e
           engine="docker run --rm --network host -v /tmp/e2e:/tmp/e2e:ro"
-          for name in IN_PORT IN_PASS SRT_URL SRT_PASS RTMP_URL RTMP_KEY BME_API_TOKEN; do engine+=" -e $name"; done
+          for name in IN_PORT IN_URL IN_PASS SRT_URL SRT_PASS RTMP_URL RTMP_KEY BME_API_TOKEN; do engine+=" -e $name"; done
           docker run --rm --network host --user 0 \
             -v /var/run/docker.sock:/var/run/docker.sock -v "$(command -v docker):/usr/bin/docker:ro" \
             -v /tmp/e2e:/tmp/e2e -e BME_E2E_OUT=/tmp/e2e/production -e BME_E2E_HEIGHT \

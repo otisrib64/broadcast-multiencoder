@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bme_core::{redact_secrets, EngineCommand, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 use bme_engine::api::router;
 use bme_engine::engine::Engine;
-use bme_service::{check_exposure, log_event, shutdown_signal, ApiToken, Level};
+use bme_service::{check_exposure, flush_logs, log_event, shutdown_signal, ApiToken, Level};
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -187,14 +187,16 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match dispatch(&args) {
+    let code = match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let error = redact_secrets(&format!("{err:#}"));
             log_event(Level::Error, "bme_engine", json!({ "error": error }));
             ExitCode::FAILURE
         }
-    }
+    };
+    flush_logs();
+    code
 }
 
 #[cfg(test)]

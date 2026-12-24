@@ -35,6 +35,7 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 | Status | Meaning |
 |---|---|
 | 401 | Missing or wrong token |
+| 403 | No token is configured and the request came from a web page or by another host name |
 | 404 | No such program or destination |
 | 422 | The engine refused the command, and says why |
 | 502, 503 | The engine does not answer, or is not configured |

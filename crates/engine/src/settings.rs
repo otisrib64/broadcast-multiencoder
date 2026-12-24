@@ -1,12 +1,19 @@
 //! Resolves `*_env` references into live endpoints and rejects configurations
 //! the engine cannot honor, instead of silently degrading them.
 
-use bme_core::config::{InputType, SrtMode};
+use std::time::Duration;
+
+use bme_core::config::{next_backoff_ms, InputType, SrtMode};
 use bme_core::{
     redact_secrets, validate_rtmp_uri, validate_srt_uri, ChromaSubsampling, CoreError,
-    DestinationConfig, DestinationProtocol, ProgramConfig, VideoCodec, VideoEncoder,
+    DestinationConfig, DestinationProtocol, ProgramConfig, ReconnectPolicy, VideoCodec,
+    VideoEncoder,
 };
 
+/// Quick enough that the peer's next attempt lands.
+const LISTENER_RETRY: Duration = Duration::from_millis(200);
+/// After repeated failures, such as a port already in use.
+const LISTENER_RETRY_SLOW: Duration = Duration::from_secs(1);
 const SRT_PASSPHRASE_LEN: std::ops::RangeInclusive<usize> = 10..=79;
 
 /// Removes this process's own secrets verbatim, then applies pattern redaction.
@@ -31,10 +38,65 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    fn new(uri: String, key: Option<String>, passphrase: Option<String>) -> Self {
+        let configured = key.into_iter().chain(passphrase.clone());
+        let redactor = Redactor(configured.chain(embedded_secrets(&uri)).collect());
+        Self {
+            uri,
+            passphrase,
+            redactor,
+        }
+    }
+
+    /// Backing off is a courtesy to a server we dial. A listener has none, and while its port is
+    /// closed the peer that could put it back on air is refused.
+    pub fn retry_wait(&self, policy: ReconnectPolicy, attempt: u32, jitter_unit: f64) -> Duration {
+        match (self.is_srt_listener(), attempt) {
+            (true, ..=3) => LISTENER_RETRY,
+            (true, _) => LISTENER_RETRY_SLOW,
+            (false, _) => Duration::from_millis(next_backoff_ms(policy, attempt, jitter_unit)),
+        }
+    }
+
     /// In listener mode there is no peer to dial, so waiting is not a failure.
     pub fn is_srt_listener(&self) -> bool {
-        self.uri.starts_with("srt://") && self.uri.contains("mode=listener")
+        let Some(address) = self.uri.strip_prefix("srt://") else {
+            return false;
+        };
+        // Without `mode`, GStreamer listens when there is no host to call.
+        query_value(&self.uri, "mode").map_or(address.starts_with(':'), |mode| mode == "listener")
     }
+}
+
+fn query_value<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = uri.split_once('?')?;
+    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    pairs.find(|(name, _)| *name == key).map(|(_, value)| value)
+}
+
+/// Secrets an operator wrote into the URL. A server may quote them alone in an error, where no
+/// URL pattern can recognize them.
+fn embedded_secrets(uri: &str) -> Vec<String> {
+    let address = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    let authority = address.split(['/', '?']).next().unwrap_or_default();
+    let password = authority
+        .rsplit_once('@')
+        .and_then(|(user, _)| user.split_once(':'))
+        .map(|(_, password)| password);
+    let found = if uri.starts_with("srt://") {
+        let values = ["passphrase", "streamid"].map(|key| query_value(uri, key));
+        values.into_iter().flatten().collect()
+    } else {
+        let path = address[authority.len()..].trim_start_matches('/');
+        let key = path.split_once(['/', '?']).map(|(_app, key)| key);
+        let last_segment = key.and_then(|key| key.rsplit('/').next());
+        key.into_iter().chain(last_segment).collect::<Vec<_>>()
+    };
+    let secrets = found.into_iter().chain(password);
+    secrets
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -71,12 +133,7 @@ pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<Endpoint
     };
     validate_srt_uri(&uri)?;
     let passphrase = passphrase(lookup, input.passphrase_env.as_ref())?;
-    let redactor = Redactor(passphrase.iter().cloned().collect());
-    Ok(Endpoint {
-        uri,
-        passphrase,
-        redactor,
-    })
+    Ok(Endpoint::new(uri, None, passphrase))
 }
 
 pub fn destination_endpoint(
@@ -97,12 +154,7 @@ pub fn destination_endpoint(
     if dest.protocol != DestinationProtocol::Srt {
         validate_rtmp_uri(&uri)?;
     }
-    let redactor = Redactor(key.into_iter().chain(passphrase.clone()).collect());
-    Ok(Endpoint {
-        uri,
-        passphrase,
-        redactor,
-    })
+    Ok(Endpoint::new(uri, key, passphrase))
 }
 
 /// Fails closed on valid configuration that this engine version does not implement.
@@ -189,5 +241,61 @@ mod tests {
             other => env(other),
         };
         assert!(destination_endpoint(&cfg.destinations[1], &weak).is_err());
+    }
+
+    #[test]
+    fn redacts_secrets_written_inside_the_url() {
+        let cases = [
+            ("rtmp://ingest.example/live/k3y-s3cret", "k3y-s3cret"),
+            ("rtmp://ingest.example/app/inst/k3y-s3cret", "k3y-s3cret"),
+            ("rtmp://ingest.example/live?auth=t0ken-1", "auth=t0ken-1"),
+            ("rtmp://operator:pa55word@ingest.example/live/x", "pa55word"),
+            (
+                "srt://h:9000?mode=caller&streamid=publish:cam1",
+                "publish:cam1",
+            ),
+            (
+                "srt://h:9000?passphrase=correct-horse&mode=caller",
+                "correct-horse",
+            ),
+        ];
+        for (uri, secret) in cases {
+            let redactor = Endpoint::new(uri.to_string(), None, None).redactor;
+            let shown = redactor.apply(&format!("server refused '{secret}'"));
+            assert_eq!(shown, "server refused '[REDACTED]'", "{uri}");
+        }
+    }
+
+    #[test]
+    fn recognizes_every_way_to_write_a_listener() {
+        let cases = [
+            ("srt://0.0.0.0:9000?mode=listener", true),
+            ("srt://:9000", true),
+            ("srt://:9000?latency=120", true),
+            ("srt://host:9000", false),
+            ("srt://host:9000?mode=caller&streamid=mode=listener", false),
+            ("rtmp://host/live/mode=listener", false),
+        ];
+        for (uri, expected) in cases {
+            let endpoint = Endpoint::new(uri.to_string(), None, None);
+            assert_eq!(endpoint.is_srt_listener(), expected, "{uri}");
+        }
+    }
+
+    #[test]
+    fn retries_a_listener_at_once_and_backs_off_a_caller() {
+        let policy = ReconnectPolicy::default();
+        let wait = |uri: &str, attempt| {
+            let endpoint = Endpoint::new(uri.to_string(), None, None);
+            endpoint.retry_wait(policy, attempt, 0.5).as_millis()
+        };
+        assert_eq!(
+            [1, 3, 4, 50].map(|n| wait("srt://:9000", n)),
+            [200, 200, 1000, 1000]
+        );
+        assert_eq!(
+            [1, 3, 50].map(|n| wait("srt://h:9000", n)),
+            [1000, 4000, 30_000]
+        );
     }
 }

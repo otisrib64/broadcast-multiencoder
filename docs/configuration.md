@@ -26,10 +26,10 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | `port_env` | variable name | UDP port, for `listener` |
 | `url_env` | variable name | `srt://` address, for `caller` |
 | `passphrase_env` | variable name | SRT encryption, 10 to 79 characters. Without it, anyone who reaches the port can feed the program |
-| `latency_ms` | default 200 | SRT window: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
+| `latency_ms` | default 200, up to 10000 | SRT window: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
-| `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them |
+| `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
 | `audio_map` | list | `track` (audio PIDs in ascending order, from 0), `channel` (inside the track, from 0), `to` (program channel, from 1) |
 
 ## `channels`

@@ -32,16 +32,15 @@ struct Cell {
     gain: f32,
     target: f32,
     step: f32,
+    ramp_samples_left: u32,
 }
 
 impl Cell {
     fn advance(&mut self) -> f32 {
-        if self.gain != self.target {
-            self.gain += self.step;
-            let overshot = (self.target - self.gain) * self.step <= 0.0;
-            if overshot {
-                self.gain = self.target;
-            }
+        if self.ramp_samples_left > 0 {
+            self.ramp_samples_left -= 1;
+            // From the target back: adding a tiny step to the gain can round to no change at all.
+            self.gain = self.target - self.step * self.ramp_samples_left as f32;
         }
         self.gain
     }
@@ -82,6 +81,7 @@ impl TrackMixer {
                 gain: 0.0,
                 target: 0.0,
                 step: 0.0,
+                ramp_samples_left: 0,
             });
             self.cells.len() - 1
         });
@@ -105,6 +105,7 @@ impl TrackMixer {
             cell.gain = target;
         }
         cell.step = (target - cell.gain) / ramp_samples.max(1) as f32;
+        cell.ramp_samples_left = ramp_samples;
     }
 
     /// Mixes one bus block to stereo; returns it with the count of hard-clipped samples.
@@ -119,7 +120,11 @@ impl TrackMixer {
         }
         let mut clipped = 0;
         for sample in &mut stereo {
-            if sample.abs() > 1.0 {
+            if sample.is_nan() {
+                // The AAC encoder answers NaN with an error, which would end the whole program.
+                clipped += 1;
+                *sample = 0.0;
+            } else if sample.abs() > 1.0 {
                 clipped += 1;
                 *sample = sample.clamp(-1.0, 1.0);
             }
@@ -198,5 +203,29 @@ mod tests {
         assert_eq!(left[599], 0.0);
         m.apply(&update(0.0, false, 0));
         assert_eq!(m.mix(&[1.0], 1).0[0], 1.0);
+    }
+
+    #[test]
+    fn lands_on_the_target_even_when_the_ramp_step_is_below_float_resolution() {
+        for (from_db, to_db) in [(0.0, -0.02), (12.0, 11.9), (-0.02, 0.0)] {
+            let mut m = mixer(&[(1, from_db)], &[]);
+            m.apply(&update(to_db, false, 5_000));
+            m.mix(&vec![0.1; 240_000], 1);
+            assert_eq!(m.mix(&[0.1], 1).0[0], 0.1 * db_to_linear(to_db), "{to_db}");
+        }
+    }
+
+    #[test]
+    fn never_hands_the_encoder_a_sample_it_would_reject() {
+        let mut m = mixer(&[(1, 24.0), (2, 24.0)], &[(1, 0.0)]);
+        for bus in [
+            [f32::NAN, 0.0],
+            [f32::INFINITY, f32::NEG_INFINITY],
+            [f32::MAX, f32::MIN],
+        ] {
+            let (out, clipped) = m.mix(&bus, 2);
+            assert!(out.iter().all(|s| s.abs() <= 1.0), "{bus:?} -> {out:?}");
+            assert!(clipped > 0);
+        }
     }
 }

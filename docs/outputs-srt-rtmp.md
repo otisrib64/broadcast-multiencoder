@@ -6,6 +6,8 @@ SRT is transport only: it carries MPEG-TS, and the receiver has to understand wh
 
 The address, in the environment variable, takes the usual SRT parameters: `srt://host:port?mode=caller&latency=200&streamid=…`. The passphrase has its own variable.
 
+With `mode=listener` (or no host: `srt://:9000`) the engine waits for the receiver to call. Until then the destination stays in `connecting`, and nothing is queued.
+
 ### Choosing the SRT window
 
 `latency` must hold at least **4 round trips**, on the input and on each destination. SRT can then ask for a lost packet again more than once.
@@ -29,9 +31,9 @@ Each destination runs in its own pipeline: `stopped → connecting → streaming
 
 | Rule | Value |
 |---|---|
-| Not connected in time | 10 s |
-| Connected but the peer accepts no bytes | 5 s |
-| Backoff | exponential with jitter, reset after 20 s of healthy streaming |
+| Not connected in time | 10 s; a listener waits forever |
+| Connected but the peer accepts no bytes | 5 s. A delay that is filling up does not count |
+| Backoff | exponential with jitter, reset after 20 s of healthy streaming; at most 1 s for a listener |
 | Destination slower than the stream | above 2 s queued, everything up to the next keyframe is dropped and counted |
 
 A new session starts on a keyframe. Its audio may begin up to 0.4 s after the picture, because audio is held back until that keyframe. A failure on one destination never interrupts the others (`tests/e2e/run.py destination_loss`).

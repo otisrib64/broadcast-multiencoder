@@ -18,7 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
-from rig import (PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, feed, run_tool)
+from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, feed,
+                 full_range_feed, run_tool)
 from transport import analyze_timeline, analyze_transport
 
 BASE_PORT: Final[int] = 21000
@@ -320,6 +321,78 @@ def operator_commands(rig: Rig, report: Report) -> None:
     check_channels(report, "RTMP mix after muting channel 5", muted, expected_tracks(1))
 
 
+def long_delay(rig: Rig, report: Report) -> None:
+    """While a longer delay fills up nothing is sent; that must not look like a dead receiver."""
+    on_air(rig)
+    rig.start_sender(30)
+    rig.wait_live()
+    rig.command("set_delays", delays={"video_ms": 8000, "audio_ms": 0})
+    time.sleep(6)
+    before = {name: rig.destination(name)["bytes_sent_total"] for name in ("srt", "rtmp")}
+    time.sleep(5)
+    for name in ("srt", "rtmp"):
+        destination = rig.destination(name)
+        report.check(f"{name}: no failure while the delay fills up", destination["failures_total"] == 0, destination["state"])
+        report.check(f"{name}: sending again afterwards", destination["bytes_sent_total"] > before[name])
+    finish(report, rig)
+
+
+def waiting_peers(rig: Rig, report: Report) -> None:
+    """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
+    rig.start_rtmp_server()
+    rig.start_engine()
+    rig.wait_streaming("rtmp")
+    rig.start_silent_client()
+    time.sleep(1)
+    rig.start_sender(31)
+    report.info("sender on air behind a silent client", f"{rig.wait_live(15):.2f} s")
+    time.sleep(4)
+    waiting = rig.destination("srt")
+    report.check("SRT: waiting for a receiver is not a failure",
+                 waiting["failures_total"] == 0 and waiting["dropped_units_total"] == 0, waiting)
+    for name in ("first.ts", "second.ts"):
+        capture = rig.start_srt_receiver(name)
+        time.sleep(3)
+        rig.signal("srt_receiver", signal.SIGKILL)
+        gone = rig.wait_for(lambda: rig.destination("srt")["state"]["state"] != "streaming", 8, "departure noticed")
+        report.info(f"{name}: departure noticed", f"{gone:.2f} s")
+        check_continuous(report, f"SRT {name}", capture)
+        levels = _luma(capture)
+        report.check(f"SRT {name}: received at once", levels[-1][0] - levels[0][0] > 1.5, f"{levels[-1][0] - levels[0][0]:.2f} s in 3 s")
+    finish(report, rig)
+
+
+def caller_input(rig: Rig, report: Report) -> None:
+    """The engine calls the sender, which is absent at first and leaves later."""
+    on_air(rig)
+    time.sleep(8)
+    rig.start_sender(30)
+    # 2 s between attempts, 3 s for one to give up, first keyframe, 0.5 s confirmation.
+    back = rig.wait_live(20)
+    report.check("on air within 7 s of the sender appearing", back < 7, f"{back:.2f} s")
+    rig.signal("sender", signal.SIGKILL)
+    time.sleep(6)
+    waits = [event["retry_ms"] for event in rig.events("ingest_session_ended")]
+    report.check("never waits long to call again", waits and max(waits) <= 2000, waits)
+    finish(report, rig)
+    report.check("every thread ended in time", not rig.events("shutdown_incomplete"))
+
+
+def full_range_input(rig: Rig, report: Report) -> None:
+    """Full-range input leaves as limited range: relabeled only, it would look washed out or crushed."""
+    capture = on_air(rig)
+    rig.start_sender(8, full_range_feed())
+    rig.wait_live()
+    time.sleep(3)
+    finish(report, rig)
+    luma, blue, red = FULL_RANGE_COLOR
+    expected = (16 + luma * 219 / 255, 128 + (blue - 128) * 224 / 255, 128 + (red - 128) * 224 / 255)
+    shown = tuple(_levels(capture, "0:v:0", "-vf", f"signalstats,metadata=print:key=lavfi.signalstats.{key}", key)[-5][1]
+                  for key in ("YAVG", "UAVG", "VAVG"))
+    report.check("SRT: color in limited range", all(abs(s - e) <= 1.5 for s, e in zip(shown, expected)),
+                 f"{shown}, expected {tuple(round(e, 1) for e in expected)}")
+
+
 Scenario = tuple[Callable[[Rig, Report], None], dict[str, object]]
 
 
@@ -334,6 +407,10 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "bad_network": (bad_network, {"network": BAD_NETWORK}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
+        "long_delay": (long_delay, {}),
+        "waiting_peers": (waiting_peers, {"is_output_listener": True}),
+        "caller_input": (caller_input, {"calls_sender": True}),
+        "full_range_input": (full_range_input, {}),
     }
     available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
     if encoder == "x264":
