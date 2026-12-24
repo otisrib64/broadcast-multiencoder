@@ -33,9 +33,10 @@ class CheckFailed(AssertionError):
     pass
 
 
-def program_yaml(encoder: str, interlaced: bool, bframes: int, recovery_ms: int) -> str:
-    height = 1080 if interlaced else PROGRESSIVE_HEIGHT
-    scan, fps, gop = ("1080i5994", "30000/1001", 30) if interlaced else (f"{height}p5994", "60000/1001", 60)
+def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int) -> str:
+    scan = "1080i5994" if interlaced else f"{PROGRESSIVE_HEIGHT}p5994"
+    height = 1080 if interlaced and not deinterlace else PROGRESSIVE_HEIGHT
+    fps, gop = ("30000/1001", 30) if interlaced and not deinterlace else ("60000/1001", 60)
     audio_map = "\n".join(
         f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(8)
     )
@@ -58,7 +59,7 @@ video_profiles:
     encoder: {encoder}
     resolution: {height * 16 // 9}x{height}
     fps: {fps}
-    interlaced: preserve
+    interlaced: {"deinterlace" if deinterlace else "preserve"}
     rate_control: cbr
     bitrate_kbps: 6000
     vbv_buffer_ms: 1000
@@ -108,7 +109,7 @@ def cpu_times() -> tuple[int, int]:
 
 
 class Rig:
-    def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False,
+    def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
                  bframes: int = 0, recovery_ms: int = 500) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -117,8 +118,9 @@ class Rig:
                 stale.unlink()
         self.in_port, self.srt_port, self.api_port, self.rtmp_port = port, port + 1, port + 2, port + 3
         self.interlaced = interlaced
+        self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
-        self.config.write_text(program_yaml(encoder, interlaced, bframes, recovery_ms))
+        self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms))
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
         self.cpu_at_start = cpu_times()
