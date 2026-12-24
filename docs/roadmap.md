@@ -13,6 +13,7 @@ Version 0.2 is in development. The engine runs end to end and has survived 8 h o
 | 3 | **Off-air pilot** with 8 audio channels, next to a production encoder, with a real SRT receiver | Several full events without intervention |
 | 4 | **Event API** ([sketch](#after-the-pilot-an-event-api)) | Another system can read what happened, where, when, how, and why |
 | 5 | **16 audio channels** per program ([what is missing](#and-then-from-8-to-16-audio-channels)) | All 16 arrive in the right place in the long tests |
+| 6 | **AV1, H.264, and H.265 outputs** ([what is missing](#output-codecs-h264-and-av1-first)) | A program can use any of the three, tested from end to end |
 
 `v1.0.0` comes after step 3.
 
@@ -53,6 +54,18 @@ Today the API gives the current state and metrics, but no list of events, and it
 ### And then: from 8 to 16 audio channels
 
 Each of the 4 programs goes from 8 to 16 channels, with the same free mapping and the same events. The engine already accepts 16 on input, and `aac-8x2` sends them over SRT as eight stereo tracks. Missing: the long tests with 16 channels, and a real SRT receiver that reads all of them.
+
+### Output codecs: H.264 and AV1 first
+
+This is about the **output**. The focus is H.264, which every receiver accepts, and AV1, for more quality at the same bitrate. H.265 stays available as a third option.
+
+| Output codec | Today | Missing |
+|---|---|---|
+| **H.264** | Works over SRT and RTMP | |
+| **AV1** | Not implemented | The encoder (RTX 40 cards have one in hardware) and Enhanced RTMP. Support over SRT has to be checked receiver by receiver |
+| **H.265** | Works on NVENC, over SRT only | Enhanced RTMP |
+
+**Patents, to check with a lawyer before selling or distributing a product.** All three have patent holders or pools that claim fees, AV1 included, although its creators offer it royalty-free. The license of this project covers its code, not those patents, and neither does using an NVIDIA card. Notes from December 2026, not legal advice.
 
 ## Ideas under discussion
 
@@ -137,6 +150,49 @@ Today each program mixes only the audio of its own input. In the ideal world, on
 - **Same pace:** inputs have different clocks and arrive with different delays. They need buffers to line up. The delay is set in each output, for the audio it borrows, so that adjusting one output never moves the source or the other outputs.
 - **Isolation:** programs are separate containers so that one never takes down another. If an input fails, only its audio goes silent in the outputs that borrowed it, and an [event](#after-the-pilot-an-event-api) is reported. Those outputs stay on air.
 - **Warning to the user:** when the audio comes from another video input, the API says so, for any dashboard to show. Mixing sources can break lip sync, and the audio is lost if that other input fails.
+
+### Challenge: convert any format to any other
+
+> [!WARNING]
+> Complex, for the far future.
+
+Ideally the program converts between all formats, in any direction: resolution, frame rate, interlaced or progressive, and SDR or HDR. Examples, all from a 1080i59.94 SDR input:
+
+| Output | What it takes |
+|---|---|
+| 1080p59.94 SDR | Works today |
+| 1080p59.94 HDR | SDR to HDR |
+| 4K 59.94 HDR | Scaling and SDR to HDR |
+| 4K 29.97 | Scaling and half the frames, which divides evenly |
+| 4K 25 | Scaling and a rate that does not divide evenly |
+| 4K 24 HDR | All of the above |
+
+| Conversion | Today | Missing |
+|---|---|---|
+| **1080i to 1080p** | Works: 1080i59.94 becomes 1080p59.94 | |
+| **Progressive to 1080i** | | An encoder that supports it, and correct fields |
+| **Resolution** | Simple scaling, for each video profile | High-quality scaling to 4K |
+| **Frame rate** | Simple: frames are repeated or dropped | Smooth conversion between unrelated rates |
+| **SDR and HDR** | SDR only | HLG first, then PQ, then converting between HDR and SDR both ways |
+
+Every broadcast rate and standard should be accepted on both sides:
+
+| Family | Formats |
+|---|---|
+| **NTSC countries, such as Brazil and the United States** | 59.94, 29.97, and 23.976 fps; 1080i59.94 |
+| **PAL countries, such as most of Europe** | 50 and 25 fps; 1080i50 |
+| **Whole numbers** | 60, 30, and 24 fps |
+| **Standard definition** | NTSC 480i59.94 and PAL 576i50, with their own color (BT.601) and picture shape (4:3 or 16:9) |
+
+Today the program file already accepts all these rates in 720p, 1080, and 2160p, but only 59.94 is tested from end to end. Standard definition is refused.
+
+Inside the NTSC or the PAL family the rates divide evenly, except 23.976. Between families, such as 59.94 to 50, they do not: that is the hard conversion.
+
+Some limits belong to the picture, not to the program:
+
+- 59.94 to 25 or 24 fps does not divide evenly. Dropping frames makes motion uneven, and creating new ones can leave artifacts.
+- 1080 to 4K and SDR to HDR do not create detail that was never captured.
+- HDR for television is progressive only (BT.2100), so 1080i HDR is not a target.
 
 ### Far future: a delay for each destination
 
