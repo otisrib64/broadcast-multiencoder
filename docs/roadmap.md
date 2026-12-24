@@ -15,7 +15,7 @@ Version 0.2 is in development. The engine runs end to end and has survived 8 h o
 
 `v1.0.0` comes after step 2.
 
-Later, without a date: HDR, 4K, 4:2:2, Enhanced RTMP, NDI, and ST 2110. Some of these names already parse in the configuration; the engine refuses them with a clear message.
+Later, without a date: several GPUs and network cards, NDI, OMT, ST 2110, Enhanced RTMP, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
 
 ## Known limitations
 

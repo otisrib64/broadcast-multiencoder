@@ -36,6 +36,22 @@ OBS e vMix são bons para produzir um programa. Nenhum dos dois atende bem a uma
 
 **Ele é feito com IA e precisa do apoio da comunidade** para chegar a esse nível: gente que trabalha com transmissão ao vivo, conhece GStreamer ou Rust, ou tem equipamento para testar. Críticas são tão bem-vindas quanto código. Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
 
+## Aonde queremos chegar
+
+São metas grandes, de propósito. Nada da coluna da direita existe ainda, e nada tem data.
+
+| | Hoje | O sonho |
+|---|---|---|
+| **Entradas de vídeo** | Uma entrada SRT por programa, com 8 programas testados em um servidor | 8 entradas ou mais por servidor, misturando SDI, SRT, NDI, OMT e ST 2110 |
+| **Áudio** | Até 64 canais por programa no engine, 8 nos testes longos | 16 canais ou mais por programa, comprovados por dias em SDI de verdade |
+| **Processamento** | Uma GPU | Várias GPUs, com os programas distribuídos entre elas e transferidos quando uma falhar |
+| **Saídas** | SRT e RTMP | Também NDI, OMT, ST 2110 e Enhanced RTMP |
+| **Rede** | A que o sistema oferecer | Várias placas de rede: mídia separada do controle, e dois caminhos para o mesmo sinal |
+| **Operação** | API HTTP e métricas | Um dashboard organizado, com preview, medidores de áudio e alarmes de todos os programas |
+| **Imagem** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2 e 1080i nativo |
+
+Uma dessas é a sua especialidade? [Venha ajudar](#como-ajudar). O que vem primeiro está nos [próximos passos](docs/roadmap.md).
+
 ## Teste em casa
 
 Você só precisa do Docker com Compose. Não precisa de GPU, câmera nem conta em plataforma: o demo traz uma câmera de teste e um servidor local.
