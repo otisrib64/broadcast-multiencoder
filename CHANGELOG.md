@@ -13,6 +13,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - `tests/e2e`: acceptance suite with real SRT/RTMP peers and injected failures, plus a latency and load benchmark. CI runs it against the production image.
 - OpenH264 as CPU encoder in the production image.
 
+### Fixed
+- A sender that announces its audio tracks gradually no longer loses the connection, nor waits 8 s to reconnect.
+
 ### Changed
 - `bme-control` mirrors the real engines instead of simulating them. The telemetry ingest endpoint and the `Simulated` mode are gone; WebSocket sends full snapshots.
 - Configuration is strict: unknown fields and invalid names are errors. `fps` is in frames, so 1080i59.94 is `30000/1001`.

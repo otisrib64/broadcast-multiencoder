@@ -24,8 +24,6 @@ from transport import analyze_timeline, analyze_transport
 BASE_PORT: Final[int] = 21000
 PORTS_PER_SCENARIO: Final[int] = 10
 FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
-# Measured on the sender's own stream, without the engine.
-SENDER_AV_OFFSET_MS: Final[dict[bool, float]] = {False: -7.2, True: -3.5}
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
 MUXRATE_KBPS: Final[int] = 8000
@@ -85,9 +83,9 @@ def measure_offsets(capture: Path) -> list[float]:
 
 
 def check_sync(report: Report, name: str, capture: Path, interlaced: bool = False, added_ms: float = 0) -> None:
-    """Judges only what the engine added: frame lock moves the picture by at most 0.75 frame,
-    the audio servo settles within 2 ms, and the meter resolves 1 ms."""
-    offsets = [o - SENDER_AV_OFFSET_MS[interlaced] - added_ms for o in measure_offsets(capture)]
+    """The recorded feed itself measures 0 ms, so any offset is the engine's: frame lock moves
+    the picture by at most 0.75 frame, the audio servo settles within 2 ms, and the meter resolves 1 ms."""
+    offsets = [o - added_ms for o in measure_offsets(capture)]
     worst = max((abs(o) for o in offsets), default=float("inf"))
     detail = f"{len(offsets)} markers, error {min(offsets, default=0):+.1f}..{max(offsets, default=0):+.1f} ms"
     report.check(f"{name}: A/V sync ({added_ms:+.0f} ms requested)",
