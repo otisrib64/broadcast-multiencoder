@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 600" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-label="The camera is unplugged for four seconds. Three destinations go from live to slate to live and never stop.">
+<rect width="1280" height="600" rx="20" fill="#151b23"/>
+<g transform="translate(0 0)">
+<text x="60" y="104" font-size="58" font-weight="700" letter-spacing="-1.2" fill="#f0f6fc">The camera drops.</text>
+<text x="60" y="172" font-size="58" font-weight="700" letter-spacing="-1.2" fill="#f0f6fc">The stream doesn’t.</text>
+<text x="60" y="285" font-size="23" font-weight="600" text-anchor="start" fill="#f0f6fc">Camera</text>
+<path d="M363 278H572M859 278H1217" stroke="#9198a1" stroke-width="6" stroke-linecap="round"/><path d="M590 278H845" stroke="#4a525c" stroke-width="4" stroke-linecap="round" stroke-dasharray="1 13"/>
+<text x="715" y="256" font-size="20" font-weight="400" text-anchor="middle" fill="#9198a1">unplugged for 4 s</text>
+<text x="60" y="361" font-size="23" font-weight="600" text-anchor="start" fill="#f0f6fc">RTMP, Portuguese</text>
+<clipPath id="k0"><rect x="360" y="326" width="860" height="54" rx="12"/></clipPath><g clip-path="url(#k0)"><rect x="360" y="326" width="860" height="54" fill="#2370cd"/><rect x="659" y="326" width="300" height="54" fill="#1b3f66"/></g>
+<text x="509" y="360" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+<text x="809" y="360" font-size="20" font-weight="600" text-anchor="middle" fill="#cce3fd">slate</text>
+<text x="1090" y="360" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+<text x="60" y="435" font-size="23" font-weight="600" text-anchor="start" fill="#f0f6fc">RTMP, English</text>
+<clipPath id="k1"><rect x="360" y="400" width="860" height="54" rx="12"/></clipPath><g clip-path="url(#k1)"><rect x="360" y="400" width="860" height="54" fill="#2370cd"/><rect x="659" y="400" width="300" height="54" fill="#1b3f66"/></g>
+<text x="509" y="434" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+<text x="809" y="434" font-size="20" font-weight="600" text-anchor="middle" fill="#cce3fd">slate</text>
+<text x="1090" y="434" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+<text x="60" y="509" font-size="23" font-weight="600" text-anchor="start" fill="#f0f6fc">SRT, 8 audio channels</text>
+<clipPath id="k2"><rect x="360" y="474" width="860" height="54" rx="12"/></clipPath><g clip-path="url(#k2)"><rect x="360" y="474" width="860" height="54" fill="#2370cd"/><rect x="659" y="474" width="300" height="54" fill="#1b3f66"/></g>
+<text x="509" y="508" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+<text x="809" y="508" font-size="20" font-weight="600" text-anchor="middle" fill="#cce3fd">slate</text>
+<text x="1090" y="508" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+</g></svg>

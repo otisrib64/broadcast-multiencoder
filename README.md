@@ -16,7 +16,10 @@
 
 </div>
 
-<img src="docs/images/input-loss.png" alt="The camera is unplugged and plugged back. The output goes from live to slate to live without a missing frame.">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss-dark.svg">
+  <img src="docs/images/input-loss-light.svg" alt="The camera is unplugged for four seconds. Three destinations go from live to slate to live and never stop.">
+</picture>
 
 When a camera link drops, most encoders drop the stream with it. The platform closes the session, and viewers see an error.
 
@@ -26,6 +29,28 @@ It runs on Linux, in Docker, one container per program, on an NVIDIA GPU or on t
 
 > [!WARNING]
 > **Pre-release.** It passed 8 h of failures on a GPU, but it has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
+
+## Why it exists
+
+OBS and vMix are good at producing a show. Neither meets a demand we see in the market: a stable, Linux-based encoder that runs unattended, with many audio channels, many destinations, and high picture quality. This project wants to be that encoder, open to everyone and built on [GStreamer](https://gstreamer.freedesktop.org/).
+
+**It is made with AI, and it needs the community** to reach that level: people who work in live production, know GStreamer or Rust, or have equipment to test. Criticism is as welcome as code. Open an [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) or write to **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, in English or Portuguese.
+
+## Where we want to get
+
+Big goals, on purpose. None of the right column exists yet, and none has a date.
+
+| | Today | The dream |
+|---|---|---|
+| **Video inputs** | One SRT input per program, 8 programs tested on one server | 8 or more inputs per server, mixing SDI, SRT, NDI, OMT, and ST 2110 |
+| **Audio** | Up to 64 channels per program in the engine, 8 in the long tests | 16 or more channels per program, proven for days on real SDI |
+| **Processing** | One GPU | Several GPUs, with programs spread among them and moved when one fails |
+| **Outputs** | SRT and RTMP | Also NDI, OMT, ST 2110, and Enhanced RTMP |
+| **Network** | Whatever the system provides | Several network cards: separate media and control, and two paths for the same stream |
+| **Operation** | HTTP API and metrics | One organized dashboard with preview, audio meters, and alarms for every program |
+| **Picture** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2, and native 1080i |
+
+Is one of these your specialty? [Come and help](#contributing). What comes first is in the [roadmap](docs/roadmap.md).
 
 ## Quick start
 
@@ -79,14 +104,14 @@ flowchart LR
 
 [Architecture](docs/architecture.md) · [Contingency](docs/contingency.md) · [Outputs](docs/outputs-srt-rtmp.md)
 
-## A mix for each destination
+## Same video, different audio
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/audio-matrix-dark.svg">
   <img src="docs/images/audio-matrix-light.svg" alt="Eight program channels feeding three destinations, each with its own mix">
 </picture>
 
-Channels are discrete: numbered and named, never treated as surround. Gains change on air without a click. [Audio matrix](docs/audio-matrix.md)
+Every destination gets the same video. The audio can be mixed to stereo or kept in separate channels. Channels are discrete: numbered and named, never treated as surround. Gains change on air without a click. [Audio matrix](docs/audio-matrix.md)
 
 ## Tested by breaking it
 

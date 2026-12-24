@@ -16,7 +16,10 @@
 
 </div>
 
-<img src="docs/images/input-loss.png" alt="A câmera é desligada e religada. A saída passa de ao vivo para a tela de espera e volta, sem perder um quadro.">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss.pt-BR-dark.svg">
+  <img src="docs/images/input-loss.pt-BR-light.svg" alt="A câmera fica desligada por quatro segundos. Três destinos passam de ao vivo para a tela de espera e voltam, sem parar.">
+</picture>
 
 Quando o link da câmera cai, a maioria dos encoders derruba a transmissão junto. A plataforma encerra a sessão e o público vê uma mensagem de erro.
 
@@ -26,6 +29,28 @@ Roda em Linux, com Docker, um container por programa, em GPU NVIDIA ou só na CP
 
 > [!WARNING]
 > **Pré-lançamento.** Passou por 8 h de falhas em GPU, mas ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
+
+## Por que ele existe
+
+OBS e vMix são bons para produzir um programa. Nenhum dos dois atende bem a uma demanda que vemos no mercado: um encoder estável, baseado em Linux, que rode sozinho, com muitos canais de áudio, vários destinos e alta qualidade de imagem. Este projeto quer ser esse encoder, aberto a todos e baseado no [GStreamer](https://gstreamer.freedesktop.org/).
+
+**Ele é feito com IA e precisa do apoio da comunidade** para chegar a esse nível: gente que trabalha com transmissão ao vivo, conhece GStreamer ou Rust, ou tem equipamento para testar. Críticas são tão bem-vindas quanto código. Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
+
+## Aonde queremos chegar
+
+São metas grandes, de propósito. Nada da coluna da direita existe ainda, e nada tem data.
+
+| | Hoje | O sonho |
+|---|---|---|
+| **Entradas de vídeo** | Uma entrada SRT por programa, com 8 programas testados em um servidor | 8 entradas ou mais por servidor, misturando SDI, SRT, NDI, OMT e ST 2110 |
+| **Áudio** | Até 64 canais por programa no engine, 8 nos testes longos | 16 canais ou mais por programa, comprovados por dias em SDI de verdade |
+| **Processamento** | Uma GPU | Várias GPUs, com os programas distribuídos entre elas e transferidos quando uma falhar |
+| **Saídas** | SRT e RTMP | Também NDI, OMT, ST 2110 e Enhanced RTMP |
+| **Rede** | A que o sistema oferecer | Várias placas de rede: mídia separada do controle, e dois caminhos para o mesmo sinal |
+| **Operação** | API HTTP e métricas | Um dashboard organizado, com preview, medidores de áudio e alarmes de todos os programas |
+| **Imagem** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2 e 1080i nativo |
+
+Uma dessas é a sua especialidade? [Venha ajudar](#como-ajudar). O que vem primeiro está nos [próximos passos](docs/roadmap.md).
 
 ## Teste em casa
 
@@ -79,14 +104,14 @@ flowchart LR
 
 [Arquitetura](docs/architecture.md) · [Contingência](docs/contingency.md) · [Saídas](docs/outputs-srt-rtmp.md) (documentação em inglês)
 
-## Um mix para cada destino
+## Mesmo vídeo, áudio diferente
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/audio-matrix-dark.svg">
   <img src="docs/images/audio-matrix-light.svg" alt="Oito canais do programa alimentando três destinos, cada um com seu mix">
 </picture>
 
-Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
+Todos os destinos recebem o mesmo vídeo. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
 
 ## Testado na base da pancada
 

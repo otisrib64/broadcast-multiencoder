@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 600" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-label="A câmera fica desligada por quatro segundos. Três destinos passam de ao vivo para a tela de espera e voltam, sem parar.">
+<rect width="1280" height="600" rx="20" fill="#f6f8fa"/>
+<g transform="translate(0 0)">
+<text x="60" y="104" font-size="58" font-weight="700" letter-spacing="-1.2" fill="#1f2328">A câmera cai.</text>
+<text x="60" y="172" font-size="58" font-weight="700" letter-spacing="-1.2" fill="#1f2328">A transmissão continua.</text>
+<text x="60" y="285" font-size="23" font-weight="600" text-anchor="start" fill="#1f2328">Câmera</text>
+<path d="M363 278H572M859 278H1217" stroke="#59636e" stroke-width="6" stroke-linecap="round"/><path d="M590 278H845" stroke="#b3bcc6" stroke-width="4" stroke-linecap="round" stroke-dasharray="1 13"/>
+<text x="715" y="256" font-size="20" font-weight="400" text-anchor="middle" fill="#59636e">desligada por 4 s</text>
+<text x="60" y="361" font-size="23" font-weight="600" text-anchor="start" fill="#1f2328">RTMP em português</text>
+<clipPath id="k0"><rect x="360" y="326" width="860" height="54" rx="12"/></clipPath><g clip-path="url(#k0)"><rect x="360" y="326" width="860" height="54" fill="#257de0"/><rect x="659" y="326" width="300" height="54" fill="#a9cdf6"/></g>
+<text x="509" y="360" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+<text x="809" y="360" font-size="20" font-weight="600" text-anchor="middle" fill="#0e3d7e">tela de espera</text>
+<text x="1090" y="360" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+<text x="60" y="435" font-size="23" font-weight="600" text-anchor="start" fill="#1f2328">RTMP em inglês</text>
+<clipPath id="k1"><rect x="360" y="400" width="860" height="54" rx="12"/></clipPath><g clip-path="url(#k1)"><rect x="360" y="400" width="860" height="54" fill="#257de0"/><rect x="659" y="400" width="300" height="54" fill="#a9cdf6"/></g>
+<text x="509" y="434" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+<text x="809" y="434" font-size="20" font-weight="600" text-anchor="middle" fill="#0e3d7e">tela de espera</text>
+<text x="1090" y="434" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+<text x="60" y="509" font-size="23" font-weight="600" text-anchor="start" fill="#1f2328">SRT, 8 canais de áudio</text>
+<clipPath id="k2"><rect x="360" y="474" width="860" height="54" rx="12"/></clipPath><g clip-path="url(#k2)"><rect x="360" y="474" width="860" height="54" fill="#257de0"/><rect x="659" y="474" width="300" height="54" fill="#a9cdf6"/></g>
+<text x="509" y="508" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+<text x="809" y="508" font-size="20" font-weight="600" text-anchor="middle" fill="#0e3d7e">tela de espera</text>
+<text x="1090" y="508" font-size="20" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+</g></svg>

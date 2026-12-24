@@ -1,6 +1,9 @@
 # Contingency: when the input fails
 
-<img src="images/input-loss.png" alt="Output frames before, during, and after losing the input: live, slate, live">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/input-loss-dark.svg">
+  <img src="images/input-loss-light.svg" alt="The camera is unplugged for four seconds. Three destinations go from live to slate to live and never stop.">
+</picture>
 
 - **Confirmed input loss** (no new frame for `failover_confirm_ms`) → hard cut to the slate (PNG, or black) and silence. Resolution, frame rate, and timestamps continue unchanged.
 - **Recovery** when frames arrive without gaps for `recovery_confirm_ms`. A gap longer than 250 ms restarts the window, so an unstable link does not flap on air.
