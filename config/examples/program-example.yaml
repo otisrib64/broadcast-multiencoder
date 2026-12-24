@@ -43,11 +43,11 @@ video_profiles:
     codec: h264
     encoder: nvenc          # nvenc | openh264 (CPU, progressive) | x264 (QA image only)
     resolution: 1920x1080
-    fps: 30000/1001         # frames/s, not fields: 1080i59.94 = 30000/1001
-    interlaced: preserve    # preserve | deinterlace
+    fps: 60000/1001         # frames/s; deinterlacing yields one frame per field
+    interlaced: deinterlace # NVENC cannot encode fields; preserve (x264 only) needs 30000/1001
     rate_control: cbr
     bitrate_kbps: 6000
-    gop_frames: 60          # 2 s
+    gop_frames: 120         # 2 s
     preset: p5
     tune: hq
     bframes: 2
