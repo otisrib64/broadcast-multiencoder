@@ -413,6 +413,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "full_range_input": (full_range_input, {}),
     }
     available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
+    available["contribution_input"] = (
+        baseline, {"interlaced": True, "deinterlace": True, "is_contribution": True, "bframes": bframes})
     if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
     return available

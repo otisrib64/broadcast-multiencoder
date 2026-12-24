@@ -140,6 +140,21 @@ def full_range_feed() -> Path:
     return path
 
 
+def contribution_feed() -> Path:
+    """The interlaced signal in 4:2:2 10-bit, as contribution encoders send it. GPUs do not decode it."""
+    source = feed(interlaced=True)
+    path = source.with_name(f"{source.stem}-422-10bit.ts")
+    if not path.exists():
+        partial = path.with_suffix(".partial")
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-i", str(source), "-map", "0", "-c", "copy",
+             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv422p10le", "-b:v", "12M", "-g", "30",
+             "-flags", "+ildct+ilme", "-x264-params", "tff=1", "-muxdelay", "0", "-f", "mpegts", str(partial)],
+            check=True, timeout=300)
+        partial.rename(path)
+    return path
+
+
 def cpu_times() -> tuple[int, int]:
     """Total and idle jiffies of the whole machine."""
     fields = [int(value) for value in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
@@ -149,7 +164,7 @@ def cpu_times() -> tuple[int, int]:
 class Rig:
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
-                 network: Sequence[str] = (), has_rollover: bool = False,
+                 network: Sequence[str] = (), has_rollover: bool = False, is_contribution: bool = False,
                  calls_sender: bool = False, is_output_listener: bool = False) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -162,6 +177,7 @@ class Rig:
         self.sender_port, self.output_port = (port + 4, port + 5) if network else (self.in_port, self.srt_port)
         self.network = network
         self.has_rollover = has_rollover
+        self.is_contribution = is_contribution
         self.calls_sender = calls_sender
         self.is_output_listener = is_output_listener
         self.interlaced = interlaced
@@ -241,8 +257,13 @@ paths:
         return f"srt://127.0.0.1:{self.sender_port}?mode={'listener' if self.calls_sender else 'caller'}&passphrase={PASSPHRASE}"
 
     def start_sender(self, seconds: float, source: Path | None = None) -> None:
-        recorded = source or (rollover_feed() if self.has_rollover else feed(self.interlaced))
+        recorded = source or self._feed()
         self._spawn("sender", [sys.executable, "tests/e2e/replay.py", self._input_uri(), str(recorded), str(seconds)])
+
+    def _feed(self) -> Path:
+        if self.is_contribution:
+            return contribution_feed()
+        return rollover_feed() if self.has_rollover else feed(self.interlaced)
 
     def start_silent_client(self) -> None:
         self._spawn("silent_client", [sys.executable, "tests/e2e/silent_client.py", self._input_uri()])
