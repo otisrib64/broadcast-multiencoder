@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
-from rig import (PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, run_tool)
+from rig import (PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, feed, run_tool)
 from transport import analyze_timeline, analyze_transport
 
 BASE_PORT: Final[int] = 21000
@@ -114,13 +114,17 @@ def _live_spans(levels: list[tuple[float, float]], threshold: float) -> list[tup
     return spans
 
 
+def _luma(capture: Path) -> list[tuple[float, float]]:
+    return _levels(capture, "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "YAVG")
+
+
 def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0) -> list[tuple[float, float]]:
     """Spans of live picture, read from the content itself.
 
     Sound must come up with the picture. On a loss it falls silent first, by design:
     the last frame is held until the failover is confirmed.
     """
-    luma = _levels(capture, "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "YAVG")
+    luma = _luma(capture)
     volume = _levels(capture, "0:a:0", "-af",
                      "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level", "RMS_level")
     origin = min(luma[0][0], volume[0][0])
@@ -137,6 +141,7 @@ def finish(report: Report, rig: Rig) -> None:
     status = rig.status() or {}
     report.info("engine", {k: status.get("liveness", {}).get(k) for k in (
         "ingest_frames_dropped_total", "audio_clipped_samples_total", "process_open_fds", "process_rss_bytes")})
+    report.info("machine CPU in use", f"{rig.cpu_busy():.0%}")
     code = rig.stop_engine()
     report.check("engine: clean exit on SIGTERM", code == 0, f"code {code}")
     log = rig.engine_log.read_text()
@@ -177,6 +182,25 @@ def baseline(rig: Rig, report: Report) -> None:
         check_channels(report, "RTMP mix", live, expected_mix())
 
 
+def growing_input(rig: Rig, report: Report) -> None:
+    """The sender announces its audio tracks one by one; the connection must survive that."""
+    capture = on_air(rig)
+    rig.start_growing_sender(12)
+    live_after = rig.wait_live(20)
+    report.check("on air within 5 s", live_after < 5, f"{live_after:.2f} s")
+    time.sleep(7)
+    ended = rig.events("ingest_session_ended")
+    report.check("one input session", not ended, "; ".join(event["reason"] for event in ended))
+    finish(report, rig)
+    check_continuous(report, "SRT", capture)
+    # Sound is judged once every track is there: until then output track 1 changes source.
+    luma = _luma(capture)
+    pictures = [(start - luma[0][0], end - luma[0][0]) for start, end in _live_spans(luma, BLACK_LUMA)]
+    report.check("SRT: live picture never interrupted", len(pictures) == 1, f"{len(pictures)} spans")
+    grown = cut(capture, pictures[-1][1] - 3.5, 3, "grown.ts")
+    check_channels(report, "SRT with every track", grown, expected_tracks(4))
+
+
 def input_loss(rig: Rig, report: Report) -> None:
     """Kills the contribution encoder mid-stream; a new one arrives with a new timeline."""
     capture = on_air(rig)
@@ -210,6 +234,7 @@ def destination_loss(rig: Rig, report: Report) -> None:
     capture = on_air(rig)
     rig.start_sender(30)
     rig.wait_live()
+    time.sleep(2.5)  # The server opens its recording only after a full GOP.
 
     def rtmp_state(state: str) -> Callable[[], bool]:
         return lambda: rig.destination("rtmp")["state"]["state"] == state
@@ -282,6 +307,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available: dict[str, Scenario] = {
         "baseline_progressive": (baseline, {"bframes": bframes}),
         "input_loss": (input_loss, {"bframes": bframes}),
+        "growing_input": (growing_input, {}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
     }
@@ -313,6 +339,8 @@ def main() -> int:
     unknown = set(selected) - set(available)
     if unknown:
         parser.error(f"unknown scenario {sorted(unknown)}; available: {sorted(available)}")
+    for interlaced in {bool(available[name][1].get("interlaced")) for name in selected}:
+        feed(interlaced)
     with ThreadPoolExecutor(args.jobs) as pool:
         futures = [pool.submit(run_scenario, i, name, available[name], args.encoder) for i, name in enumerate(selected)]
         results = [future.result() for future in futures]
