@@ -1,6 +1,8 @@
 # Third-Party Notices & License Boundaries
 
-This project is dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LICENSE-APACHE) / [LICENSE-MIT](LICENSE-MIT)).
+This project is licensed under **`GPL-2.0-or-later`** ([LICENSE](LICENSE)). Revisions before the license change were offered under `Apache-2.0 OR MIT`, and copies obtained then keep those terms.
+
+**Binaries are effectively GPL-3.0-or-later.** The engine and the control service link `sync_wrapper`, which is Apache-2.0 only. That license is compatible with GPL version 3 but not with version 2, so the "or later" option is what allows distribution. Whoever distributes a binary or an image must also offer the corresponding source.
 
 ## Third-Party Components and Referenced Patterns
 
@@ -16,9 +18,10 @@ This project is dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LI
 | **`TSDuck`** | BSD-2-Clause | External tool used only in `docker/Dockerfile.qa` / CI | Excluded from the production image. |
 | **`nv-codec-headers`** | MIT | Headers for runtime NVENC/NVDEC access | Proprietary driver is provided by the host. |
 
-## Mandatory Image Boundaries (Zero-GPL / No Bundled Proprietary SDKs)
+## Mandatory Image Boundaries (No GPL Media Libraries / No Bundled Proprietary SDKs)
 
 1. **Production image (`docker/Dockerfile.engine`):**
+   - The project is GPL, but its media libraries stay LGPL or permissive ("Zero-GPL" in this repository refers to them).
    - **Must not** include `gstreamer1.0-plugins-ugly`, `libx264`, `libx265`, `fdk-aac`, `libobs`, or FFmpeg builds compiled with `--enable-gpl` / `--enable-nonfree`.
    - Files enter by allowlist: `docker/collect-runtime.sh` copies the listed plugins and their `ldd` closure, and fails if the source package of any file is missing from `docker/runtime-licenses.tsv`.
    - `docker/zero-gpl-gate.sh` runs in the build and in CI: it checks licenses, plugin and codec inventory, and the FFmpeg configuration actually compiled in. CI also proves that it rejects injected GPL codecs.

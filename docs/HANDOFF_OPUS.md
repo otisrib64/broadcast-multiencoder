@@ -3,7 +3,7 @@
 # Technical Handoff for Opus 5.6 — `broadcast-multiencoder`
 
 - **Prepared:** 2026-12-23
-- **Repository:** `https://github.com/otisrib64/broadcast-multiencoder` (default branch: `main`, dual-licensed `Apache-2.0 OR MIT`)
+- **Repository:** `https://github.com/otisrib64/broadcast-multiencoder` (default branch: `main`, `GPL-2.0-or-later` since 2026-12-23)
 - **Purpose:** Give Opus 5.6 an accurate, unvarnished engineering baseline so it can focus directly on the hardest systems/media problems (live Rust ↔ GStreamer runtime, real CBR/T-STD tuning, Ada vs. Blackwell 1080i strategy, and Proxmox GPU/DeckLink qualification) without rediscovering the codebase or trusting unverified claims.
 
 ---

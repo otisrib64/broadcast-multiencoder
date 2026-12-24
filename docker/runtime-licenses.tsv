@@ -1,5 +1,5 @@
 package	license
-broadcast-multiencoder	Apache-2.0 OR MIT
+broadcast-multiencoder	GPL-2.0-or-later
 ffmpeg-lgpl	LGPL-2.1-or-later
 glib-networking	LGPL-2.1-or-later
 gstreamer1.0-libav	LGPL-2.0-or-later

@@ -1,6 +1,6 @@
 # broadcast-multiencoder
 
-Open-source (`Apache-2.0 OR MIT`, Zero-GPL production image) multichannel broadcast encoder for Linux built on **Rust + GStreamer ≥ 1.28**: runs **one isolated Docker container per program**, ingests SRT (and planned Blackmagic DeckLink SDI), processes video + discrete audio channels (`channel-mask=0`), supports independent configurable A/V delays and strict CBR (distinct elementary video bitrate vs. MPEG-TS transport muxrate), and delivers to isolated **SRT** and **RTMP** destinations with input keep-alive and centralized API/Prometheus control.
+Free software (`GPL-2.0-or-later`) multichannel broadcast encoder for Linux built on **Rust + GStreamer ≥ 1.28**: runs **one isolated Docker container per program**, ingests SRT (and planned Blackmagic DeckLink SDI), processes video + discrete audio channels (`channel-mask=0`), supports independent configurable A/V delays and strict CBR (distinct elementary video bitrate vs. MPEG-TS transport muxrate), and delivers to isolated **SRT** and **RTMP** destinations with input keep-alive and centralized API/Prometheus control.
 
 ## Current status (`v0.2.0-dev`)
 
@@ -10,7 +10,7 @@ Works on CPU, end to end, in CI. **Not yet run on NVENC or DeckLink hardware**, 
 |---|---|---|
 | Live engine: SRT in, SRT/RTMP out, slate, delays, 8-channel matrix | ✅ CPU | `tests/e2e/run.py`: real senders, servers, and failures |
 | Control API, WebSocket, Prometheus, bearer token | ✅ CPU | `crates/control/tests`, E2E |
-| Zero-GPL production image | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
+| Production image without GPL codecs | ✅ | Allowlist, LGPL FFmpeg build, and a gate that CI proves can fail |
 | Four engines on one machine | ✅ CPU | [Measurements](docs/audit-2026-12.md#measurements) |
 | NVENC (RTX 4070 Ti), 1080i on Ada, picture quality vs. OBS | ⏸ needs hardware | `bench/` |
 | DeckLink SDI input | ⬜ not implemented | |
@@ -82,7 +82,12 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/bench.py --engines 4
 - Research: [Ada vs. Blackwell & DeckLink](docs/research/ada-vs-blackwell-decklink.md) · [NVENC & Docker](docs/research/nvenc-docker.md) · [Inputs](docs/research/inputs.md) · [libobs](docs/research/libobs.md) · [Licenses](docs/research/licenses.md)
 - Subsystem guides: [Audio matrix](docs/audio-matrix.md) · [SRT/RTMP outputs](docs/outputs-srt-rtmp.md) · [Contingency](docs/contingency.md) · [Qualification bench E1–E4](bench/README.md) · [Risks](docs/risks.md)
 
+## Contributing
+
+Contributions are welcome, and so are test reports from real hardware: NVENC and DeckLink are exactly what is missing. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Security & Licensing
 
-- Dual-licensed under **`Apache-2.0 OR MIT`** ([LICENSE-APACHE](LICENSE-APACHE), [LICENSE-MIT](LICENSE-MIT), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- Free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License**, version 2 or (at your option) any later version ([LICENSE](LICENSE)). It comes with no warranty. If you distribute a modified version, you must offer its source code under the same license.
+- Third-party components: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - RTMP stream keys, SRT passphrases, and `.env` files are **never** committed; YAML configs accept only uppercase `*_env` variable names, and logs/API errors enforce fail-closed redaction.
