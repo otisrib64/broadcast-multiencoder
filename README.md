@@ -16,7 +16,10 @@
 
 </div>
 
-<img src="docs/images/input-loss.png" alt="The camera is unplugged and plugged back. The output goes from live to slate to live without a missing frame.">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss-dark.svg">
+  <img src="docs/images/input-loss-light.svg" alt="The camera is unplugged for four seconds. The stream goes from live to slate to live and never stops.">
+</picture>
 
 When a camera link drops, most encoders drop the stream with it. The platform closes the session, and viewers see an error.
 

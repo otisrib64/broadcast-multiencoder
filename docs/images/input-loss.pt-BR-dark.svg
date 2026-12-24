@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 200" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-label="A câmera fica desligada por quatro segundos. A transmissão passa de ao vivo para a tela de espera e volta, sem parar.">
+<text x="20" y="67" font-size="20" font-weight="600" text-anchor="start" fill="#f0f6fc">Câmera</text>
+<path d="M200 60H383M629 60H940" stroke="#9198a1" stroke-width="4" stroke-linecap="round"/>
+<path d="M397 60H617" stroke="#3d444d" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 10"/>
+<text x="506" y="38" font-size="16" font-weight="400" text-anchor="middle" fill="#9198a1">desligada por 4 s</text>
+<text x="20" y="157" font-size="20" font-weight="600" text-anchor="start" fill="#f0f6fc">Transmissão</text>
+<clipPath id="r"><rect x="200" y="122" width="740" height="56" rx="12"/></clipPath>
+<g clip-path="url(#r)"><rect x="200" y="122" width="740" height="56" fill="#338ced"/><rect x="457" y="122" width="258" height="56" fill="#1b3f66"/></g>
+<text x="329" y="156" font-size="18" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text><text x="586" y="156" font-size="18" font-weight="600" text-anchor="middle" fill="#cce3fd">tela de espera</text><text x="828" y="156" font-size="18" font-weight="600" text-anchor="middle" fill="#ffffff">ao vivo</text>
+</svg>

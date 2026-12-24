@@ -16,7 +16,10 @@
 
 </div>
 
-<img src="docs/images/input-loss.png" alt="A câmera é desligada e religada. A saída passa de ao vivo para a tela de espera e volta, sem perder um quadro.">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss.pt-BR-dark.svg">
+  <img src="docs/images/input-loss.pt-BR-light.svg" alt="A câmera fica desligada por quatro segundos. A transmissão passa de ao vivo para a tela de espera e volta, sem parar.">
+</picture>
 
 Quando o link da câmera cai, a maioria dos encoders derruba a transmissão junto. A plataforma encerra a sessão e o público vê uma mensagem de erro.
 

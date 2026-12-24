@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 200" font-family="-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-label="The camera is unplugged for four seconds. The stream goes from live to slate to live and never stops.">
+<text x="20" y="67" font-size="20" font-weight="600" text-anchor="start" fill="#1f2328">Camera</text>
+<path d="M200 60H383M629 60H940" stroke="#59636e" stroke-width="4" stroke-linecap="round"/>
+<path d="M397 60H617" stroke="#c4cbd3" stroke-width="3" stroke-linecap="round" stroke-dasharray="1 10"/>
+<text x="506" y="38" font-size="16" font-weight="400" text-anchor="middle" fill="#59636e">unplugged for 4 s</text>
+<text x="20" y="157" font-size="20" font-weight="600" text-anchor="start" fill="#1f2328">Stream</text>
+<clipPath id="r"><rect x="200" y="122" width="740" height="56" rx="12"/></clipPath>
+<g clip-path="url(#r)"><rect x="200" y="122" width="740" height="56" fill="#257de0"/><rect x="457" y="122" width="258" height="56" fill="#a9cdf6"/></g>
+<text x="329" y="156" font-size="18" font-weight="600" text-anchor="middle" fill="#ffffff">live</text><text x="586" y="156" font-size="18" font-weight="600" text-anchor="middle" fill="#0e3d7e">slate</text><text x="828" y="156" font-size="18" font-weight="600" text-anchor="middle" fill="#ffffff">live</text>
+</svg>
