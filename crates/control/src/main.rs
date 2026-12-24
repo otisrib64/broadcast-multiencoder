@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::{anyhow, bail, Context, Result};
 use bme_control::{build_router, ControlStore, EngineClient};
 use bme_core::{redact_secrets, ProgramConfig};
-use bme_service::{check_exposure, log_event, shutdown_signal, ApiToken, Level};
+use bme_service::{check_exposure, flush_logs, log_event, shutdown_signal, ApiToken, Level};
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -101,12 +101,14 @@ async fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match serve(&args).await {
+    let code = match serve(&args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let error = redact_secrets(&format!("{err:#}"));
             log_event(Level::Error, "bme_control", json!({ "error": error }));
             ExitCode::FAILURE
         }
-    }
+    };
+    flush_logs();
+    code
 }

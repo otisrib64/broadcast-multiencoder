@@ -2,13 +2,17 @@
 //! fail-closed bind policy, shutdown signals, and single-line JSON logs.
 
 use std::io::Write;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, LazyLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
-use axum::middleware::{from_fn_with_state, Next};
+use axum::http::uri::Authority;
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
@@ -23,8 +27,78 @@ pub enum Level {
     Error,
 }
 
-/// Writes one JSON log line to stderr. A closed stderr must never take the program off air.
+const LOG_QUEUE_LINES: usize = 1024;
+
+enum LogMessage {
+    Line(String),
+    Flush(SyncSender<()>),
+}
+
+/// Writes lines from its own thread. Whoever reads our stderr may stop reading (a full disk under
+/// the container log, a paused terminal), and the write then blocks for as long as that lasts.
+struct Logger {
+    queue: SyncSender<LogMessage>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Logger {
+    fn start(output: impl Write + Send + 'static) -> Self {
+        let (queue, messages) = sync_channel(LOG_QUEUE_LINES);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_lines = dropped.clone();
+        // Without the thread every line is counted as dropped; the program goes on.
+        let _ = thread::Builder::new()
+            .name("log".into())
+            .spawn(move || write_lines(output, &messages, &dropped_lines));
+        Self { queue, dropped }
+    }
+
+    fn write(&self, line: String) {
+        if self.queue.try_send(LogMessage::Line(line)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self, timeout: Duration) {
+        let (done, flushed) = sync_channel(1);
+        if self.queue.try_send(LogMessage::Flush(done)).is_ok() {
+            let _ = flushed.recv_timeout(timeout);
+        }
+    }
+}
+
+fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped: &AtomicU64) {
+    for message in messages {
+        match message {
+            // A closed stderr must never take the program off air.
+            LogMessage::Line(line) => {
+                let _ = writeln!(output, "{line}");
+            }
+            LogMessage::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+        let lost = dropped.swap(0, Ordering::Relaxed);
+        if lost > 0 {
+            let line = log_line(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
+            let _ = writeln!(output, "{line}");
+        }
+    }
+}
+
+static STDERR: LazyLock<Logger> = LazyLock::new(|| Logger::start(std::io::stderr()));
+
+/// Queues one JSON log line for stderr. Never blocks.
 pub fn log_event(level: Level, operation: &str, fields: Value) {
+    STDERR.write(log_line(level, operation, fields));
+}
+
+/// Call before the process exits, or the last lines are lost.
+pub fn flush_logs() {
+    STDERR.flush(Duration::from_secs(1));
+}
+
+fn log_line(level: Level, operation: &str, fields: Value) -> String {
     let mut line = Map::new();
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -35,7 +109,7 @@ pub fn log_event(level: Level, operation: &str, fields: Value) {
     if let Value::Object(extra) = fields {
         line.extend(extra);
     }
-    let _ = writeln!(std::io::stderr().lock(), "{}", Value::Object(line));
+    Value::Object(line).to_string()
 }
 
 /// Shared bearer token. `Debug` is intentionally not implemented.
@@ -89,11 +163,39 @@ async fn require_token(State(token): State<ApiToken>, request: Request, next: Ne
     (StatusCode::UNAUTHORIZED, body).into_response()
 }
 
-/// Requires the token on every route of `router`; `None` (loopback only) leaves it open.
+fn is_loopback(authority: &Authority) -> bool {
+    let host = authority.host().trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Browsers send `Origin` with a cross-site command and the attacker's name in `Host` after DNS
+/// rebinding. Command-line clients send neither.
+fn comes_from_this_machine(headers: &HeaderMap) -> bool {
+    let text = |name| headers.get(name).map(|value| value.to_str().unwrap_or(""));
+    let is_local_host = text(header::HOST)
+        .is_none_or(|host| host.parse().is_ok_and(|authority| is_loopback(&authority)));
+    let is_local_origin = text(header::ORIGIN).is_none_or(|origin| {
+        let uri = origin.parse::<Uri>().ok();
+        uri.is_some_and(|uri| uri.authority().is_some_and(is_loopback))
+    });
+    is_local_host && is_local_origin
+}
+
+async fn require_local_client(request: Request, next: Next) -> Response {
+    if comes_from_this_machine(request.headers()) {
+        return next.run(request).await;
+    }
+    let reason = format!("without {TOKEN_ENV}, only local clients are accepted");
+    (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response()
+}
+
+/// Requires the token on every route of `router`. `None` is possible on loopback only, and still
+/// refuses web pages: any site the operator visits could otherwise command the program.
 pub fn protect(router: Router, token: Option<ApiToken>) -> Router {
     match token {
         Some(token) => router.layer(from_fn_with_state(token, require_token)),
-        None => router,
+        None => router.layer(from_fn(require_local_client)),
     }
 }
 
@@ -167,5 +269,92 @@ mod tests {
         assert!(check_exposure(public, Some(&token)).is_ok());
         assert!(check_exposure(local, None).is_ok());
         assert!(ApiToken::new("short").is_err());
+    }
+
+    async fn tokenless_status(host: Option<&str>, origin: Option<&str>) -> StatusCode {
+        let router = protect(Router::new().route("/", get(|| async { "ok" })), None);
+        let headers = [(header::HOST, host), (header::ORIGIN, origin)];
+        let request = headers
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .fold(Request::builder().uri("/"), |r, (name, value)| {
+                r.header(name, value)
+            });
+        let request = request.body(Body::empty()).unwrap();
+        router.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn refuses_web_pages_when_there_is_no_token() {
+        let local = Some("127.0.0.1:8080");
+        let accepted = [
+            (local, None),
+            (None, None),
+            (Some("localhost:8080"), Some("http://localhost:3000")),
+            (Some("[::1]:8080"), Some("http://[::1]:8080")),
+        ];
+        for (host, origin) in accepted {
+            let status = tokenless_status(host, origin).await;
+            assert_eq!(status, StatusCode::OK, "{host:?} {origin:?}");
+        }
+        let refused = [
+            (local, Some("https://attacker.example")),
+            (local, Some("null")),
+            (local, Some("http://127.0.0.1.attacker.example")),
+            (Some("rebound.attacker.example:8080"), None),
+        ];
+        for (host, origin) in refused {
+            let status = tokenless_status(host, origin).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host:?} {origin:?}");
+        }
+    }
+
+    /// A pipe whose reader stopped reading.
+    struct Stuck;
+
+    impl Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            loop {
+                std::thread::park();
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn logging_never_waits_for_a_stuck_reader() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let logger = Logger::start(Stuck);
+            for _ in 0..10 * LOG_QUEUE_LINES {
+                logger.write("line".into());
+            }
+            logger.flush(Duration::from_millis(50));
+            let _ = done.send(());
+        });
+        assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn flushing_waits_for_every_line_already_logged() {
+        #[derive(Clone, Default)]
+        struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = Shared::default();
+        let logger = Logger::start(output.clone());
+        (0..100).for_each(|n| logger.write(n.to_string()));
+        logger.flush(Duration::from_secs(5));
+        let written = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(written.lines().count(), 100);
     }
 }
