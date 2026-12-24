@@ -9,12 +9,142 @@ Version 0.2 is in development. The engine runs end to end and has survived 8 h o
 | | Step | Done when |
 |---|---|---|
 | 1 | **27 h soak** on a GPU, with failures | Nothing grows and nothing drops |
-| 2 | **Off-air pilot** next to a production encoder, with a real SRT receiver | Several full events without intervention |
-| 3 | **Web panel** and **Companion module** | An operator runs a program without calling the API by hand |
+| 2 | **Free audio mapping inside each program** ([what is missing](#priority-free-audio-mapping-inside-each-program)) | Any of the 8 channels goes to any position of any output, on air, in one command, proven by a test |
+| 3 | **Off-air pilot** with 8 audio channels, next to a production encoder, with a real SRT receiver | Several full events without intervention |
+| 4 | **Event API** ([sketch](#after-the-pilot-an-event-api)) | Another system can read what happened, where, when, how, and why |
+| 5 | **16 audio channels** per program ([what is missing](#and-then-from-8-to-16-audio-channels)) | All 16 arrive in the right place in the long tests |
 
-`v1.0.0` comes after step 2.
+`v1.0.0` comes after step 3.
 
 Later, without a date: SDI input with Blackmagic DeckLink (no card to test with yet), several GPUs and network cards, NDI, OMT, ST 2110, Enhanced RTMP, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
+
+### Priority: free audio mapping inside each program
+
+The focus is 4 programs with 8 audio channels each. Inside its own program, every channel must be addressable to any position, for each destination. Example: channel 8 goes to position 1.
+
+The engine already does this mix, from the program file (`tracks`) or one gain at a time through the API ([audio matrix](audio-matrix.md)). Missing:
+
+- One command that applies a whole new mapping at once. Today a swap takes several commands, so the sound passes through a wrong mix on the way.
+- Reading the current mapping through the API. Today it accepts changes but does not show the result.
+- Keeping the mapping after a restart.
+- An end-to-end test with the 8 channels out of order.
+
+### After the pilot: an event API
+
+The priority is not the alarm, it is the information. The encoder reports each event through the API, almost like a log, and any other system decides what to do with it: play a sound, light a lamp, send a message, or investigate later. The encoder itself does not need to sound anything.
+
+A first sketch to discuss, on paper before any code:
+
+| Question | Field | Example |
+|---|---|---|
+| What | `type` | `audio_lost`, `audio_returned`, `input_lost`, `destination_lost` |
+| Where | `program`, `source`, `channels` | `pgm1`, `input`, `[5, 6]` |
+| When | `at`, `duration_ms` | Date and time, and how long it lasted once it ends |
+| How | `details` | The picture went on, two of eight channels stopped |
+| Why | `cause` | `sender_disconnected`, `track_missing`, or `unknown` when the encoder cannot tell |
+
+- **Live and history:** receive events as they happen, and ask for the recent ones afterwards.
+- **Always reported:** every loss and every return. Whoever reads the API chooses which ones to use, so nothing is missed because of a forgotten setting.
+- **Configurable:** what counts as an event. How long a failure lasts before it is reported (default 1 second), how long the signal is steady before it counts as returned (default 3 seconds), and which channels are watched for silence. Audio that **stops arriving** is a failure. Audio that **arrives silent** may be normal, so it is a different event, off until the user picks the channels.
+- **Two ways to configure:** in the program file, read at startup, or by sending the setting through the API while it runs. Both have the same options, and the API shows the ones in use.
+
+Today the API gives the current state and metrics, but no list of events, and it says nothing when the sound is lost and the picture goes on. Audio comes first, and the picture and the destinations use the same format.
+
+### And then: from 8 to 16 audio channels
+
+Each of the 4 programs goes from 8 to 16 channels, with the same free mapping and the same events. The engine already accepts 16 on input, and `aac-8x2` sends them over SRT as eight stereo tracks. Missing: the long tests with 16 channels, and a real SRT receiver that reads all of them.
+
+## Ideas under discussion
+
+Not commitments: nothing here is decided, and none of it holds back a release.
+
+### Freeze on input loss
+
+Today the engine cuts to the slate by itself when the input is lost ([contingency](contingency.md)). In professional productions someone is watching and ready to act, so that choice could belong to them.
+
+By default, the program would hold the last frame, go back to live by itself, and report two [events](#after-the-pilot-an-event-api): one when the input is lost and one when it returns. The destinations stay connected all the time. **Everything here is configurable, per program.** The defaults are only a starting point:
+
+| | Default | Can be changed to |
+|---|---|---|
+| **Input lost** | Freeze the last frame | Cut to the slate by itself |
+| **Input returns** | Live by itself | Wait for the operator to confirm |
+| **Slate**, such as "we will be right back" | None prepared | Prepared by the user, and turned on by the operator or by itself |
+| **Input returns while the slate is on** | The slate leaves the way it came: by itself if it entered by itself, by the operator if the operator turned it on | Always by itself, or always by the operator |
+
+Both events are always reported, and the user decides whether to use them. The sound of an alarm belongs to whoever reads the API, such as a dashboard. The suggested default there is a short sound that stops, or a loop until someone confirms they heard it.
+
+To decide later: the default for what is heard on air during the freeze, also configurable. The engine would not change before the 27 h soak ends, so that the soak stays valid.
+
+### Challenge: freeze on the last clean frame
+
+> [!WARNING]
+> Complex, for the far future. It may change a lot of the engine.
+
+When a signal fails physically, such as a bad cable or connector, the last frame often arrives damaged. Holding it on air looks worse than the failure itself. The program would keep a few recent frames in memory and freeze on the last clean one instead of the last one received.
+
+- **Hard part:** knowing which frame is clean. Going back a fixed number of frames is simpler, but the damage may have started earlier. When the damage happens before the sender's encoder, the stream itself is valid and only the picture shows it.
+- **Trade-off:** the damaged frame can still be seen for a moment before the loss is confirmed. Never showing it means delaying the program.
+- **Two steps:** first go back a fixed number of frames, then find the last clean one automatically. Five frames back is the starting point for the first step: production experience says it avoids many damaged frames, not all. That is 83 ms at 59.94 fps, and about 16 MB of memory in 1080p.
+- Configurable, like the rest: the last frame, how many frames back, or the last clean one.
+
+### The API first, the dashboard as a separate program
+
+The encoder is a base for a broadcast ecosystem. What matters is that any software can read its state and send it commands through the [API](api.md), which has to be complete, well documented, and flexible.
+
+Everything an operator can set should be readable and controllable through the API:
+
+| | Through the API today | Missing |
+|---|---|---|
+| **Input loss** | Force the slate or live, or return to automatic | Freeze, and the options above |
+| **Delay** | Video and audio, on air, for the whole program | |
+| **Audio mapping** | Gain and mute of each channel in each mix, on air | Changing the tracks themselves |
+| **Outputs** | Start, stop, and reconnect | Add, remove, and edit |
+| **Resolution, frame rate, and bitrate** | | All: they are in the program file, read at startup |
+| **Monitoring** | State, live updates, and metrics | Events, audio levels, and picture preview |
+
+**Each destination has its own address, picture quality, and audio mix.** Changing one does not change the others. The delay belongs to the program and is the same for all of its destinations.
+
+Changes would come in two kinds:
+
+- **Real time:** simple and safe on air, applied at once. Examples: freeze, slate, delay, gain, mute, and starting or stopping an output.
+- **Prepared, then confirmed:** complex, or able to interrupt the destinations. The user changes several things, reviews them, and applies them all together with one confirmation. Examples: resolution, frame rate, bitrate, audio tracks, and adding or editing outputs.
+
+To decide later: how changes are saved. Today, those made through the API are lost on restart. An OpenAPI description would help whoever builds on it.
+
+Any dashboard would then be another program that uses this API. People can build their own, or connect the encoder to the software they already have. An **official dashboard**, also a separate program, may come in the far future.
+
+### Scale: from 4 to 8 programs
+
+| | Focus now | The dream |
+|---|---|---|
+| **Programs in parallel, each isolated** | 4 | 8 |
+| **SDI input card** | DeckLink Duo 2, 4 inputs | DeckLink Quad 2, 8 inputs |
+| **Audio channels per program** | 8 | 16 |
+
+Sixteen is the goal, not a step to more: it is what broadcast uses, one SDI signal carries 16 embedded channels, and the same number fits SRT. The engine accepts up to 64, but going further is not a goal.
+
+Eight programs already ran together over SRT. Nothing was tested with SDI yet: there is no card, and the DeckLink and the GPU still have to be proven together in the server's virtual machine.
+
+### Challenge: audio routing across all inputs
+
+> [!WARNING]
+> Complex, for the far future. It crosses the isolation between programs.
+>
+> Not a focus, and nothing is built for it now. The only care today is to keep the door open: new audio settings and API fields should leave room to name another input as the source one day.
+
+Today each program mixes only the audio of its own input. In the ideal world, one matrix would see the audio of every video input: 8 inputs with 16 channels each make **128 sources**, and each SRT output takes up to 16 of them, in any direction. Example: channel 7 of video input 4 goes to video output 1.
+
+- **Same pace:** inputs have different clocks and arrive with different delays. They need buffers to line up. The delay is set in each output, for the audio it borrows, so that adjusting one output never moves the source or the other outputs.
+- **Isolation:** programs are separate containers so that one never takes down another. If an input fails, only its audio goes silent in the outputs that borrowed it, and an [event](#after-the-pilot-an-event-api) is reported. Those outputs stay on air.
+- **Warning to the user:** when the audio comes from another video input, the API says so, for any dashboard to show. Mixing sources can break lip sync, and the audio is lost if that other input fails.
+
+### Far future: a delay for each destination
+
+Each SRT or RTMP destination of a program could have its own delay. Interesting, but as distant as the full audio matrix above. One delay for the whole program is enough for now.
+
+### Perhaps a decoder, as a parallel project
+
+The focus is encoding. One day a separate project may receive the SRT outputs and decode them, with all their audio channels. This encoder does not depend on it: its outputs stay in open, standard formats, for any receiver.
 
 ## Known limitations
 
