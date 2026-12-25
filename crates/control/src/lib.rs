@@ -31,7 +31,7 @@ pub struct DestinationSummary {
 /// What the control plane currently knows about a program's engine.
 ///
 /// Live status exists only while the engine answers, so stale data can never be shown as live.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "link", rename_all = "snake_case")]
 pub enum EngineLink {
     NotConfigured,
@@ -39,7 +39,7 @@ pub enum EngineLink {
     Online { status: EngineStatus },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProgramSummary {
     pub id: String,
     pub name: String,

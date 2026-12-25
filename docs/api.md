@@ -21,6 +21,9 @@ Every command answers with the new state of the program.
 | `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | A missing field becomes 0 |
 | `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination |
 | `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
+| `GET /programs/{id}/audio/mapping` | | The mapping on air ([below](#audio-mapping)) |
+| `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings at once |
+| `DELETE /programs/{id}/audio/mapping` | | Goes back to the program file |
 
 Bring the commentary (channel 5) down 6 dB on the left side of one destination, over 200 ms:
 
@@ -30,7 +33,7 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
        "gain_db": -6, "muted": false, "ramp_ms": 200}'
 ```
 
-`output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0. Changes made through the API are not written to the YAML file: a restart goes back to the file.
+`output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0.
 
 | Status | Meaning |
 |---|---|
@@ -39,6 +42,34 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 | 404 | No such program or destination |
 | 422 | The engine refused the command, and says why |
 | 502, 503 | The engine does not answer, or is not configured |
+
+## Audio mapping
+
+Any program channel can go to any position of any destination, and one command changes them all. Here channel 8 goes to position 1, and channel 3 to position 2:
+
+```bash
+curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/audio/mapping \
+  -d '{"destinations": [{"id": "rtmp-primary", "tracks": [
+        {"L": [{"channel": 8, "gain_db": 0}], "R": [{"channel": 3, "gain_db": 0}]}]}]}'
+```
+
+- `tracks` has the format of the [program file](audio-matrix.md). Position 1 is `L` of the first track, 2 is its `R`, 3 is `L` of the second track, and so on.
+- Each destination in the list gets a **whole new mapping**. Send all of its tracks, with both sides; `[]` is silence. Destinations that are not in the list stay as they are.
+- Everything changes in the same instant, with a crossfade of `ramp_ms` (optional, 20 by default). If anything in the command is wrong, nothing changes.
+- The number of tracks is fixed by the program file.
+
+`GET` asks the engine and answers with the same `destinations`, ready to edit and send back, plus `storage`. A muted channel is not in the list.
+
+| `storage` | After a restart |
+|---|---|
+| `saved` | The mapping comes back by itself |
+| `saving` | Being written, usually for a few milliseconds |
+| `failed` | It would be lost: the directory cannot be written. The log says why |
+| `disabled` | It would be lost: the engine has no `BME_STATE_DIR` |
+
+This covers the changes of single gains too. Delays and the slate still go back to the program file.
+
+**If you edit the audio of a destination in the program file, the file wins** and the saved mapping of that destination is discarded, with a warning in the log.
 
 ## Live state
 

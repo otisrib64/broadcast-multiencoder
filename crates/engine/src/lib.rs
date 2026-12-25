@@ -9,6 +9,7 @@ mod encoder;
 pub mod engine;
 mod fanout;
 mod ingest;
+mod mapping_store;
 mod mixer;
 mod program;
 mod psi;

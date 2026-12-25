@@ -1,5 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ const USAGE: &str = "Usage:
   bme-engine run <config.yaml> [--api-bind 127.0.0.1:9100] [--off-air]
 
   --off-air   start with every destination stopped, waiting for an API command
-  BME_API_TOKEN is required to bind the API beyond loopback";
+  BME_API_TOKEN is required to bind the API beyond loopback
+  BME_STATE_DIR keeps audio changes made through the API across restarts";
 const DEFAULT_API_BIND: &str = "127.0.0.1:9100";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -124,7 +126,10 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
         .block_on(TcpListener::bind(options.api_bind))
         .with_context(|| format!("bind engine API on {}", options.api_bind))?;
 
-    let engine = Engine::start(cfg, &|name| env::var(name).ok())?;
+    let state_dir = env::var_os("BME_STATE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let engine = Engine::start(cfg, &|name| env::var(name).ok(), state_dir.as_deref())?;
     log_event(
         Level::Info,
         "engine_started",

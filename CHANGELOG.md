@@ -4,6 +4,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Added
+- **Free audio mapping on air.** One command sends any channel to any position of any destination, all in the same instant, and the API shows the mapping in use (`GET`, `PUT`, and `DELETE …/audio/mapping`).
+- Audio changes made through the API come back after a restart, with `BME_STATE_DIR`. An edited program file wins over them.
+
 ## [0.2.0] - 2026-12-25 (pre-release)
 
 The live engine: SRT in, one encode, SRT and RTMP out, each destination with its own audio mix.

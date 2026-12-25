@@ -10,7 +10,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bme_control::{build_router, ControlStore, EngineClient};
 use bme_core::{
-    DestinationState, DestinationStatus, EngineCommand, EngineStatus, IngestHealth, ProgramConfig,
+    AudioMapping, AudioMappingStatus, DestinationState, DestinationStatus, EngineCommand,
+    EngineStatus, IngestHealth, MappingStorage, ProgramConfig,
 };
 use bme_service::{protect, ApiToken};
 use http_body_util::BodyExt;
@@ -50,6 +51,12 @@ fn engine_status(program_id: &str) -> EngineStatus {
         ingest_health: IngestHealth::Locked,
         liveness: Default::default(),
         destinations,
+        audio_mapping: AudioMappingStatus {
+            storage: MappingStorage::Saved,
+            destinations: AudioMapping::from_config(&example_config())
+                .destinations()
+                .to_vec(),
+        },
     }
 }
 
@@ -76,6 +83,9 @@ async fn fake_command(
         }
         EngineCommand::SetDelays { delays } => status.delays = *delays,
         EngineCommand::SetContingency { mode } => status.contingency_mode = *mode,
+        EngineCommand::SetAudioMapping { update } => {
+            status.audio_mapping.destinations = update.destinations.clone();
+        }
         _ => {}
     }
     engine.commands.lock().unwrap().push(command);
@@ -210,6 +220,38 @@ async fn forwards_commands_and_returns_the_confirmed_state() {
     assert_eq!(live["delays"]["audio_ms"], 165);
     assert_eq!(live["contingency_mode"], "force_slate");
     assert_eq!(live["destinations"][0]["state"]["state"], "connecting");
+}
+
+#[tokio::test]
+async fn reads_replaces_and_resets_the_audio_mapping() {
+    let (engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    let uri = "/api/v1/programs/pgm1/audio/mapping";
+    let (status, body) = send(&store, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut mapping = parse(&body);
+    assert_eq!(mapping["storage"], "saved");
+
+    mapping["destinations"][0]["tracks"][0]["L"] = json!([{ "channel": 2, "gain_db": -3.0 }]);
+    let wanted = json!({ "destinations": mapping["destinations"] });
+    let (status, body) = send(&store, Method::PUT, uri, Some(wanted.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = send(&store, Method::GET, uri, None).await;
+    assert_eq!(parse(&body)["destinations"], wanted["destinations"]);
+
+    let (status, _) = send(&store, Method::DELETE, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let unknown = json!({ "destinations": [{ "id": "nope", "tracks": [] }] });
+    let (status, _) = send(&store, Method::PUT, uri, Some(unknown)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let commands = engine.commands.lock().unwrap();
+    assert!(matches!(
+        commands[..],
+        [
+            EngineCommand::SetAudioMapping { .. },
+            EngineCommand::ResetAudioMapping
+        ]
+    ));
 }
 
 #[tokio::test]

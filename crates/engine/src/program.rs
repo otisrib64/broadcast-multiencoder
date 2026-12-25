@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bme_core::config::{AudioTrackMix, FieldOrder};
+use bme_core::config::FieldOrder;
 use bme_core::{
-    AudioGainMatrix, ProgramConfig, VideoCodec, VideoProfile, AAC_FRAME_SAMPLES,
+    AudioGainMatrix, AudioMapping, ProgramConfig, VideoCodec, VideoProfile, AAC_FRAME_SAMPLES,
     CANONICAL_AUDIO_SAMPLE_RATE_HZ,
 };
 use gstreamer as gst;
@@ -57,15 +57,18 @@ pub type UnitHandler = Arc<dyn Fn(AccessUnit) + Send + Sync>;
 pub struct TrackSpec {
     pub destination_id: String,
     pub track_index: usize,
-    pub mix: AudioTrackMix,
+    pub bitrate_kbps: u32,
 }
 
 struct TrackChain {
     destination_id: String,
     track_index: usize,
-    mixer: Mutex<TrackMixer>,
     source: gst_app::AppSrc,
 }
+
+/// One mixer per track, in the order of the chains. A single lock, so that a new mapping
+/// reaches every track at the same sample.
+type Mixers = Arc<Mutex<Vec<TrackMixer>>>;
 
 /// Input side of the program, shared with every ingest session.
 pub struct ProgramFeed {
@@ -143,6 +146,7 @@ pub struct ProgramPipeline {
     air_switch: Arc<Mutex<AirSwitch>>,
     video_sinks: Vec<gst_app::AppSink>,
     tracks: Arc<Vec<TrackChain>>,
+    mixers: Mixers,
     clipped_samples: Arc<AtomicU64>,
     last_keyframe_request_ms: AtomicU64,
     clock: ProgramClock,
@@ -260,6 +264,7 @@ impl ProgramPipeline {
         cfg: &ProgramConfig,
         profiles: &[&VideoProfile],
         tracks: Vec<TrackSpec>,
+        mapping: &AudioMapping,
         clock: ProgramClock,
         on_unit: UnitHandler,
     ) -> Result<Self> {
@@ -291,6 +296,7 @@ impl ProgramPipeline {
             .map(|(index, spec)| build_track_encoder(&pipeline, index, spec, on_unit.clone()))
             .collect::<Result<Vec<_>>>()?;
         let tracks = Arc::new(track_chains);
+        let mixers: Mixers = Arc::new(Mutex::new(mapping.tracks().map(TrackMixer::new).collect()));
         let clipped_samples = Arc::new(AtomicU64::new(0));
         let channels = cfg.declared_channel_count();
         let input_tracks = cfg
@@ -304,7 +310,13 @@ impl ProgramPipeline {
         let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
         follow_switch(&[live_video_pad], Medium::Video, &air_switch);
         follow_switch(&live_audio_pads, Medium::Audio, &air_switch);
-        mix_bus_into_tracks(&bus_sink, channels, tracks.clone(), clipped_samples.clone());
+        mix_bus_into_tracks(
+            &bus_sink,
+            channels,
+            tracks.clone(),
+            mixers.clone(),
+            clipped_samples.clone(),
+        );
 
         let feed = Arc::new(ProgramFeed {
             clock: clock.clone(),
@@ -320,6 +332,7 @@ impl ProgramPipeline {
             air_switch,
             video_sinks,
             tracks,
+            mixers,
             clipped_samples,
             last_keyframe_request_ms: AtomicU64::new(0),
             clock,
@@ -367,15 +380,20 @@ impl ProgramPipeline {
         }
     }
 
-    /// Returns false when the destination/track does not exist.
-    pub fn apply_gain(&self, update: &AudioGainMatrix) -> bool {
-        let found = self
-            .tracks
-            .iter()
-            .find(|t| t.destination_id == update.destination_id && t.track_index == update.track);
-        let Some(chain) = found else { return false };
-        lock(&chain.mixer).apply(update);
-        true
+    /// Changes one gain of a track that exists.
+    pub fn apply_gain(&self, update: &AudioGainMatrix) {
+        let found = self.tracks.iter().position(|t| {
+            t.destination_id == update.destination_id && t.track_index == update.track
+        });
+        if let Some(index) = found {
+            lock(&self.mixers)[index].apply(update);
+        }
+    }
+
+    pub fn apply_mapping(&self, mapping: &AudioMapping, ramp_ms: u32) {
+        for (mixer, track) in lock(&self.mixers).iter_mut().zip(mapping.tracks()) {
+            mixer.remap(track, ramp_ms);
+        }
     }
 
     pub fn clipped_samples(&self) -> u64 {
@@ -605,6 +623,7 @@ fn mix_bus_into_tracks(
     bus: &gst_app::AppSink,
     channels: u16,
     tracks: Arc<Vec<TrackChain>>,
+    mixers: Mixers,
     clipped_total: Arc<AtomicU64>,
 ) {
     let channels = usize::from(channels);
@@ -615,8 +634,11 @@ fn mix_bus_into_tracks(
             let samples = read_f32(buffer).ok_or(gst::FlowError::Error)?;
             let pts = buffer.pts().ok_or(gst::FlowError::Error)?;
             let running_time = running_time_ns(&sample, pts).ok_or(gst::FlowError::Error)?;
-            for track in tracks.iter() {
-                let (stereo, clipped) = lock(&track.mixer).mix(&samples, channels);
+            let mixed: Vec<(Vec<f32>, u64)> = lock(&mixers)
+                .iter_mut()
+                .map(|mixer| mixer.mix(&samples, channels))
+                .collect();
+            for (track, (stereo, clipped)) in tracks.iter().zip(mixed) {
                 clipped_total.fetch_add(clipped, Ordering::Relaxed);
                 push_stamped(&track.source, f32_buffer(&stereo), running_time);
             }
@@ -634,7 +656,7 @@ fn build_track_encoder(
 ) -> Result<TrackChain> {
     let source = live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
     let encoder = make("avenc_aac")?;
-    encoder.set_property("bitrate", (spec.mix.bitrate_kbps * 1000) as i32);
+    encoder.set_property("bitrate", (spec.bitrate_kbps * 1000) as i32);
     let sink = unit_sink(
         &gst::Caps::builder("audio/mpeg")
             .field("mpegversion", 4i32)
@@ -655,7 +677,6 @@ fn build_track_encoder(
     Ok(TrackChain {
         destination_id: spec.destination_id,
         track_index: spec.track_index,
-        mixer: Mutex::new(TrackMixer::new(&spec.mix)),
         source,
     })
 }

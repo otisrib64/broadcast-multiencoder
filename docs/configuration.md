@@ -90,3 +90,4 @@ Without `tracks` or `audio_format`, a destination receives channels 1 and 2.
 |---|---|
 | `BME_API_TOKEN` | At least 16 characters. Required to open the API beyond the local machine |
 | `BME_REQUIRE_GPU=1` | The container refuses to start without a working NVENC |
+| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) across restarts. In a container it needs a volume, as in the Compose example |

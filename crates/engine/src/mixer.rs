@@ -1,8 +1,7 @@
 //! Pure audio DSP: ingest channel routing and per-destination stereo mixing
 //! with click-free gain ramps. Interleaved f32 at 48 kHz throughout.
 
-use bme_core::config::AudioTrackMix;
-use bme_core::{AudioGainMatrix, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
+use bme_core::{AudioGainMatrix, TrackMapping, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 
 /// `(source channel, bus channel)`, both zero-based.
 pub type Route = (usize, usize);
@@ -36,6 +35,16 @@ struct Cell {
 }
 
 impl Cell {
+    fn ramp_to(&mut self, target: f32, ramp_ms: u32) {
+        let ramp_samples = ramp_ms * (CANONICAL_AUDIO_SAMPLE_RATE_HZ / 1000);
+        self.target = target;
+        if ramp_samples == 0 {
+            self.gain = target;
+        }
+        self.step = (target - self.gain) / ramp_samples.max(1) as f32;
+        self.ramp_samples_left = ramp_samples;
+    }
+
     fn advance(&mut self) -> f32 {
         if self.ramp_samples_left > 0 {
             self.ramp_samples_left -= 1;
@@ -56,17 +65,25 @@ fn db_to_linear(gain_db: f64) -> f32 {
 }
 
 impl TrackMixer {
-    pub fn new(mix: &AudioTrackMix) -> Self {
+    pub fn new(mapping: &TrackMapping) -> Self {
         let mut mixer = Self { cells: Vec::new() };
-        for (output, side) in [&mix.left, &mix.right].into_iter().enumerate() {
+        mixer.remap(mapping, 0);
+        mixer
+    }
+
+    /// Crossfades to a whole new mapping. It must already be validated.
+    pub fn remap(&mut self, mapping: &TrackMapping, ramp_ms: u32) {
+        self.cells.retain(|c| c.gain != 0.0 || c.target != 0.0);
+        for cell in &mut self.cells {
+            cell.ramp_to(0.0, ramp_ms);
+        }
+        for (output, side) in [&mapping.left, &mapping.right].into_iter().enumerate() {
             for contribution in side {
-                let gain = db_to_linear(contribution.gain_db);
-                let cell = mixer.cell_mut(usize::from(contribution.channel) - 1, output);
-                cell.gain += gain;
-                cell.target = cell.gain;
+                let target = db_to_linear(contribution.gain_db);
+                self.cell_mut(usize::from(contribution.channel) - 1, output)
+                    .ramp_to(target, ramp_ms);
             }
         }
-        mixer
     }
 
     fn cell_mut(&mut self, input: usize, output: usize) -> &mut Cell {
@@ -95,17 +112,11 @@ impl TrackMixer {
         } else {
             db_to_linear(update.gain_db)
         };
-        let ramp_samples = update.ramp_ms * (CANONICAL_AUDIO_SAMPLE_RATE_HZ / 1000);
-        let cell = self.cell_mut(
+        self.cell_mut(
             usize::from(update.input_channel) - 1,
             usize::from(update.output_channel) - 1,
-        );
-        cell.target = target;
-        if ramp_samples == 0 {
-            cell.gain = target;
-        }
-        cell.step = (target - cell.gain) / ramp_samples.max(1) as f32;
-        cell.ramp_samples_left = ramp_samples;
+        )
+        .ramp_to(target, update.ramp_ms);
     }
 
     /// Mixes one bus block to stereo; returns it with the count of hard-clipped samples.
@@ -136,7 +147,6 @@ impl TrackMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bme_core::config::AudioCodec;
     use bme_core::ChannelContribution;
 
     fn contributions(cells: &[(u16, f64)]) -> Vec<ChannelContribution> {
@@ -146,14 +156,15 @@ mod tests {
             .collect()
     }
 
-    fn mixer(left: &[(u16, f64)], right: &[(u16, f64)]) -> TrackMixer {
-        TrackMixer::new(&AudioTrackMix {
-            name: "t".into(),
-            codec: AudioCodec::Aac,
-            bitrate_kbps: 192,
+    fn track(left: &[(u16, f64)], right: &[(u16, f64)]) -> TrackMapping {
+        TrackMapping {
             left: contributions(left),
             right: contributions(right),
-        })
+        }
+    }
+
+    fn mixer(left: &[(u16, f64)], right: &[(u16, f64)]) -> TrackMixer {
+        TrackMixer::new(&track(left, right))
     }
 
     fn update(gain_db: f64, muted: bool, ramp_ms: u32) -> AudioGainMatrix {
@@ -203,6 +214,18 @@ mod tests {
         assert_eq!(left[599], 0.0);
         m.apply(&update(0.0, false, 0));
         assert_eq!(m.mix(&[1.0], 1).0[0], 1.0);
+    }
+
+    #[test]
+    fn crossfades_to_a_new_mapping_without_a_dip_or_a_leftover() {
+        let mut m = mixer(&[(1, 0.0)], &[(2, 0.0)]);
+        m.remap(&track(&[(3, 0.0)], &[(1, 0.0)]), 10);
+        // The same signal on every channel: only a badly timed crossfade changes the level.
+        let (out, _) = m.mix(&vec![0.5; 480 * 3], 3);
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-4));
+        assert_eq!(m.mix(&[0.1, 0.2, 0.3], 3).0, [0.3, 0.1]);
+        m.remap(&track(&[], &[]), 0);
+        assert_eq!(m.mix(&[0.1, 0.2, 0.3], 3).0, [0.0, 0.0]);
     }
 
     #[test]

@@ -30,6 +30,8 @@ destinations:
 
 `PATCH …/audio/matrix` ([API](api.md#commands)) changes one gain with a linear ramp. Nothing restarts and nothing clicks.
 
+`PUT …/audio/mapping` ([API](api.md#audio-mapping)) replaces the whole mapping in one command: any channel to any position, all at the same instant. It comes back after a restart.
+
 ## Rules
 
 - Mixing runs in 32-bit floating point, so nothing clips inside.

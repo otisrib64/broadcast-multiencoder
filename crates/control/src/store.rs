@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bme_core::{redact_secrets, EngineCommand, EngineStatus, ProgramConfig};
+use bme_core::{redact_secrets, AudioMappingStatus, EngineCommand, EngineStatus, ProgramConfig};
 use bme_service::{log_event, Level};
 use serde_json::json;
 use thiserror::Error;
@@ -127,18 +127,15 @@ impl ControlStore {
         command: EngineCommand,
     ) -> Result<ProgramSummary, ControlError> {
         let program = self.get_program(id)?;
-        if let Some(destination) = target_destination(&command) {
-            if !program.destinations.iter().any(|d| d.id == destination) {
-                return Err(ControlError::DestinationNotFound {
-                    program: id.to_string(),
-                    destination: destination.to_string(),
-                });
-            }
+        let is_known = |wanted: &&str| program.destinations.iter().any(|d| d.id == **wanted);
+        let targets = target_destinations(&command);
+        if let Some(destination) = targets.iter().find(|target| !is_known(target)) {
+            return Err(ControlError::DestinationNotFound {
+                program: id.to_string(),
+                destination: destination.to_string(),
+            });
         }
-        let engine = self
-            .engines
-            .get(id)
-            .ok_or_else(|| ControlError::EngineNotConfigured(id.to_string()))?;
+        let engine = self.engine(id)?;
         let outcome = engine.execute(&command).await;
         log_event(
             if outcome.is_ok() {
@@ -155,6 +152,18 @@ impl ControlStore {
         );
         self.publish(id, link_from(Ok(outcome?)));
         self.get_program(id)
+    }
+
+    /// Asked of the engine itself: a stale mapping, edited and sent back, would undo newer changes.
+    pub async fn audio_mapping(&self, id: &str) -> Result<AudioMappingStatus, ControlError> {
+        self.get_program(id)?;
+        Ok(self.engine(id)?.status().await?.audio_mapping)
+    }
+
+    fn engine(&self, id: &str) -> Result<&EngineClient, ControlError> {
+        self.engines
+            .get(id)
+            .ok_or_else(|| ControlError::EngineNotConfigured(id.to_string()))
     }
 
     fn publish(&self, id: &str, link: EngineLink) {
@@ -194,14 +203,18 @@ impl ControlStore {
     }
 }
 
-fn target_destination(command: &EngineCommand) -> Option<&str> {
+fn target_destinations(command: &EngineCommand) -> Vec<&str> {
     match command {
-        EngineCommand::Destination { id, .. } => Some(id),
-        EngineCommand::SetGain { update } => Some(&update.destination_id),
+        EngineCommand::Destination { id, .. } => vec![id],
+        EngineCommand::SetGain { update } => vec![&update.destination_id],
+        EngineCommand::SetAudioMapping { update } => {
+            update.destinations.iter().map(|d| d.id.as_str()).collect()
+        }
         EngineCommand::Start
         | EngineCommand::Stop
         | EngineCommand::SetContingency { .. }
-        | EngineCommand::SetDelays { .. } => None,
+        | EngineCommand::SetDelays { .. }
+        | EngineCommand::ResetAudioMapping => vec![],
     }
 }
 
