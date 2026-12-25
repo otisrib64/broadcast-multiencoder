@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use bme_core::{
-    validate_delays, CoreError, DelayConfig, DestinationAction, EngineCommand, EngineStatus,
-    LivenessMetrics, ProgramConfig, VideoCodec, VideoProfile,
+    validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
+    EngineCommand, EngineStatus, LivenessMetrics, ProgramConfig, VideoCodec, VideoProfile,
+    DEFAULT_RAMP_MS,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -21,6 +22,7 @@ use crate::contingency::{Contingency, OnAir};
 use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
 use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
 use crate::ingest::{Ingest, IngestMonitor};
+use crate::mapping_store::MappingStore;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
 
@@ -31,12 +33,14 @@ const ENCODER_START_GRACE_MS: u64 = 15_000;
 
 pub struct Engine {
     program_id: String,
-    bus_channels: u16,
     clock: ProgramClock,
     program: Arc<ProgramPipeline>,
     contingency: Mutex<Contingency>,
     is_on_slate: AtomicBool,
     delays: Mutex<DelayConfig>,
+    /// Held while a change is applied and saved, so both always see the same order.
+    audio_mapping: Mutex<AudioMapping>,
+    mapping_store: MappingStore,
     fanout: Mutex<Sender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
@@ -56,7 +60,11 @@ fn used_profiles(cfg: &ProgramConfig) -> Vec<(&str, &VideoProfile)> {
 }
 
 impl Engine {
-    pub fn start(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<Arc<Self>> {
+    pub fn start(
+        cfg: &ProgramConfig,
+        lookup: EnvLookup,
+        state_dir: Option<&Path>,
+    ) -> Result<Arc<Self>> {
         settings::ensure_supported(cfg)?;
         gst::init().context("initialize GStreamer")?;
         program::check_elements(cfg)?;
@@ -64,6 +72,8 @@ impl Engine {
         let clock = ProgramClock::start();
         let profiles = used_profiles(cfg);
         let (specs, tracks) = plan_destinations(cfg, &profiles, lookup)?;
+        let (mapping_store, audio_mapping) =
+            MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
 
         let (sender, receiver) = channel();
         let unit_sender = sender.clone();
@@ -72,6 +82,7 @@ impl Engine {
             cfg,
             &raw_profiles,
             tracks,
+            &audio_mapping,
             clock.clone(),
             Arc::new(move |unit| {
                 // The fan-out only disappears at shutdown.
@@ -112,12 +123,13 @@ impl Engine {
 
         let engine = Arc::new(Self {
             program_id: cfg.program.id.clone(),
-            bus_channels: cfg.declared_channel_count(),
             clock,
             program,
             contingency: Mutex::new(Contingency::new(&cfg.contingency)),
             is_on_slate: AtomicBool::new(true),
             delays: Mutex::new(cfg.delays),
+            audio_mapping: Mutex::new(audio_mapping),
+            mapping_store,
             fanout: Mutex::new(sender),
             ingest: monitor,
             ingest_thread,
@@ -198,6 +210,10 @@ impl Engine {
                 process_rss_bytes: rss_bytes,
             },
             destinations: self.destinations.iter().map(|d| d.inlet.status()).collect(),
+            audio_mapping: AudioMappingStatus {
+                storage: self.mapping_store.storage(),
+                destinations: lock(&self.audio_mapping).destinations().to_vec(),
+            },
         }
     }
 
@@ -214,19 +230,22 @@ impl Engine {
                 let _ = lock(&self.fanout).send(FanoutInput::SetDelays(delays));
             }
             EngineCommand::SetGain { update } => {
-                update.validate()?;
-                if update.input_channel > self.bus_channels {
-                    return Err(CoreError::InvalidChannelNumber {
-                        channel: update.input_channel,
-                        max: self.bus_channels,
-                    });
-                }
-                if !self.program.apply_gain(&update) {
-                    return Err(CoreError::invalid_field(
-                        "destination_id/track",
-                        format!("no track {} in '{}'", update.track, update.destination_id),
-                    ));
-                }
+                let mut mapping = lock(&self.audio_mapping);
+                *mapping = mapping.with_gain(&update)?;
+                self.program.apply_gain(&update);
+                self.mapping_store.save(&mapping);
+            }
+            EngineCommand::SetAudioMapping { update } => {
+                let mut mapping = lock(&self.audio_mapping);
+                *mapping = mapping.updated(&update)?;
+                self.program.apply_mapping(&mapping, update.ramp_ms);
+                self.mapping_store.save(&mapping);
+            }
+            EngineCommand::ResetAudioMapping => {
+                let mut mapping = lock(&self.audio_mapping);
+                mapping.clone_from(self.mapping_store.configured());
+                self.program.apply_mapping(&mapping, DEFAULT_RAMP_MS);
+                self.mapping_store.save(&mapping);
             }
             EngineCommand::Destination { id, action } => {
                 let target = self.destinations.iter().find(|d| d.inlet.status().id == id);
@@ -256,12 +275,15 @@ impl Engine {
         for destination in &self.destinations {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }
+        let saver = self.mapping_store.close();
+        let has_finished =
+            || self.has_finished() && saver.as_ref().is_none_or(|thread| thread.is_finished());
         let deadline = std::time::Instant::now() + grace;
         // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
-        while !self.has_finished() && std::time::Instant::now() < deadline {
+        while !has_finished() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if !self.has_finished() {
+        if !has_finished() {
             let grace_ms = grace.as_millis() as u64;
             log_event(
                 Level::Warn,
@@ -306,7 +328,7 @@ fn plan_destinations(
             tracks.push(TrackSpec {
                 destination_id: dest.id.clone(),
                 track_index,
-                mix,
+                bitrate_kbps: mix.bitrate_kbps,
             });
         }
         specs.push(DestinationSpec {

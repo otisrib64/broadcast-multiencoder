@@ -4,7 +4,10 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use bme_core::{AudioGainMatrix, DelayConfig, DestinationAction, EngineCommand};
+use bme_core::{
+    AudioGainMatrix, AudioMappingStatus, AudioMappingUpdate, DelayConfig, DestinationAction,
+    EngineCommand,
+};
 use bme_service::{protect, ApiToken};
 use serde_json::json;
 
@@ -74,6 +77,30 @@ async fn patch_audio_matrix(
     store.execute(&id, command).await.map(Json)
 }
 
+async fn get_audio_mapping(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+) -> Result<Json<AudioMappingStatus>, ControlError> {
+    store.audio_mapping(&id).await.map(Json)
+}
+
+async fn put_audio_mapping(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    Json(update): Json<AudioMappingUpdate>,
+) -> ProgramResult {
+    let command = EngineCommand::SetAudioMapping { update };
+    store.execute(&id, command).await.map(Json)
+}
+
+async fn reset_audio_mapping(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+) -> ProgramResult {
+    let command = EngineCommand::ResetAudioMapping;
+    store.execute(&id, command).await.map(Json)
+}
+
 async fn destination_action(
     State(store): State<ControlStore>,
     Path((program, id, action)): Path<(String, String, DestinationAction)>,
@@ -136,6 +163,12 @@ pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
         .route(
             "/api/v1/programs/{id}/audio/matrix",
             patch(patch_audio_matrix),
+        )
+        .route(
+            "/api/v1/programs/{id}/audio/mapping",
+            get(get_audio_mapping)
+                .put(put_audio_mapping)
+                .delete(reset_audio_mapping),
         )
         .route("/api/v1/events", get(ws_events))
         .route("/metrics", get(prometheus_metrics))

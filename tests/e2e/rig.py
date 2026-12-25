@@ -21,6 +21,8 @@ PROGRESSIVE_HEIGHT: Final[int] = int(os.environ.get("BME_E2E_HEIGHT", "1080"))
 # Longer than any scenario keeps a sender on air.
 FEED_SECONDS: Final[int] = 32
 PASSPHRASE: Final[str] = "e2e-passphrase-42"
+# The user of the production image.
+IMAGE_USER_ID: Final[int] = 10001
 STREAM_KEY: Final[str] = "e2e-secret-key"
 # May be a whole command line, e.g. "docker run ... <image> bme-engine", to test a built image.
 ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme-engine"))
@@ -165,7 +167,7 @@ class Rig:
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
                  network: Sequence[str] = (), has_rollover: bool = False, is_contribution: bool = False,
-                 calls_sender: bool = False, is_output_listener: bool = False) -> None:
+                 calls_sender: bool = False, is_output_listener: bool = False, keeps_state: bool = False) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in self.dir.rglob("*.*"):
@@ -180,6 +182,7 @@ class Rig:
         self.is_contribution = is_contribution
         self.calls_sender = calls_sender
         self.is_output_listener = is_output_listener
+        self.state_dir = self._create_state_dir() if keeps_state else ""
         self.interlaced = interlaced
         self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
@@ -187,6 +190,13 @@ class Rig:
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
         self.cpu_at_start = cpu_times()
+
+    def _create_state_dir(self) -> str:
+        state = self.dir / "state"
+        state.mkdir(exist_ok=True)
+        if os.geteuid() == 0:
+            os.chown(state, IMAGE_USER_ID, IMAGE_USER_ID)
+        return str(state)
 
     def __enter__(self) -> "Rig":
         return self
@@ -217,7 +227,7 @@ class Rig:
             "SRT_URL": output,
             "SRT_PASS": PASSPHRASE,
             "RTMP_URL": f"rtmp://127.0.0.1:{self.rtmp_port}/live", "RTMP_KEY": STREAM_KEY,
-            "BME_API_TOKEN": TOKEN,
+            "BME_API_TOKEN": TOKEN, "BME_STATE_DIR": self.state_dir,
         }
         command = [*ENGINE_COMMAND, "run", str(self.config), "--api-bind", f"127.0.0.1:{self.api_port}", *options]
         self._spawn("engine", command, env)
@@ -343,10 +353,16 @@ paths:
         return [event for event in parsed if event.get("operation") == operation]
 
 
-def expected_tracks(pairs: int) -> dict:
+def expected_positions(channels: Sequence[int]) -> dict:
+    """The program channel heard at each output position, two positions per track."""
     return {"tracks": [
-        {"index": n, "channels": [create_channel(2 * n + 1), create_channel(2 * n + 2)]} for n in range(pairs)
+        {"index": n // 2, "channels": [create_channel(channels[n]), create_channel(channels[n + 1])]}
+        for n in range(0, len(channels), 2)
     ]}
+
+
+def expected_tracks(pairs: int) -> dict:
+    return expected_positions(range(1, 2 * pairs + 1))
 
 
 def expected_mix() -> dict:

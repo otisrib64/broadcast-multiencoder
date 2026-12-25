@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_mapping::{AudioMappingStatus, AudioMappingUpdate};
 use crate::delay::DelayConfig;
 use crate::error::CoreError;
 
@@ -67,14 +68,18 @@ impl AudioGainMatrix {
             });
         }
         validate_gain_db("gain_db", self.gain_db)?;
-        if self.ramp_ms > MAX_RAMP_MS {
-            return Err(CoreError::invalid_field(
-                "ramp_ms",
-                format!("{} exceeds {MAX_RAMP_MS}", self.ramp_ms),
-            ));
-        }
-        Ok(())
+        validate_ramp_ms(self.ramp_ms)
     }
+}
+
+pub(crate) fn validate_ramp_ms(ramp_ms: u32) -> Result<(), CoreError> {
+    if ramp_ms <= MAX_RAMP_MS {
+        return Ok(());
+    }
+    Err(CoreError::invalid_field(
+        "ramp_ms",
+        format!("{ramp_ms} exceeds {MAX_RAMP_MS}"),
+    ))
 }
 
 pub(crate) fn validate_gain_db(field: &str, gain_db: f64) -> Result<(), CoreError> {
@@ -137,7 +142,7 @@ pub struct DestinationStatus {
 }
 
 /// Full status served by `bme-engine` at `GET /v1/status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub program_id: String,
     pub uptime_ms: u64,
@@ -146,6 +151,7 @@ pub struct EngineStatus {
     pub ingest_health: IngestHealth,
     pub liveness: LivenessMetrics,
     pub destinations: Vec<DestinationStatus>,
+    pub audio_mapping: AudioMappingStatus,
 }
 
 /// Command accepted by `bme-engine` at `POST /v1/command`.
@@ -165,6 +171,12 @@ pub enum EngineCommand {
     SetGain {
         update: AudioGainMatrix,
     },
+    /// Replaces whole mappings at once, on every track in the same instant.
+    SetAudioMapping {
+        update: AudioMappingUpdate,
+    },
+    /// Goes back to the mapping of the configuration file.
+    ResetAudioMapping,
     Destination {
         id: String,
         action: DestinationAction,

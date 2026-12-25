@@ -13,12 +13,13 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
-from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_tracks, feed,
+from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_positions,
+                 expected_tracks, feed,
                  full_range_feed, run_tool)
 from transport import analyze_timeline, analyze_transport
 
@@ -321,6 +322,62 @@ def operator_commands(rig: Rig, report: Report) -> None:
     check_channels(report, "RTMP mix after muting channel 5", muted, expected_tracks(1))
 
 
+def position_mapping(destination: str, channels: Sequence[int]) -> dict:
+    pairs = zip(channels[::2], channels[1::2])
+    return {"id": destination, "tracks": [
+        {side: [{"channel": channel, "gain_db": 0}] for side, channel in zip("LR", pair)} for pair in pairs]}
+
+
+def check_tail(report: Report, name: str, capture: Path, expected: dict, window: str) -> None:
+    """What was heard in the last seconds of a live capture."""
+    luma = _luma(capture)
+    end = _live_spans(luma, BLACK_LUMA)[-1][1] - luma[0][0]
+    check_channels(report, name, cut(capture, end - 3.5, 3, window), expected)
+
+
+def audio_mapping(rig: Rig, report: Report) -> None:
+    """Channels leave in another order with one command, and still do after a restart."""
+    shuffled, swapped = (8, 3, 1, 6, 7, 2, 5, 4), (8, 3)
+    capture = on_air(rig)
+    rig.start_sender(30)
+    rig.wait_live()
+    time.sleep(SETTLE_S)
+    wanted = [position_mapping("srt", shuffled), position_mapping("rtmp", swapped)]
+    rig.command("set_audio_mapping", update={"destinations": wanted})
+    broken = [position_mapping("rtmp", (1, 2)), position_mapping("srt", (9, 1, 1, 1, 1, 1, 1, 1))]
+    code, body = rig.request("POST", "/v1/command", {"command": "set_audio_mapping", "update": {"destinations": broken}})
+    report.check("API refuses a channel that does not exist", code == 422, body)
+    saved = rig.wait_for(lambda: rig.status()["audio_mapping"]["storage"] == "saved", 5, "mapping saved")
+    report.info("mapping on disk", f"{saved:.2f} s")
+    report.check("API shows the mapping on air", rig.status()["audio_mapping"]["destinations"] == wanted)
+    time.sleep(5)
+    finish(report, rig)
+    check_continuous(report, "SRT across the change", capture)
+    check_tail(report, "SRT in the new order", capture, expected_positions(shuffled), "shuffled.ts")
+    recording = rig.rtmp_recordings()[0]
+    check_continuous(report, "RTMP across the change", recording)
+    check_tail(report, "RTMP in the new order", recording, expected_positions(swapped), "rtmp_shuffled.ts")
+
+    for name in ("sender", "srt_receiver"):
+        rig.signal(name, signal.SIGKILL)
+        rig.wait_exit(name, 5)
+    capture = rig.start_srt_receiver("restarted.ts")
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp")
+    rig.start_sender(30)
+    rig.wait_live()
+    report.check("restart: the mapping comes back", rig.status()["audio_mapping"]["destinations"] == wanted)
+    time.sleep(5)
+    rig.command("reset_audio_mapping")
+    time.sleep(5)
+    finish(report, rig)
+    live_at, _ = live_spans(report, "SRT after the restart", capture)[0]
+    restored = cut(capture, live_at + SETTLE_S, 2.5, "restored.ts")
+    check_channels(report, "SRT after the restart", restored, expected_positions(shuffled))
+    check_tail(report, "SRT after going back to the file", capture, expected_tracks(4), "reset.ts")
+
+
 def long_delay(rig: Rig, report: Report) -> None:
     """While a longer delay fills up nothing is sent; that must not look like a dead receiver."""
     on_air(rig)
@@ -407,6 +464,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "bad_network": (bad_network, {"network": BAD_NETWORK}),
         "destination_loss": (destination_loss, {}),
         "operator_commands": (operator_commands, {}),
+        "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),

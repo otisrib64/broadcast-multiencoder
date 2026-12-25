@@ -80,7 +80,7 @@ RUN ldconfig \
     && rm -f "${GST_REGISTRY}" \
     && groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app \
-    && install -d --owner app --group app /app
+    && install -d --owner app --group app /app /app/state
 
 WORKDIR /app
 COPY LICENSE THIRD_PARTY_NOTICES.md ./

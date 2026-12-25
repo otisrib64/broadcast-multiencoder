@@ -38,6 +38,8 @@ x-engine-env: &engine-env
   NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
   BME_REQUIRE_GPU: "1"
   BME_API_TOKEN: ${BME_API_TOKEN:?set BME_API_TOKEN in .env}
+  # Audio changes made through the API survive a restart (from 0.3.0 on).
+  BME_STATE_DIR: /app/state
 
 services:
   control:
@@ -83,6 +85,7 @@ services:
       PGM1_SRT_OUT_PASSPHRASE: ${PGM1_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm1/config.yaml:/app/config/program.yaml:ro
+      - pgm1-state:/app/state
     ports: ["9001:9001/udp"]   # SRT input
 
   pgm2:
@@ -96,6 +99,7 @@ services:
       PGM2_SRT_OUT_PASSPHRASE: ${PGM2_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm2/config.yaml:/app/config/program.yaml:ro
+      - pgm2-state:/app/state
     ports: ["9002:9001/udp"]   # SRT input
 
   pgm3:
@@ -109,6 +113,7 @@ services:
       PGM3_SRT_OUT_PASSPHRASE: ${PGM3_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm3/config.yaml:/app/config/program.yaml:ro
+      - pgm3-state:/app/state
     ports: ["9003:9001/udp"]   # SRT input
 
   pgm4:
@@ -122,6 +127,7 @@ services:
       PGM4_SRT_OUT_PASSPHRASE: ${PGM4_SRT_OUT_PASSPHRASE}
     volumes:
       - ./programs/pgm4/config.yaml:/app/config/program.yaml:ro
+      - pgm4-state:/app/state
     ports: ["9004:9001/udp"]   # SRT input
 
   # Optional/recommended IP sidecar (MIT): isolated fan-out for local receivers.
@@ -131,3 +137,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 10s
     ports: ["1935:1935", "8890:8890/udp", "9998:9998"]
+
+volumes:
+  pgm1-state:
+  pgm2-state:
+  pgm3-state:
+  pgm4-state:

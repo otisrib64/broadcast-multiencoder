@@ -9,7 +9,7 @@ The engine runs end to end and has survived 27 h of injected failures on a GPU. 
 | | Step | Done when |
 |---|---|---|
 | 1 | **27 h soak** on a GPU, with failures | **Done** on 25 December 2026 ([result](measurements.md#27-hours-with-failures)) |
-| 2 | **Free audio mapping inside each program** ([what is missing](#priority-free-audio-mapping-inside-each-program)) | Any of the 8 channels goes to any position of any output, on air, in one command, proven by a test |
+| 2 | **Free audio mapping inside each program** ([how](#free-audio-mapping-inside-each-program)) | **Done**, in the next version: any of the 8 channels goes to any position of any output, on air, in one command, proven by a test |
 | 3 | **Off-air pilot** with 8 audio channels, next to a production encoder, with a real SRT receiver | Several full events without intervention |
 | 4 | **Event API** ([sketch](#after-the-pilot-an-event-api)) | Another system can read what happened, where, when, how, and why |
 | 5 | **16 audio channels** per program ([what is missing](#and-then-from-8-to-16-audio-channels)) | All 16 arrive in the right place in the long tests |
@@ -19,16 +19,11 @@ The engine runs end to end and has survived 27 h of injected failures on a GPU. 
 
 Later, without a date: SDI input with Blackmagic DeckLink (no card to test with yet), several GPUs and network cards, NDI, OMT, ST 2110, Enhanced RTMP, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
 
-### Priority: free audio mapping inside each program
+### Free audio mapping inside each program
 
-The focus is 4 programs with 8 audio channels each. Inside its own program, every channel must be addressable to any position, for each destination. Example: channel 8 goes to position 1.
+The focus is 4 programs with 8 audio channels each. Inside its own program, every channel can go to any position, for each destination. Example: channel 8 goes to position 1.
 
-The engine already does this mix, from the program file (`tracks`) or one gain at a time through the API ([audio matrix](audio-matrix.md)). Missing:
-
-- One command that applies a whole new mapping at once. Today a swap takes several commands, so the sound passes through a wrong mix on the way.
-- Reading the current mapping through the API. Today it accepts changes but does not show the result.
-- Keeping the mapping after a restart.
-- An end-to-end test with the 8 channels out of order.
+It works on air, in one command, through the [API](api.md#audio-mapping). The API shows the mapping in use, and it comes back after a restart. The end-to-end test `audio_mapping` sends the 8 channels out of order and checks every output, before and after a restart.
 
 ### After the pilot: an event API
 
@@ -110,7 +105,7 @@ Everything an operator can set should be readable and controllable through the A
 |---|---|---|
 | **Input loss** | Force the slate or live, or return to automatic | Freeze, and the options above |
 | **Delay** | Video and audio, on air, for the whole program | |
-| **Audio mapping** | Gain and mute of each channel in each mix, on air | Changing the tracks themselves |
+| **Audio mapping** | Any channel to any position of each destination, with its gain, on air | Adding or removing tracks |
 | **Outputs** | Start, stop, and reconnect | Add, remove, and edit |
 | **Resolution, frame rate, and bitrate** | | All: they are in the program file, read at startup |
 | **Monitoring** | State, live updates, and metrics | Events, audio levels, and picture preview |
@@ -122,7 +117,7 @@ Changes would come in two kinds:
 - **Real time:** simple and safe on air, applied at once. Examples: freeze, slate, delay, gain, mute, and starting or stopping an output.
 - **Prepared, then confirmed:** complex, or able to interrupt the destinations. The user changes several things, reviews them, and applies them all together with one confirmation. Examples: resolution, frame rate, bitrate, audio tracks, and adding or editing outputs.
 
-To decide later: how changes are saved. Today, those made through the API are lost on restart. An OpenAPI description would help whoever builds on it.
+The audio mapping is kept after a restart. To decide later: how the other changes are saved. An OpenAPI description would help whoever builds on it.
 
 Any dashboard would then be another program that uses this API. People can build their own, or connect the encoder to the software they already have. An **official dashboard**, also a separate program, may come in the far future.
 

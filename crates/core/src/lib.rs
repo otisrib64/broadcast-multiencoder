@@ -3,6 +3,7 @@
 //!
 //! Licensed under `GPL-2.0-or-later`.
 
+pub mod audio_mapping;
 pub mod config;
 pub mod contracts;
 pub mod delay;
@@ -11,6 +12,10 @@ pub mod media;
 pub mod redaction;
 pub mod srt_uri;
 
+pub use audio_mapping::{
+    AudioMapping, AudioMappingStatus, AudioMappingUpdate, DestinationMapping, MappingStorage,
+    TrackMapping, DEFAULT_RAMP_MS,
+};
 pub use config::{
     AudioLayout, ChannelContribution, ChromaSubsampling, ColorSpace, DestinationConfig,
     DestinationProtocol, InterlacePolicy, ProgramConfig, RateControlMode, ReconnectPolicy, SrtMode,
