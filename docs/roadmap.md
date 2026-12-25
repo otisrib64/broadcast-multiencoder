@@ -2,13 +2,13 @@
 
 ## Status
 
-The engine runs end to end and has survived 8 h of injected failures on a GPU. **It has not been on air yet.** Try it in parallel with what you use today, not instead of it.
+The engine runs end to end and has survived 27 h of injected failures on a GPU. **It has not been on air yet.** Try it in parallel with what you use today, not instead of it.
 
 ## Next
 
 | | Step | Done when |
 |---|---|---|
-| 1 | **27 h soak** on a GPU, with failures | Nothing grows and nothing drops |
+| 1 | **27 h soak** on a GPU, with failures | **Done** on 25 December 2026 ([result](measurements.md#27-hours-with-failures)) |
 | 2 | **Free audio mapping inside each program** ([what is missing](#priority-free-audio-mapping-inside-each-program)) | Any of the 8 channels goes to any position of any output, on air, in one command, proven by a test |
 | 3 | **Off-air pilot** with 8 audio channels, next to a production encoder, with a real SRT receiver | Several full events without intervention |
 | 4 | **Event API** ([sketch](#after-the-pilot-an-event-api)) | Another system can read what happened, where, when, how, and why |
@@ -86,7 +86,7 @@ By default, the program would hold the last frame, go back to live by itself, an
 
 Both events are always reported, and the user decides whether to use them. The sound of an alarm belongs to whoever reads the API, such as a dashboard. The suggested default there is a short sound that stops, or a loop until someone confirms they heard it.
 
-To decide later: the default for what is heard on air during the freeze, also configurable. The engine would not change before the 27 h soak ends, so that the soak stays valid.
+To decide later: the default for what is heard on air during the freeze, also configurable.
 
 ### Challenge: freeze on the last clean frame
 

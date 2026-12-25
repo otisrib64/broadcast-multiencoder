@@ -12,7 +12,7 @@
 ![GStreamer](https://img.shields.io/badge/GStreamer-1.28-c4122f)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-**8 h com 48 falhas provocadas** &bull; **0 quadros perdidos** &bull; **até 64 canais de áudio** &bull; **0,25 núcleo de CPU por programa**
+**27 h com 162 falhas provocadas** &bull; **todas recuperadas** &bull; **até 64 canais de áudio** &bull; **0,25 núcleo de CPU por programa**
 
 </div>
 
@@ -28,7 +28,7 @@ Aqui a saída nunca depende da entrada. Quem envia o sinal se conecta a um pipel
 Roda em Linux, com Docker, um container por programa, em GPU NVIDIA ou só na CPU. O engine é escrito em Rust, sobre o GStreamer.
 
 > [!WARNING]
-> **Pré-lançamento.** Passou por 8 h de falhas em GPU, mas ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
+> **Pré-lançamento.** Passou por 27 h de falhas em GPU, mas ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
 
 ## Por que ele existe
 
@@ -115,17 +115,17 @@ Todos os destinos recebem o mesmo vídeo. O áudio pode ser mixado em estéreo o
 
 ## Testado na base da pancada
 
-Quatro programas rodaram por 8 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
+Quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
-  <img src="docs/images/soak-sync-light.svg" alt="Sincronia de áudio e vídeo de quatro engines em oito horas: todas as medidas entre -17,2 e +9,5 ms">
+  <img src="docs/images/soak-sync-light.svg" alt="Sincronia de áudio e vídeo de quatro engines em 27 horas: todas as medidas entre -17,3 e +8,1 ms">
 </picture>
 
 | Medida | Resultado |
 |---|---|
-| Quadros perdidos pelos engines | 0 |
-| Falhas recuperadas | 48 de 48. Nova entrada no ar em 3,1–4,2 s, RTMP de volta em 0,5–0,7 s |
+| Quadros perdidos por atraso ou fila cheia | 0. Para seguir uma entrada com o relógio 100 ppm errado, um quadro é pulado ou repetido a cada 167 s, mais ou menos |
+| Falhas recuperadas | 162 de 162. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
 | Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
 | Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
 | Qualidade de imagem contra NVENC configurado como no OBS | Empate |

@@ -4,7 +4,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
-## [0.2.0] - DATE (pre-release)
+## [0.2.0] - 2026-12-25 (pre-release)
 
 The live engine: SRT in, one encode, SRT and RTMP out, each destination with its own audio mix.
 

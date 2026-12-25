@@ -61,6 +61,8 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 | `bme_ingest_frames_dropped_total`, `bme_destination_dropped_units_total` | increasing |
 | `bme_audio_clipped_samples_total` | increasing: the mix is too loud |
 
+`bme_ingest_frames_dropped_total` counts frames that arrived too late or did not fit the queue. It does not count the single frames skipped to follow a sender whose clock runs fast.
+
 ## The engine's own API
 
 Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1/status`, `POST /v1/command`, and `GET /healthz`. Beyond the local machine, both services refuse to start without `BME_API_TOKEN`. Only `/healthz` is open.

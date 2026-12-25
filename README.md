@@ -12,7 +12,7 @@
 ![GStreamer](https://img.shields.io/badge/GStreamer-1.28-c4122f)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-**8 h with 48 injected failures** &bull; **0 frames dropped** &bull; **up to 64 audio channels** &bull; **0.25 CPU core per program**
+**27 h with 162 injected failures** &bull; **every one recovered** &bull; **up to 64 audio channels** &bull; **0.25 CPU core per program**
 
 </div>
 
@@ -28,7 +28,7 @@ Here the output never depends on the input. A sender connects to a pipeline that
 It runs on Linux, in Docker, one container per program, on an NVIDIA GPU or on the CPU. The engine is written in Rust on top of GStreamer.
 
 > [!WARNING]
-> **Pre-release.** It passed 8 h of failures on a GPU, but it has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
+> **Pre-release.** It passed 27 h of failures on a GPU, but it has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
 
 ## Why it exists
 
@@ -115,17 +115,17 @@ Every destination gets the same video. The audio can be mixed to stereo or kept 
 
 ## Tested by breaking it
 
-Four programs ran for 8 h on one RTX 4070 Ti. Two of the senders had clocks that were wrong on purpose, and a third sender and its RTMP server were killed or frozen every 10 minutes.
+Four programs ran for 27 h on one RTX 4070 Ti. Two of the senders had clocks that were wrong on purpose, and a third sender and its RTMP server were killed or frozen every 10 minutes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
-  <img src="docs/images/soak-sync-light.svg" alt="A/V sync of four engines over eight hours: every measurement stays between -17.2 and +9.5 ms">
+  <img src="docs/images/soak-sync-light.svg" alt="A/V sync of four engines over 27 hours: every measurement stays between -17.3 and +8.1 ms">
 </picture>
 
 | Measured | Result |
 |---|---|
-| Frames dropped by the engines | 0 |
-| Recovered failures | 48 of 48. New sender on air in 3.1–4.2 s, RTMP back in 0.5–0.7 s |
+| Frames lost to lateness or full queues | 0. To follow a sender whose clock is 100 ppm off, one frame is skipped or repeated about every 167 s |
+| Recovered failures | 162 of 162. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
 | Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
 | Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
 | Picture quality against OBS-like NVENC settings | A tie |
