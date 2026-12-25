@@ -2,8 +2,10 @@
 """The other end of the network: sends to four engines on another machine and checks what comes back.
 
 Usage, first on the machine with the GPU, then on this one:
-  far_end.py write --far THIS_HOST --engine ENGINE_HOST --out DIR     (one directory per engine: program.yaml and env)
-  far_end.py watch --engine ENGINE_HOST --sources DIR --out DIR [--seconds S]
+  far_end.py write --far THIS_HOST --out DIR     (one directory per engine: program.yaml and env; and secrets.json)
+  far_end.py watch --engine ENGINE_ADDRESS --secrets secrets.json --sources DIR --out DIR [--seconds S]
+
+Every `write` makes new secrets. Copy secrets.json to this machine: both ends listen on the network.
 
 Every minute of each output is checked for gaps, codec, raster, sync, and the place of each channel.
 DIR gets events.jsonl, samples.jsonl, summary.json (rewritten as it goes), and any bad minute.
@@ -14,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import secrets
 import shutil
 import signal
 import subprocess
@@ -22,12 +25,13 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Final
 
 from combinations import (FORMATS, SAMPLE_RATE, Case, case_yaml, check_channels, check_delay, check_picture, picture_filter,
                           picture_input)
-from rig import PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, expected_mix, expected_positions
+from rig import CheckFailed, expected_mix, expected_positions
 from run import Report
 from transport import analyze_transport
 
@@ -47,6 +51,23 @@ SAMPLE_S: Final[float] = 15
 MAX_EVIDENCE: Final[int] = 20
 
 
+@dataclass(frozen=True)
+class Secrets:
+    passphrase: str
+    stream_key: str
+    token: str
+
+    @staticmethod
+    def new() -> Secrets:
+        return Secrets(*(secrets.token_hex(16) for _ in range(3)))
+
+
+def write_private(path: Path, text: str) -> None:
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    path.write_text(text)
+
+
 def ports(index: int) -> tuple[int, int, int]:
     """Engine input, engine API, and SRT output."""
     first = FIRST_PORT + 10 * index
@@ -54,17 +75,21 @@ def ports(index: int) -> tuple[int, int, int]:
 
 
 def write(args: argparse.Namespace) -> None:
+    keys = Secrets.new()
+    args.out.mkdir(parents=True, exist_ok=True)
+    write_private(args.out / "secrets.json", json.dumps(asdict(keys)))
     for index, case in enumerate(PROGRAMS):
         folder = args.out / f"program{index + 1}"
         folder.mkdir(parents=True, exist_ok=True)
         input_port, api_port, output_port = ports(index)
         (folder / "program.yaml").write_text(case_yaml(case).replace("id: pgm1", f"id: pgm{index + 1}"))
         environment = {
-            "IN_PORT": input_port, "IN_PASS": PASSPHRASE, "SRT_PASS": PASSPHRASE, "RTMP_KEY": STREAM_KEY, "BME_API_TOKEN": TOKEN,
+            "IN_PORT": input_port, "IN_PASS": keys.passphrase, "SRT_PASS": keys.passphrase, "RTMP_KEY": keys.stream_key,
+            "BME_API_TOKEN": keys.token,
             "SRT_URL": f"srt://{args.far}:{output_port}?mode=caller&latency=200",
             "RTMP_URL": f"rtmp://{args.far}:{RTMP_PORT}/program{index + 1}", "BME_API_BIND": f"0.0.0.0:{api_port}",
         }
-        (folder / "env").write_text("".join(f"{name}={value}\n" for name, value in environment.items()))
+        write_private(folder / "env", "".join(f"{name}={value}\n" for name, value in environment.items()))
 
 
 class Log:
@@ -119,10 +144,10 @@ def signal_command(case: Case, sources: Path) -> list[str]:
             "-bufsize", "10M", "-g", str(every), *scan, "-c:a", "aac", "-b:a", "128k", "-f", "mpegts", "pipe:1"]
 
 
-def pace_command(uri: str) -> list[str]:
+def pace_command(uri: str, passphrase: str) -> list[str]:
     """FFmpeg's own pacing strays from the clock inside the stream by up to 0.5 s; an encoder's does not."""
     return ["gst-launch-1.0", "-q", "fdsrc", "fd=0", "!", "tsparse", "set-timestamps=true", "alignment=7", "!", "queue", "!",
-            "srtsink", f"uri={uri}", f"passphrase={PASSPHRASE}", "latency=200", "sync=true"]
+            "srtsink", f"uri={uri}", f"passphrase={passphrase}", "latency=200", "sync=true"]
 
 
 def decoded_window(path: Path, is_interlaced: bool) -> Path:
@@ -149,7 +174,7 @@ class Program:
 
     def start_receiver(self) -> None:
         self.receiver = subprocess.Popen(
-            ["gst-launch-1.0", "-q", "srtsrc", f"uri=srt://0.0.0.0:{self.output_port}?mode=listener", f"passphrase={PASSPHRASE}",
+            ["gst-launch-1.0", "-q", "srtsrc", f"uri=srt://0.0.0.0:{self.output_port}?mode=listener", f"passphrase={self.args.keys.passphrase}",
              "latency=200", "!", "fdsink", "fd=1", "sync=false"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         threading.Thread(target=self._slice, daemon=True).start()
 
@@ -158,7 +183,7 @@ class Program:
         uri = f"srt://{self.args.engine}:{self.input_port}?mode=caller"
         with open(self.dir / "sender.log", "ab") as log:
             source = subprocess.Popen(signal_command(self.case, self.args.sources), stdout=subprocess.PIPE, stderr=log)
-            pacer = subprocess.Popen(pace_command(uri), stdin=source.stdout, stdout=log, stderr=log)
+            pacer = subprocess.Popen(pace_command(uri, self.args.keys.passphrase), stdin=source.stdout, stdout=log, stderr=log)
         # Only the pacer may hold the pipe, or the source would outlive it.
         assert source.stdout is not None
         source.stdout.close()
@@ -168,7 +193,7 @@ class Program:
         return all(process.poll() is None for process in self.senders)
 
     def status(self) -> dict | None:
-        request = urllib.request.Request(f"http://{self.args.engine}:{self.api_port}/v1/status", headers={"Authorization": f"Bearer {TOKEN}"})
+        request = urllib.request.Request(f"http://{self.args.engine}:{self.api_port}/v1/status", headers={"Authorization": f"Bearer {self.args.keys.token}"})
         try:
             with urllib.request.urlopen(request, timeout=3) as response:
                 return json.loads(response.read())
@@ -241,13 +266,19 @@ class Program:
 
 def start_rtmp_server(args: argparse.Namespace) -> subprocess.Popen[bytes]:
     config = args.out / "mediamtx.yml"
-    config.write_text(f"""
+    paths = "".join(f"  program{index + 1}/{args.keys.stream_key}:\n" for index in range(len(PROGRAMS)))
+    write_private(config, f"""
 rtmpAddress: :{RTMP_PORT}
 rtsp: no
 hls: no
 webrtc: no
 srt: no
 moq: no
+authInternalUsers:
+  - user: any
+    ips: [{args.engine}]
+    permissions:
+      - action: publish
 pathDefaults:
   record: yes
   recordFormat: fmp4
@@ -255,8 +286,7 @@ pathDefaults:
   recordPartDuration: 200ms
   recordSegmentDuration: {SEGMENT_S:.0f}s
 paths:
-  all_others:
-""")
+{paths}""")
     with open(args.out / "rtmp_server.log", "ab") as log:
         return subprocess.Popen(["mediamtx", str(config)], stdout=log, stderr=log)
 
@@ -345,13 +375,15 @@ def main() -> int:
     watcher = commands.add_parser("watch")
     watcher.add_argument("--sources", type=Path, required=True)
     watcher.add_argument("--seconds", type=float, default=3600)
+    watcher.add_argument("--engine", required=True, help="IP address")
+    watcher.add_argument("--secrets", type=Path, required=True)
     for command in (writer, watcher):
-        command.add_argument("--engine", required=True)
         command.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "write":
         write(args)
         return 0
+    args.keys = Secrets(**json.loads(args.secrets.read_text()))
     return watch(args)
 
 
