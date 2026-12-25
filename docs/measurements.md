@@ -2,7 +2,7 @@
 
 December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
 
-**Not measured:** a full day, a real SRT receiver, any other GPU, and DeckLink.
+**Not measured:** a real SRT receiver, any other GPU, and DeckLink.
 
 ## Density
 
@@ -18,26 +18,51 @@ Production image on a server with 12 CPU threads, 1080p59.94, 6 Mbps CBR, 8 audi
 
 With four engines the encoder stays at 35–45%, the card at 51 W and 45 °C.
 
-## Eight hours with failures
+### How many fit on one RTX 4070 Ti
 
-Four engines from the production image, 8 h, live senders. One sender was exact, one 100 ppm fast, one 100 ppm slow. The fourth engine had a failure every 10 min: sender killed or frozen, RTMP server killed or frozen.
+One container per engine, 14 CPU threads, 20 s each, same settings (`p5`, `hq`, two B-frames):
+
+| Engines | Encoder load | Frames dropped |
+|---|---|---|
+| 8 | 80% | 0 |
+| 10 | 99% | 0 |
+| 11 | 100% | 161 to 315 in each engine |
+| 12 | 100% | about 1000 in each engine |
+
+**Plan for 8.** Ten fit with no room left, and one more damages all of them.
+
+The card has two NVENC units, and the driver shares the work between them without any setting. Measured with FFmpeg at full speed and the same encoder settings: one encode reaches 379 frames per second, two reach 712 together, and three only 735. A single encode uses one unit.
+
+## 27 hours with failures
+
+Four engines from the production image, 27 h, live senders. One sender was exact, one 100 ppm fast, one 100 ppm slow. The fourth engine had a failure every 10 min: sender killed or frozen, RTMP server killed or frozen. The MPEG-TS clock wraps every 26.5 h, and the test crossed that point.
 
 | | Result |
 |---|---|
-| Frames dropped by the engines | 0 |
-| Output segments checked for gaps and backward timestamps | 1920, all clean |
-| Failures recovered | 48 of 48: new sender on air in 3.1–4.2 s, RTMP back 0.5–0.7 s after its server |
-| A/V sync, exact sender | +1.8 to +2.8 ms |
-| A/V sync, ±100 ppm senders | −17.2 to +9.5 ms. One frame is 16.7 ms, and the picture slips one about every 167 s to follow the sender |
-| Memory, engines without failures | 566–569 → 570–571 MB |
-| Memory, engine with failures | 569 → 690 MB (fixed since, see below) |
+| Frames lost to lateness or full queues | 0 |
+| Output segments checked for gaps and backward timestamps | 6472, all clean |
+| Checks of sync and channel identity | 1217, all passed |
+| Failures recovered | 162 of 162: new sender on air in 3.7–4.8 s, RTMP back 0.5–0.7 s after its server |
+| A/V sync, exact sender | −12.7 to −11.6 ms |
+| A/V sync, ±100 ppm senders | −16.3 to +8.1 ms |
+| A/V sync, engine with failures | −17.3 to +8.1 ms |
+| Memory, engines without failures | 542–561 → 545–564 MB |
+| Memory, engine with failures | 542 → 565 MB, highest 581 MB, no steady growth |
 | File descriptors | constant |
-| GPU | encoder 39% (peak 49%), 51 W, at most 46 °C |
+| GPU | encoder 39% (peak 51%), 48 W, at most 47 °C |
+
+**Frames skipped on purpose are not in that zero.** The output keeps its own steady clock. One frame is 16.7 ms, so a sender that runs 100 ppm fast makes the engine skip one frame about every 167 s, and a slow one makes it repeat one. Over 27 h that is about 580 frames, calculated from the clocks and not counted by the engine.
+
+The soak ran the engine code of 0.2.0, built before the version number changed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/soak-sync-dark.svg">
-  <img src="images/soak-sync-light.svg" alt="A/V sync of four engines over eight hours: every measurement stays between -17.2 and +9.5 ms">
+  <img src="images/soak-sync-light.svg" alt="A/V sync of four engines over 27 hours: every measurement stays between -17.3 and +8.1 ms">
 </picture>
+
+## Memory after reconnections
+
+An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.
 
 **The memory growth was real.** The C library kept the frames of every closed input session. The engine now returns that memory after each session. Same machine, with a failure every 30 s:
 
@@ -46,7 +71,7 @@ Four engines from the production image, 8 h, live senders. One sender was exact,
 | Before the fix | 564 MB | 689 MB |
 | After the fix | 565 MB | 606 MB |
 
-The tool also reported five sync problems, about 12 s each. They came from the tool itself: it had cut the recording between a flash and its beep. It now ignores the pairs at the cuts.
+That run also reported five sync problems, about 12 s each. They came from the tool itself: it had cut the recording between a flash and its beep. It now ignores the pairs at the cuts.
 
 ## Picture quality
 

@@ -4,6 +4,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25 (pre-release)
+
+The live engine: SRT in, one encode, SRT and RTMP out, each destination with its own audio mix.
+
 ### Security
 - **The production image contained GPL code.** Ubuntu's `libavcodec` is built with `--enable-gpl` and loaded x264, x265, and xvid into the engine process; the old gate checked only plugin and package names. The image is now built from an allowlist with an LGPL FFmpeg. **The published `v0.1.0` image has the same problem and must not be redistributed.**
 - Engine and control APIs require `BME_API_TOKEN` beyond loopback. Each container receives only its own program's secrets.
@@ -14,7 +18,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - `bme-engine run`: live SRT ingest, slate, 8–64 channel matrix, A/V delay, and isolated SRT/RTMP destinations ([ADR 0002](docs/adr/0002-live-engine-architecture.md)).
 - `tests/e2e`: acceptance suite with real SRT/RTMP peers and injected failures, plus a latency and load benchmark. CI runs it against the production image.
 - OpenH264 as CPU encoder in the production image.
-- A demo without a GPU (`docker/compose.demo.yml`), a guide for each subject in `docs/`, and a README in Portuguese.
+- A demo without a GPU (`docker/compose.demo.yml`), a guide for each subject in `docs/`, including [how to connect OBS, vMix, and platforms](docs/connecting.md), and a README in Portuguese.
 - End-to-end tests on NVENC, over a bad network, and across the 26.5 h clock wrap; `tests/e2e/soak.py` for endurance.
 
 ### Fixed

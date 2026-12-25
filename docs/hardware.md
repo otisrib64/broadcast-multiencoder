@@ -4,7 +4,7 @@
 
 | | Status |
 |---|---|
-| NVIDIA RTX 4070 Ti (12 GB) | 8 programs at 1080p59.94 at the same time, and 4 programs for 8 h ([measurements](measurements.md)) |
+| NVIDIA RTX 4070 Ti (12 GB) | 8 programs at 1080p59.94 at the same time, and 4 programs for 27 h ([measurements](measurements.md)) |
 | CPU only (OpenH264) | Works: 0.5–0.75 core per program at 1080p59.94 on a laptop |
 | Other NVENC cards | Expected to work, not tested |
 | Blackmagic DeckLink | Not implemented yet |
@@ -13,7 +13,18 @@ Have another card? [A report](../CONTRIBUTING.md) helps, even when everything wo
 
 ## Sizing
 
-Per 1080p59.94 program on the RTX 4070 Ti: about 0.25 CPU core, 650 MB of memory, and 0.5 GB of GPU memory. Each video profile takes one NVENC session, and GeForce cards limit how many can run at once (8 according to [NVIDIA's application note](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-application-note/index.html)). Sharing a profile between destinations takes no extra session.
+Per 1080p59.94 program on the RTX 4070 Ti: about 0.25 CPU core, 650 MB of memory, and 0.5 GB of GPU memory. Each video profile takes one NVENC session, and GeForce cards limit how many can run at once: 12 with driver 620.70, measured. Older drivers allow fewer. The RTX 4070 Ti runs out of encoding power before that, so [plan for 8 programs](measurements.md#how-many-fit-on-one-rtx-4070-ti). Sharing a profile between destinations takes no extra session.
+
+## Input formats
+
+| Input | Decoded by |
+|---|---|
+| H.264 4:2:0 8-bit | The GPU |
+| H.264 4:2:2 or 10-bit | The CPU: the RTX 4070 Ti does not decode it |
+| H.265 4:2:0, 8 or 10 bits | The GPU |
+| H.265 4:2:2 | The CPU |
+
+The engine chooses by itself. Leave spare CPU for programs in the CPU rows. Whatever comes in, the output is 4:2:0 8-bit. NVIDIA announces 4:2:2 decoding for the RTX 50; not tested here.
 
 ## 1080i
 

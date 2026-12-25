@@ -4,6 +4,7 @@
 |---|---|
 | Try it on my computer | [Quick start](../README.md#quick-start) |
 | Write a program file | [Configuration](configuration.md) |
+| Connect OBS, vMix, YouTube, or a receiver | [Connecting your equipment](connecting.md) |
 | Control it from Companion, a script, or Prometheus | [API](api.md) |
 | Mix audio channels per destination | [Audio matrix](audio-matrix.md) |
 | Know what viewers see when the input fails | [Contingency](contingency.md) |
