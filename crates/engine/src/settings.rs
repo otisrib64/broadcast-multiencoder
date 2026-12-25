@@ -178,16 +178,23 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
         if profile.output_color.is_some_and(|c| c.is_hdr()) {
             return unsupported("video_profiles.output_color", "HDR");
         }
-        if profile.codec == VideoCodec::H265 && profile.encoder != VideoEncoder::Nvenc {
-            return unsupported("video_profiles.codec", "H.265 on a CPU encoder");
+        if profile.codec != VideoCodec::H264 && profile.encoder != VideoEncoder::Nvenc {
+            return unsupported("video_profiles.codec", "H.265 or AV1 on a CPU encoder");
         }
     }
-    if cfg
-        .destinations
-        .iter()
-        .any(|d| d.protocol == DestinationProtocol::Ertmp)
-    {
-        return unsupported("destinations.protocol", "Enhanced RTMP");
+    for dest in &cfg.destinations {
+        let codec = cfg.video_profiles.get(&dest.video_profile).map(|p| p.codec);
+        match (dest.protocol, codec) {
+            // The mapping of AV1 to MPEG-TS is still a draft.
+            (DestinationProtocol::Srt, Some(VideoCodec::Av1)) => {
+                return unsupported("destinations.video_profile", "AV1 over SRT");
+            }
+            // GStreamer 1.28.2 writes an H.265 header that servers refuse.
+            (DestinationProtocol::Ertmp, Some(VideoCodec::H265)) => {
+                return unsupported("destinations.video_profile", "H.265 over RTMP");
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -230,6 +237,39 @@ mod tests {
             srt.redactor.apply("bad correct-horse-battery"),
             "bad [REDACTED]"
         );
+    }
+
+    #[test]
+    fn accepts_a_codec_only_where_it_can_be_sent() {
+        let cases = [
+            ("ertmp", "h264", "nvenc", true),
+            ("ertmp", "h265", "nvenc", false),
+            ("ertmp", "av1", "nvenc", true),
+            ("srt", "h265", "nvenc", true),
+            ("srt", "av1", "nvenc", false),
+            ("ertmp", "av1", "openh264", false),
+            ("srt", "h265", "openh264", false),
+        ];
+        let base = ProgramConfig::from_yaml_str(YAML).unwrap();
+        for (protocol, codec, encoder, expected) in cases {
+            let mut cfg = base.clone();
+            let is_srt = protocol == "srt";
+            cfg.destinations
+                .retain(|dest| (dest.protocol == DestinationProtocol::Srt) == is_srt);
+            for dest in &mut cfg.destinations {
+                dest.protocol = serde_json::from_value(protocol.into()).unwrap();
+            }
+            for profile in cfg.video_profiles.values_mut() {
+                profile.codec = serde_json::from_value(codec.into()).unwrap();
+                profile.encoder = serde_json::from_value(encoder.into()).unwrap();
+            }
+            let result = ensure_supported(&cfg);
+            assert_eq!(
+                result.is_ok(),
+                expected,
+                "{codec} on {encoder} over {protocol}"
+            );
+        }
     }
 
     #[test]

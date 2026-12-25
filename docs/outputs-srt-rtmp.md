@@ -22,8 +22,21 @@ Double it above 5% loss. A window that is too short does not disconnect anything
 
 ## RTMP
 
-- Classic RTMP: H.264 and **one** stereo AAC mix per destination. Enhanced RTMP is not implemented.
+- `protocol: rtmp` carries H.264 and **one** stereo AAC mix per destination.
+- `protocol: ertmp` is Enhanced RTMP: the same, plus AV1. The server has to support it.
 - The stream key comes from the environment and never appears in logs or API answers.
+
+## Which codec goes where
+
+| | SRT | RTMP |
+|---|---|---|
+| **H.264** | Yes | Yes |
+| **H.265** | Yes, on NVENC | No: GStreamer 1.28.2 writes a header that servers refuse |
+| **AV1** | No: its place in MPEG-TS is [still a draft](https://aomediacodec.github.io/av1-mpeg2-ts/) | Yes, with `ertmp`, on NVENC (RTX 40 or later) |
+
+Destinations of one program may use different codecs. Each codec is one more encode on the GPU.
+
+AV1 was tested with MediaMTX as the server, not with YouTube or any other platform yet. The engine does not announce its codecs when it connects (`fourCcList`), which a server may ask for.
 
 ## Recovery
 

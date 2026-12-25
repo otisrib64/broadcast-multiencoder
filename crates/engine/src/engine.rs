@@ -10,8 +10,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use bme_core::{
     validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
-    EngineCommand, EngineStatus, LivenessMetrics, ProgramConfig, VideoCodec, VideoProfile,
-    DEFAULT_RAMP_MS,
+    EngineCommand, EngineStatus, LivenessMetrics, ProgramConfig, VideoProfile, DEFAULT_RAMP_MS,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -337,7 +336,7 @@ fn plan_destinations(
             endpoint,
             video: StreamKey::Video(profile),
             audio,
-            is_h265: profiles[profile].1.codec == VideoCodec::H265,
+            codec: profiles[profile].1.codec,
             transport_bitrate_kbps: dest.transport_bitrate_kbps,
             reconnect: dest.reconnect.unwrap_or_default(),
         });

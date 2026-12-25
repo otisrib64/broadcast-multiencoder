@@ -45,7 +45,7 @@ Big goals, on purpose. None of the right column exists yet, and none has a date.
 | **Video inputs** | One SRT input per program, 8 programs tested on one server | 8 to 16 inputs per server, mixing SDI, SRT, NDI, OMT, and ST 2110 |
 | **Audio** | Up to 64 channels per program in the engine, 8 in the long tests | 16 channels per program, proven for days on real SDI |
 | **Processing** | One GPU | Several GPUs, with programs spread among them and moved when one fails |
-| **Outputs** | SRT and RTMP | Also NDI, OMT, ST 2110, and Enhanced RTMP |
+| **Outputs** | SRT and RTMP | Also NDI, OMT, and ST 2110 |
 | **Network** | Whatever the system provides | Several network cards: separate media and control, and two paths for the same stream |
 | **Operation** | HTTP API and metrics | One organized dashboard with preview, audio meters, and alarms for every program |
 | **Picture** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2, and native 1080i |

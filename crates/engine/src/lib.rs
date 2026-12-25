@@ -2,6 +2,7 @@
 //! and isolated SRT/RTMP destinations.
 
 pub mod api;
+mod av1_flv;
 mod clock;
 mod contingency;
 mod destination;

@@ -40,13 +40,31 @@ class CheckFailed(AssertionError):
     pass
 
 
-def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int, calls_sender: bool) -> str:
+def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int, calls_sender: bool,
+                 srt_codec: str = "h264", rtmp_codec: str = "h264") -> str:
     scan = "1080i5994" if interlaced else f"{PROGRESSIVE_HEIGHT}p5994"
     height = 1080 if interlaced and not deinterlace else PROGRESSIVE_HEIGHT
     fps, gop = ("30000/1001", 30) if interlaced and not deinterlace else ("60000/1001", 60)
     audio_map = "\n".join(
         f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(8)
     )
+    def video_profile(codec: str) -> str:
+        return f"""
+    codec: {codec}
+    encoder: {encoder}
+    resolution: {height * 16 // 9}x{height}
+    fps: {fps}
+    interlaced: {"deinterlace" if deinterlace else "preserve"}
+    rate_control: cbr
+    bitrate_kbps: 6000
+    vbv_buffer_ms: 1000
+    gop_frames: {gop}
+    preset: p5
+    tune: hq
+    bframes: {bframes}"""
+
+    # One encode serves both destinations when they take the same codec.
+    profiles = "".join(f"\n  {codec}:{video_profile(codec)}" for codec in dict.fromkeys((srt_codec, rtmp_codec)))
     return f"""
 config_version: 1
 program: {{ id: pgm1, name: E2E }}
@@ -60,29 +78,16 @@ input:
   audio_map:
 {audio_map}
 contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, recovery: automatic, audio: silence }}
-video_profiles:
-  main:
-    codec: h264
-    encoder: {encoder}
-    resolution: {height * 16 // 9}x{height}
-    fps: {fps}
-    interlaced: {"deinterlace" if deinterlace else "preserve"}
-    rate_control: cbr
-    bitrate_kbps: 6000
-    vbv_buffer_ms: 1000
-    gop_frames: {gop}
-    preset: p5
-    tune: hq
-    bframes: {bframes}
+video_profiles:{profiles}
 destinations:
-  - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: main,
+  - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {srt_codec},
       audio_format: aac-4x2, transport_bitrate_kbps: 8000,
       reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }} }}
   - id: rtmp
-    protocol: rtmp
+    protocol: {"rtmp" if rtmp_codec == "h264" else "ertmp"}
     url_env: RTMP_URL
     key_env: RTMP_KEY
-    video_profile: main
+    video_profile: {rtmp_codec}
     reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }}
     tracks:
       - {{ name: mix, codec: aac, bitrate_kbps: 192,
@@ -167,7 +172,8 @@ class Rig:
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
                  network: Sequence[str] = (), has_rollover: bool = False, is_contribution: bool = False,
-                 calls_sender: bool = False, is_output_listener: bool = False, keeps_state: bool = False) -> None:
+                 calls_sender: bool = False, is_output_listener: bool = False, keeps_state: bool = False,
+                 srt_codec: str = "h264", rtmp_codec: str = "h264") -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in self.dir.rglob("*.*"):
@@ -186,7 +192,11 @@ class Rig:
         self.interlaced = interlaced
         self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
-        self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms, calls_sender))
+        self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms, calls_sender,
+                                             srt_codec, rtmp_codec))
+        # MPEG-TS has no final mapping for AV1.
+        self.recording = "mp4" if rtmp_codec == "av1" else "ts"
+        self.codecs = {"SRT": srt_codec, "RTMP": rtmp_codec}
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
         self.cpu_at_start = cpu_times()
@@ -252,7 +262,7 @@ srt: no
 moq: no
 pathDefaults:
   record: {"yes" if self.record_rtmp else "no"}
-  recordFormat: mpegts
+  recordFormat: {"fmp4" if self.recording == "mp4" else "mpegts"}
   recordPath: {self.dir}/rtmp/%path/%Y-%m-%d_%H-%M-%S-%f
   recordPartDuration: 200ms
 paths:
@@ -261,7 +271,7 @@ paths:
         self._spawn("rtmp_server", ["mediamtx", str(config)])
 
     def rtmp_recordings(self) -> list[Path]:
-        return sorted(self.dir.glob("rtmp/**/*.ts"))
+        return sorted(self.dir.glob(f"rtmp/**/*.{self.recording}"))
 
     def _input_uri(self) -> str:
         return f"srt://127.0.0.1:{self.sender_port}?mode={'listener' if self.calls_sender else 'caller'}&passphrase={PASSPHRASE}"
