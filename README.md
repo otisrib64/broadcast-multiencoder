@@ -42,8 +42,8 @@ Big goals, on purpose. None of the right column exists yet, and none has a date.
 
 | | Today | The dream |
 |---|---|---|
-| **Video inputs** | One SRT input per program, 8 programs tested on one server | 8 or more inputs per server, mixing SDI, SRT, NDI, OMT, and ST 2110 |
-| **Audio** | Up to 64 channels per program in the engine, 8 in the long tests | 16 or more channels per program, proven for days on real SDI |
+| **Video inputs** | One SRT input per program, 8 programs tested on one server | 8 to 16 inputs per server, mixing SDI, SRT, NDI, OMT, and ST 2110 |
+| **Audio** | Up to 64 channels per program in the engine, 8 in the long tests | 16 channels per program, proven for days on real SDI |
 | **Processing** | One GPU | Several GPUs, with programs spread among them and moved when one fails |
 | **Outputs** | SRT and RTMP | Also NDI, OMT, ST 2110, and Enhanced RTMP |
 | **Network** | Whatever the system provides | Several network cards: separate media and control, and two paths for the same stream |
