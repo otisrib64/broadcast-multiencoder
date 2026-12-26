@@ -6,7 +6,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use bme_core::{
     AudioGainMatrix, AudioMappingStatus, AudioMappingUpdate, DelayConfig, DestinationAction,
-    EngineCommand,
+    EngineCommand, OutputBufferConfig,
 };
 use bme_service::{protect, ApiToken};
 use serde_json::json;
@@ -65,6 +65,15 @@ async fn patch_delays(
     Json(delays): Json<DelayConfig>,
 ) -> ProgramResult {
     let command = EngineCommand::SetDelays { delays };
+    store.execute(&id, command).await.map(Json)
+}
+
+async fn patch_output_buffer(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    Json(output_buffer): Json<OutputBufferConfig>,
+) -> ProgramResult {
+    let command = EngineCommand::SetOutputBuffer { output_buffer };
     store.execute(&id, command).await.map(Json)
 }
 
@@ -156,6 +165,10 @@ pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
         .route("/api/v1/programs/{id}/stop", post(stop_program))
         .route("/api/v1/programs/{id}/contingency", post(set_contingency))
         .route("/api/v1/programs/{id}/delays", patch(patch_delays))
+        .route(
+            "/api/v1/programs/{id}/output-buffer",
+            patch(patch_output_buffer),
+        )
         .route(
             "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
             post(destination_action),

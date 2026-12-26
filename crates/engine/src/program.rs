@@ -18,6 +18,8 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
+use crate::absent_tracks::AbsentTracks;
+use crate::av_sync::SyncMeter;
 use crate::clock::{running_time_ns, ProgramClock};
 use crate::contingency::{AirSwitch, Medium, OnAir};
 use crate::encoder;
@@ -25,10 +27,6 @@ use crate::mixer::TrackMixer;
 use crate::servo::ServoBlock;
 use crate::timeline::{FrameLock, Stamp};
 
-/// How long after its timestamp a frame may still arrive: demux plus four frames of decoder
-/// delay at 1080i. The SRT window is not part of it, because srtsrc stamps packets as they leave
-/// that window (measured: arrival minus timestamp is the same at 120 and 600 ms).
-const INGEST_PROCESSING_MS: u64 = 150;
 /// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
 const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
@@ -77,7 +75,10 @@ pub struct ProgramFeed {
     audio: Vec<gst_app::AppSrc>,
     latency_ns: i64,
     late_frames: AtomicU64,
+    late_audio_blocks: AtomicU64,
     frame_lock: Mutex<FrameLock>,
+    pub sync: SyncMeter,
+    absent_tracks: Mutex<AbsentTracks>,
 }
 
 impl ProgramFeed {
@@ -85,28 +86,53 @@ impl ProgramFeed {
         self.video.caps()
     }
 
+    fn is_late(&self, running_time_ns: i64) -> bool {
+        running_time_ns + self.latency_ns < self.clock.now_ns()
+    }
+
     /// Queues a decoded frame for presentation at `running_time_ns`.
     pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) {
-        let is_late = running_time_ns + self.latency_ns < self.clock.now_ns();
-        if is_late {
+        if self.is_late(running_time_ns) {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
         }
         // A taken slot means the sender runs faster than the program: one frame slips.
-        if let Some(slot_ns) = lock(&self.frame_lock).lock(running_time_ns) {
-            push_stamped(&self.video, frame.copy(), slot_ns);
-        }
+        let Some(locked) = lock(&self.frame_lock).lock(running_time_ns) else {
+            self.sync.video_skipped();
+            return;
+        };
+        self.sync
+            .video_shifted(locked.shift_ns, locked.follows_repeat);
+        push_stamped(&self.video, frame.copy(), locked.at_ns);
     }
 
     pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
         let Some(source) = self.audio.get(track) else {
             return;
         };
+        self.sync.audio_shifted(bus_block.shift_ns);
+        let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
+        for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
+            push_silence(silent, &bus_block);
+        }
+        if attendance.is_unconfirmed {
+            return;
+        }
+        if self.is_late(bus_block.at_ns) {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+        }
         let mut buffer = f32_buffer(&bus_block.samples);
-        if let Some(writable) = buffer.get_mut().filter(|_| bus_block.is_restart) {
+        if let Some(writable) = buffer
+            .get_mut()
+            .filter(|_| bus_block.is_restart || attendance.has_returned)
+        {
             // Otherwise the mixer waits a second before it accepts the new position.
             writable.set_flags(gst::BufferFlags::RESYNC);
         }
         push_stamped(source, buffer, bus_block.at_ns);
+    }
+
+    pub fn late_audio_blocks(&self) -> u64 {
+        self.late_audio_blocks.load(Ordering::Relaxed)
     }
 
     /// Frames that missed their slot (late arrival) or overflowed the raw queue.
@@ -127,6 +153,29 @@ fn push_stamped(source: &gst_app::AppSrc, mut buffer: gst::Buffer, running_time_
     }
     // Only fails while flushing/shutting down; pipeline errors arrive on the bus.
     let _ = source.push_buffer(buffer);
+}
+
+/// Tells the mixer not to wait for this source during `block`.
+fn push_silence(source: &gst_app::AppSrc, block: &ServoBlock) {
+    let caps = source.caps();
+    let channels = caps
+        .as_ref()
+        .and_then(|caps| caps.structure(0)?.get::<i32>("channels").ok());
+    let Some(frames) = channels
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| block.samples.len().checked_div(n))
+    else {
+        return;
+    };
+    let Ok(at_ns) = u64::try_from(block.at_ns) else {
+        return;
+    };
+    let duration_ns = frames as u64 * 1_000_000_000 / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+    let gap = gst::event::Gap::builder(gst::ClockTime::from_nseconds(at_ns))
+        .duration(gst::ClockTime::from_nseconds(duration_ns))
+        .build();
+    // Only fails while shutting down.
+    let _ = source.send_event(gap);
 }
 
 fn f32_buffer(samples: &[f32]) -> gst::Buffer {
@@ -270,7 +319,9 @@ impl ProgramPipeline {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("program");
         clock.attach(&pipeline);
-        let latency_ns = (INGEST_PROCESSING_MS * 1_000_000) as i64;
+        // The SRT window is not part of it, because srtsrc stamps packets as they leave that
+        // window (measured: arrival minus timestamp is the same at 120 and 600 ms).
+        let latency_ns = i64::from(cfg.input.reserve_ms) * 1_000_000;
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
@@ -324,7 +375,10 @@ impl ProgramPipeline {
             audio: live_audio,
             latency_ns,
             late_frames: AtomicU64::new(0),
+            late_audio_blocks: AtomicU64::new(0),
             frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
+            sync: SyncMeter::default(),
+            absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.unwrap_or(0))),
         });
         Ok(Self {
             pipeline,

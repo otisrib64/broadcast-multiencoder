@@ -37,6 +37,7 @@ SETTLE_S: Final[float] = 1.2
 BLACK_LUMA: Final[float] = 20.0
 SILENCE_DB: Final[float] = -80.0
 MAX_SWITCH_SKEW_S: Final[float] = 0.1
+MAX_UNEVEN_PACE_MS: Final[float] = 40.0
 
 
 class Report:
@@ -404,6 +405,83 @@ def long_delay(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
+def output_buffer(rig: Rig, report: Report) -> None:
+    """The buffer goes on and off on air without pulling sound and picture apart."""
+    capture = on_air(rig)
+    too_short = {"command": "set_output_buffer", "output_buffer": {"enabled": True, "ms": 10}}
+    code, body = rig.request("POST", "/v1/command", too_short)
+    report.check("API refuses a buffer that is too short", code == 422, body)
+    # With no input every unit comes at the last moment, which is what the hold is made for. The
+    # shortest buffer leaves nothing to hide a hold that is too short.
+    rig.command("set_output_buffer", output_buffer={"enabled": True, "ms": 20})
+    time.sleep(7)  # The engine does not measure its first 5 s.
+    on_slate = rig.status()["output_buffer"]
+    report.check("on the slate: every unit left on time",
+                 on_slate["lowest_margin_ms"] is not None and on_slate["late_units_total"] == 0, on_slate)
+    rig.command("set_output_buffer", output_buffer={"enabled": False})
+    rig.start_sender(30)
+    rig.wait_live()
+    time.sleep(2)
+    before = rig.status()["output_buffer"]
+    report.check("off by default, but measured", not before["enabled"] and before["swing_ms"] > 0, before)
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(7)
+    held = rig.status()["output_buffer"]
+    report.check("on: every unit left on time", held["holding_ms"] > 0 and held["late_units_total"] == 0, held)
+    rig.command("set_output_buffer", output_buffer={"enabled": False})
+    time.sleep(7)
+    for name in ("srt", "rtmp"):
+        report.check(f"{name}: no reconnection", rig.destination(name)["failures_total"] == 0)
+    finish(report, rig)
+    live_at, live_end = live_spans(report, "SRT", capture)[0]
+    windows = {"on": (live_at + 4, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
+    for name, received in (("SRT", capture), ("RTMP", rig.rtmp_recordings()[0])):
+        for selector in ("v:0", "a:0"):
+            line = analyze_timeline(received, selector)
+            report.check(f"{name}: {selector} in order while the buffer goes on and off", line.non_monotonic_dts == 0,
+                         f"{line.non_monotonic_dts} regressions, longest gap {line.max_gap_ms:.0f} ms")
+    for label, (start, window) in windows.items():
+        live = cut(capture, start, 4, window)
+        check_continuous(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
+        check_sync(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
+
+
+def freeze_sender(rig: Rig) -> float:
+    """Hangs the sender for 150 ms five times; returns by how much the pace of the output changed, in ms."""
+    started_ms = time.monotonic() * 1000
+    for _ in range(5):
+        time.sleep(1)
+        rig.signal("sender", signal.SIGSTOP)
+        time.sleep(0.15)
+        rig.signal("sender", signal.SIGCONT)
+    time.sleep(1)
+    lateness = [arrived - pts for arrived, pts in rig.output_pictures() if arrived > started_ms]
+    return max(lateness) - min(lateness)
+
+
+def uneven_sender(rig: Rig, report: Report) -> None:
+    """A sender that hangs for a moment changes the pace of the output, unless the buffer is on."""
+    rig.start_rtmp_server()
+    rig.start_pace_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp")
+    rig.start_sender(30)
+    rig.wait_live()
+    time.sleep(3)
+    exposed = freeze_sender(rig)
+    report.info("pace of the output without the buffer", f"{exposed:.0f} ms uneven")
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(3)
+    held = freeze_sender(rig)
+    status = rig.status()
+    report.check("steady pace with the buffer", held < MAX_UNEVEN_PACE_MS, f"{held:.0f} ms uneven")
+    report.check("nothing left late", status["output_buffer"]["late_units_total"] == 0, status["output_buffer"])
+    dropped = status["liveness"]["ingest_frames_dropped_total"]
+    report.check("no frame missed its slot", dropped == 0, f"{dropped} frames")
+    finish(report, rig)
+
+
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
     rig.start_rtmp_server()
@@ -476,6 +554,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "operator_commands": (operator_commands, {}),
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
+        "output_buffer": (output_buffer, {"bframes": bframes}),
+        "uneven_sender": (uneven_sender, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),
@@ -483,11 +563,14 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
     available["contribution_input"] = (
         baseline, {"interlaced": True, "deinterlace": True, "is_contribution": True, "bframes": bframes})
+    if bframes:
+        available["output_buffer_without_bframes"] = (output_buffer, {})
     if encoder == "nvenc":
         available["av1_and_h265"] = (baseline, {"srt_codec": "h265", "rtmp_codec": "av1", "bframes": bframes})
         available["av1_destination_loss"] = (destination_loss, {"rtmp_codec": "av1"})
     if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
+        available["output_buffer_interlaced"] = (output_buffer, {"interlaced": True, "bframes": bframes})
     return available
 
 

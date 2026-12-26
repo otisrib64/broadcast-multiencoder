@@ -10,18 +10,21 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use bme_core::{
     validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
-    EngineCommand, EngineStatus, LivenessMetrics, ProgramConfig, VideoProfile, DEFAULT_RAMP_MS,
+    EngineCommand, EngineStatus, FrameRate, LivenessMetrics, ProgramConfig, SyncLevel,
+    VideoProfile, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_RAMP_MS,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
 
+use crate::av_sync::SyncAlarm;
 use crate::clock::ProgramClock;
 use crate::contingency::{Contingency, OnAir};
 use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
 use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
 use crate::ingest::{Ingest, IngestMonitor};
 use crate::mapping_store::MappingStore;
+use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
 
@@ -36,7 +39,9 @@ pub struct Engine {
     program: Arc<ProgramPipeline>,
     contingency: Mutex<Contingency>,
     is_on_slate: AtomicBool,
+    sync_alarm: Mutex<SyncAlarm>,
     delays: Mutex<DelayConfig>,
+    output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
@@ -47,6 +52,25 @@ pub struct Engine {
     last_video_ms: Arc<AtomicI64>,
     slate_switches: AtomicU64,
     shutdown: Arc<AtomicBool>,
+}
+
+fn frame_ns(rate: FrameRate) -> i64 {
+    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
+}
+
+/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
+fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
+    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
+    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
+    let video_ms = |profile: &&VideoProfile| {
+        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
+        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
+        // One to compose, and those that videorate waits for before it lets a frame go.
+        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
+        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
+        held_ns.div_euclid(1_000_000) as u32 + 1
+    };
+    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
 }
 
 /// Profiles actually referenced by a destination, in stable order.
@@ -94,9 +118,17 @@ impl Engine {
             .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
             .collect::<Result<Vec<_>>>()?;
         let last_video_ms = Arc::new(AtomicI64::new(-1));
+        let output_meter = Arc::new(OutputMeter::new(cfg.output_buffer));
         let fanout = Fanout {
             clock: clock.clone(),
             delays: cfg.delays,
+            buffer: cfg.output_buffer,
+            readiness_ms: readiness_ms(
+                cfg.input.reserve_ms,
+                cfg.program_frame_rate(),
+                &raw_profiles,
+            ),
+            meter: output_meter.clone(),
             consumers: destinations
                 .iter()
                 .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
@@ -126,7 +158,9 @@ impl Engine {
             program,
             contingency: Mutex::new(Contingency::new(&cfg.contingency)),
             is_on_slate: AtomicBool::new(true),
+            sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
             delays: Mutex::new(cfg.delays),
+            output_meter,
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
             fanout: Mutex::new(sender),
@@ -147,6 +181,7 @@ impl Engine {
                 bail!("program pipeline: {error}");
             }
             self.update_contingency();
+            self.update_sync_alarm();
             self.check_encoder_progress()?;
         }
         Ok(())
@@ -168,6 +203,23 @@ impl Engine {
             "contingency",
             json!({ "on_air": on_air, "switches": switches }),
         );
+    }
+
+    fn update_sync_alarm(&self) {
+        // Nothing to measure while nobody sees the input.
+        if self.is_on_slate.load(Ordering::Relaxed) {
+            return;
+        }
+        let meter = &self.program.feed.sync;
+        let Some(level) = lock(&self.sync_alarm).tick(self.clock.now_ms(), meter) else {
+            return;
+        };
+        let severity = if level == SyncLevel::Steady {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        log_event(severity, "input_sync", json!(meter.status(level)));
     }
 
     fn encoded_age_ms(&self) -> Option<u64> {
@@ -193,6 +245,7 @@ impl Engine {
             program_id: self.program_id.clone(),
             uptime_ms: now,
             delays: *lock(&self.delays),
+            output_buffer: self.output_meter.status(),
             contingency_mode: lock(&self.contingency).mode(),
             ingest_health: self.ingest.health(),
             liveness: LivenessMetrics {
@@ -204,10 +257,16 @@ impl Engine {
                 contingency_slate_active: self.is_on_slate.load(Ordering::Relaxed),
                 ingest_sessions_total: self.ingest.sessions(),
                 ingest_frames_dropped_total: self.program.feed.dropped_frames(),
+                ingest_audio_late_total: self.program.feed.late_audio_blocks(),
                 audio_clipped_samples_total: self.program.clipped_samples(),
                 process_open_fds: open_fds,
                 process_rss_bytes: rss_bytes,
             },
+            input_sync: self
+                .program
+                .feed
+                .sync
+                .status(lock(&self.sync_alarm).level()),
             destinations: self.destinations.iter().map(|d| d.inlet.status()).collect(),
             audio_mapping: AudioMappingStatus {
                 storage: self.mapping_store.storage(),
@@ -225,8 +284,17 @@ impl Engine {
             EngineCommand::SetContingency { mode } => lock(&self.contingency).set_mode(mode),
             EngineCommand::SetDelays { delays } => {
                 validate_delays(delays)?;
+                let fanout = lock(&self.fanout);
                 *lock(&self.delays) = delays;
-                let _ = lock(&self.fanout).send(FanoutInput::SetDelays(delays));
+                let _ = fanout.send(FanoutInput::SetDelays(delays));
+            }
+            EngineCommand::SetOutputBuffer { output_buffer } => {
+                output_buffer.validate()?;
+                let fanout = lock(&self.fanout);
+                // Shown here and not in the fan-out, so that the answer already has it, and under
+                // the lock, so that two commands at once end with the same setting on both sides.
+                self.output_meter.show(output_buffer);
+                let _ = fanout.send(FanoutInput::SetOutputBuffer(output_buffer));
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
@@ -353,4 +421,27 @@ fn process_usage() -> (u64, u64) {
         .and_then(|raw| raw.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or(0);
     (fds, rss_pages * PAGE_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_reordered_frames_and_for_the_sound() {
+        let yaml = include_str!("../../../config/examples/program-example.yaml");
+        let cfg = ProgramConfig::from_yaml_str(yaml).expect("valid example");
+        let mut profile = cfg.video_profiles.values().next().expect("profile").clone();
+        let cases = [
+            (FrameRate::new(60_000, 1001), 0, 0, 215),
+            (FrameRate::new(25, 1), 0, 0, 215),
+            (FrameRate::new(60_000, 1001), 2, 0, 251),
+            (FrameRate::new(25, 1), 2, 10, 761),
+        ];
+        for (fps, bframes, lookahead, expected) in cases {
+            (profile.fps, profile.bframes, profile.lookahead) = (fps, bframes, lookahead);
+            let actual = readiness_ms(150, FrameRate::new(60_000, 1001), &[&profile]);
+            assert_eq!(actual, expected, "{fps:?} {bframes}");
+        }
+    }
 }

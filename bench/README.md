@@ -6,11 +6,13 @@ Prepare the server first ([hardware guide](../docs/hardware.md#preparing-a-linux
 ./bench/host_preflight.sh
 ```
 
-The first three tests drive the real engine and live with the end-to-end tests. They run on the host or in the QA image, and `BME_ENGINE` selects the engine binary, or a wrapper that runs the production image.
+The first five tests drive the real engine and live with the end-to-end tests. They run on the host or in the QA image, and `BME_ENGINE` selects the engine binary, or a wrapper that runs the production image.
 
 | Experiment | Command | Pass |
 |---|---|---|
 | Function on NVENC | `python3 tests/e2e/run.py --encoder nvenc` | Every scenario passes, including the scan type of the output |
+| Options together: rasters, scan, frame rates, 8 or 16 channels, mapping, delays, codecs | `python3 tests/e2e/combinations.py --jobs 4 --sources DIR` | `"failed": 0` |
+| Four programs over the network, sent and checked by another machine | `python3 tests/e2e/far_end.py --help` | `summary.json` says `passed` |
 | Density and latency | `python3 tests/e2e/bench.py --encoder nvenc --engines 8` | No dropped frame, no destination failure |
 | Endurance | `python3 tests/e2e/soak.py --encoder nvenc --seconds 97200` | `summary.json` says `passed` |
 | Color signaling (SDR and HLG) | `bench/e2_hdr_color_vui.sh --image ENGINE --qa-image QA` | Primaries, transfer, and matrix as sent |

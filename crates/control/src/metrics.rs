@@ -61,7 +61,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-const PROGRAM_METRICS: [ProgramMetric; 13] = [
+const PROGRAM_METRICS: [ProgramMetric; 23] = [
     (
         "bme_engine_uptime_ms",
         "gauge",
@@ -85,6 +85,24 @@ const PROGRAM_METRICS: [ProgramMetric; 13] = [
         "gauge",
         "Applied audio delay.",
         |s| Some(u64::from(s.delays.audio_ms)),
+    ),
+    (
+        "bme_output_buffer_holding_ms",
+        "gauge",
+        "How long pictures wait in the output buffer right now; 0 while it is off.",
+        |s| Some(s.output_buffer.holding_ms.max(0.0).round() as u64),
+    ),
+    (
+        "bme_output_swing_ms",
+        "gauge",
+        "How uneven the encoder delivered in the last minute, before the output buffer.",
+        |s| Some(s.output_buffer.swing_ms.round() as u64),
+    ),
+    (
+        "bme_output_late_units_total",
+        "counter",
+        "Units that left late because the output buffer was too short.",
+        |s| Some(s.output_buffer.late_units_total),
     ),
     (
         "bme_input_last_frame_age_ms",
@@ -115,6 +133,48 @@ const PROGRAM_METRICS: [ProgramMetric; 13] = [
         "counter",
         "Ingest frames that arrived too late for the program.",
         |s| Some(s.liveness.ingest_frames_dropped_total),
+    ),
+    (
+        "bme_ingest_audio_late_total",
+        "counter",
+        "Blocks of input sound that arrived too late for the program.",
+        |s| Some(s.liveness.ingest_audio_late_total),
+    ),
+    (
+        "bme_input_sync_level",
+        "gauge",
+        "0 steady, 1 attention, 2 alert.",
+        |s| Some(s.input_sync.level as u64),
+    ),
+    (
+        "bme_input_av_offset_ms",
+        "gauge",
+        "Distance between sound and picture added by the engine, without the configured delays.",
+        |s| Some(s.input_sync.av_offset_ms.abs().round() as u64),
+    ),
+    (
+        "bme_input_jitter_ms",
+        "gauge",
+        "Difference between the earliest and the latest arrival of the last second.",
+        |s| Some(s.input_sync.jitter_ms.round() as u64),
+    ),
+    (
+        "bme_input_clock_jumps_total",
+        "counter",
+        "Timing corrections too large to spread over time.",
+        |s| Some(s.input_sync.clock_jumps_total),
+    ),
+    (
+        "bme_input_frames_skipped_total",
+        "counter",
+        "Frames skipped to follow the clock of the sender.",
+        |s| Some(s.input_sync.frames_skipped_total),
+    ),
+    (
+        "bme_input_frames_repeated_total",
+        "counter",
+        "Frames shown twice to follow the clock of the sender.",
+        |s| Some(s.input_sync.frames_repeated_total),
     ),
     (
         "bme_audio_clipped_samples_total",

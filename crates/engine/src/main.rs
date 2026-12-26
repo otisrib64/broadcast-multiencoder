@@ -79,6 +79,7 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
             "audio_ms": cfg.delays.audio_ms,
             "net_av_offset_ms": cfg.delays.net_av_offset_ms(),
         },
+        "output_buffer": cfg.output_buffer,
         "video_profiles": profiles,
         "audio_bus": {
             "sample_rate_hz": CANONICAL_AUDIO_SAMPLE_RATE_HZ,
