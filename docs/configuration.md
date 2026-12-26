@@ -50,7 +50,7 @@ Off by default. The encoder normally sends each frame as soon as it is ready, so
 | `enabled` | `true`, `false` | |
 | `ms` | default 50, 20 to 2000 | Room for the encoding time and for moments when the encoder hangs. The input reserve, B-frames, and `lookahead` are added by themselves, so a sender that hangs for less than `input.reserve_ms` is covered too |
 
-A sender that hung for 150 ms made the pace of the output vary by 177 ms without the buffer and 25 ms with it. The price is about 0.25 s more latency with the default values; a shorter `reserve_ms` lowers it and protects less. It can change on air through the [API](api.md#output-buffer), which also shows how much of it is in use. Turning it on or off interrupts sound and picture for about 0.3 s.
+A sender that hung for 150 ms made the pace of the output vary by about 195 ms without the buffer and 21 ms with it, on an RTX 4070 Ti. The price is about 0.21 s more latency with the default values; a shorter `reserve_ms` lowers it and protects less. It can change on air through the [API](api.md#output-buffer), which also shows how much of it is in use. Turning it on or off interrupts sound and picture for about 0.3 s.
 
 It does not cover the network after the encoder: that is the job of the SRT window.
 
