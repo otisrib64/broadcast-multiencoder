@@ -53,6 +53,9 @@ FAULTY: Final[str] = "program1"
 UNEVEN: Final[str] = "program5"
 FAULT_EVERY_S: Final[float] = 600
 RECOVERY_S: Final[float] = 30
+REROUTE_EVERY_S: Final[float] = 150
+# From the command to the last sound in the old order: latency plus the longest delay.
+REROUTE_MARGIN_S: Final[float] = 5
 DEEP_EVERY: Final[int] = 2
 # Worth keeping the recording, although it is within the tolerance.
 UNSTEADY_MS: Final[float] = 5
@@ -184,10 +187,11 @@ class Program:
         self.senders: list[subprocess.Popen[bytes]] = []
         self.is_stopping = False
         self.last_fault = 0.0
-        self.is_shuffled = self.case.order == "shuffled"
+        self.is_shuffled = False
+        self.last_reroute = 0.0
         first, *others = SHUFFLED[self.case.channels]
         # The highest tone would mask the beep in the first position, where sync is measured.
-        self.srt_order = (*others, first) if self.is_shuffled else tuple(range(1, self.case.channels + 1))
+        self.shuffled_order = (*others, first)
 
     def start_receiver(self) -> None:
         self.receiver = subprocess.Popen(
@@ -219,13 +223,21 @@ class Program:
         with open(self.dir / "sender.log", "ab") as log:
             self.senders = [subprocess.Popen([*command, uri], stdout=log, stderr=log)]
 
-    def shuffle(self) -> None:
-        """On air, as an operator would."""
-        if not self.is_shuffled:
-            return
-        destinations = [position_mapping("srt", self.srt_order), position_mapping("rtmp", SHUFFLED_STEREO)]
+    def srt_order(self, is_shuffled: bool) -> tuple[int, ...]:
+        return self.shuffled_order if is_shuffled else tuple(range(1, self.case.channels + 1))
+
+    def remember_mapping(self) -> None:
+        """What the program file says, to go back to it."""
+        self.original_mapping = self._request("/v1/status")["audio_mapping"]["destinations"]
+
+    def reroute(self) -> None:
+        """Turns the shuffling on or off on air, as an operator would."""
+        shuffled = [position_mapping("srt", self.shuffled_order), position_mapping("rtmp", SHUFFLED_STEREO)]
+        destinations = self.original_mapping if self.is_shuffled else shuffled
         body = json.dumps({"command": "set_audio_mapping", "update": {"destinations": destinations}}).encode()
         self._request("/v1/command", body)
+        self.is_shuffled = not self.is_shuffled
+        self.last_reroute = time.time()
 
     def lose_sender(self) -> None:
         self._kill(self.senders)
@@ -284,15 +296,20 @@ class Program:
         if started < self.args.started or self.is_stopping or has_fault:
             path.unlink(missing_ok=True)
             return
-        self.pool.submit(self._check, output, path)
+        # The minute of a change has both orders: picture and continuity still count, channels do not.
+        has_reroute = started < self.last_reroute + REROUTE_MARGIN_S
+        self.pool.submit(self._check, output, path, None if has_reroute else self.is_shuffled)
 
-    def _check(self, output: str, path: Path) -> None:
+    def _check(self, output: str, path: Path, is_shuffled: bool | None) -> None:
         report = Report()
         checked = self.log.count(f"{self.name} {output} minutes checked")
         try:
             self._inspect(output, path, report)
-            if checked % DEEP_EVERY == 0:
-                self._inspect_content(output, path, report)
+            if is_shuffled is None:
+                self.log.count(f"{self.name} {output} minutes with a routing change")
+            elif checked % DEEP_EVERY == 0:
+                self._inspect_content(output, path, report, is_shuffled)
+                self.log.count(f"{self.name} {output} channels checked, shuffling {'on' if is_shuffled else 'off'}")
         except (CheckFailed, OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as error:
             report.check(f"{output}: check ran", False, f"{error!r:.300}")
         self.log.write("checks", program=self.name, output=output, minute=checked, lines=[line.strip() for line in report.lines])
@@ -311,7 +328,7 @@ class Program:
             report.check("SRT: continuity counters", errors == 0, f"{errors} errors")
         check_picture(report, output, path, self.case, codec)
 
-    def _inspect_content(self, output: str, path: Path, report: Report) -> None:
+    def _inspect_content(self, output: str, path: Path, report: Report, is_shuffled: bool) -> None:
         window = decoded_window(path)
         try:
             offsets = measure_offsets(window)
@@ -323,15 +340,15 @@ class Program:
             if self.name == UNEVEN:
                 self._check_tones(output, window, report)
                 return
-            stereo = expected_positions(SHUFFLED_STEREO) if self.is_shuffled else expected_mix()
-            check_channels(report, output, window, expected_positions(self.srt_order) if output == "SRT" else stereo)
+            stereo = expected_positions(SHUFFLED_STEREO) if is_shuffled else expected_mix()
+            check_channels(report, output, window, expected_positions(self.srt_order(is_shuffled)) if output == "SRT" else stereo)
         finally:
             for leftover in window.parent.glob(f"{window.stem}*"):
                 leftover.unlink()
 
     def _check_tones(self, output: str, window: Path, report: Report) -> None:
         """Following an uneven sender shifts the pitch by up to 0.25%, which the exact analyzer takes for loss."""
-        expected = [CHANNEL_FREQUENCIES_HZ[n - 1] for n in self.srt_order] if output == "SRT" else CHANNEL_FREQUENCIES_HZ[:2]
+        expected = [CHANNEL_FREQUENCIES_HZ[n - 1] for n in self.srt_order(False)] if output == "SRT" else CHANNEL_FREQUENCIES_HZ[:2]
         heard = decode_channels(window, len(expected) // 2, 0, 8)
         spectrum = np.abs(np.fft.rfft(heard * np.hanning(len(heard))[:, None], axis=0))
         strongest = spectrum.argmax(axis=0) * SAMPLE_RATE / len(heard)
@@ -466,8 +483,11 @@ def watch(args: argparse.Namespace) -> int:
             program.start_sender()
         # Reconnections with backoff, the longest delay, and the first full pictures.
         stop.wait(45)
-        for program in programs:
-            program.shuffle()
+        rerouted = [program for program in programs if program.case.order == "shuffled"]
+        for program in rerouted:
+            program.remember_mapping()
+            program.reroute()
+        next_reroute = time.time() + REROUTE_EVERY_S
         faults = Faults(next(program for program in programs if program.name == FAULTY), log)
         next_fault = time.time() + args.fault_every
         args.started = time.time()
@@ -477,6 +497,11 @@ def watch(args: argparse.Namespace) -> int:
             if time.time() >= next_fault:
                 next_fault += args.fault_every
                 faults.next()
+            if time.time() >= next_reroute:
+                next_reroute += REROUTE_EVERY_S
+                program = min(rerouted, key=lambda one: one.last_reroute)
+                program.reroute()
+                log.count(f"{program.name} routing changes")
             last = take_sample(programs, log, minutes) or last
             collect_recordings(programs, args, seen)
             (args.out / "summary.json").write_text(json.dumps(judge(first, last, log, minutes), indent=2) + "\n")
