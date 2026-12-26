@@ -66,6 +66,7 @@ class Case:
     codecs: tuple[str, str]
     bframes: int
     output: str
+    buffer: str = "off"
 
     @property
     def name(self) -> str:
@@ -93,6 +94,7 @@ OPTIONS: Final[dict[str, tuple]] = {
     "codecs": (("h264", "h264"), ("h265", "h264"), ("h264", "av1"), ("h265", "av1")),
     "bframes": (0, 2),
     "output": ("native", "to720", "to5994"),
+    "buffer": ("off", "on"),
 }
 
 
@@ -216,6 +218,7 @@ input:
   video: {{ format: {case.format}, field_order: tff, color: bt709-limited }}
   audio_map:{audio_map}
 delays: {{ video_ms: {video_ms}, audio_ms: {audio_ms} }}
+output_buffer: {{ enabled: {"true" if case.buffer == "on" else "false"} }}
 contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: 500, recovery: automatic, audio: silence }}
 video_profiles:{profiles}
 destinations:
@@ -273,8 +276,11 @@ def run_case(rig: Rig, report: Report, case: Case, sources: Path | None) -> None
         order, stereo = SHUFFLED[case.channels], SHUFFLED_STEREO
         rig.command("set_audio_mapping", update={"destinations": [position_mapping("srt", order), position_mapping("rtmp", stereo)]})
     rig.wait_exit("sender", 30)
-    dropped = rig.status()["liveness"]["ingest_frames_dropped_total"]
+    status = rig.status()
+    dropped = status["liveness"]["ingest_frames_dropped_total"]
     report.check("engine: no input frame dropped", dropped == 0, dropped)
+    report.check(f"engine: output buffer {case.buffer}, nothing left late", status["output_buffer"]["late_units_total"] == 0,
+                 status["output_buffer"])
     finish(report, rig)
     transport = analyze_transport(capture)
     report.check("SRT: continuity counters", transport.continuity_errors == 0, f"{transport.continuity_errors} errors")

@@ -6,6 +6,7 @@ Usage: run.py [--encoder x264|openh264|nvenc] [--jobs N] [scenario...]
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import signal
@@ -20,7 +21,8 @@ from typing import Final
 
 from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_positions,
                  expected_tracks, feed,
-                 full_range_feed, run_tool)
+                 full_range_feed, run_tool, stalled_track_feed)
+from stall_thread import stall, threads
 from transport import analyze_timeline, analyze_transport
 
 BASE_PORT: Final[int] = 21000
@@ -38,6 +40,9 @@ BLACK_LUMA: Final[float] = 20.0
 SILENCE_DB: Final[float] = -80.0
 MAX_SWITCH_SKEW_S: Final[float] = 0.1
 MAX_UNEVEN_PACE_MS: Final[float] = 40.0
+STALL_S: Final[float] = 0.15
+# Below this, the disturbance never happened and the scenario proves nothing.
+MIN_DISTURBANCE_MS: Final[float] = 70.0
 
 
 class Report:
@@ -446,34 +451,48 @@ def output_buffer(rig: Rig, report: Report) -> None:
         check_sync(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
 
 
-def freeze_sender(rig: Rig) -> float:
-    """Hangs the sender for 150 ms five times; returns by how much the pace of the output changed, in ms."""
+def freeze_sender(rig: Rig) -> None:
+    rig.signal("sender", signal.SIGSTOP)
+    time.sleep(STALL_S)
+    rig.signal("sender", signal.SIGCONT)
+
+
+def leave_alone(_rig: Rig) -> None:
+    """The recording itself holds back one track."""
+    time.sleep(STALL_S)
+
+
+def hang_encoder(rig: Rig) -> None:
+    for thread in threads(rig.engine_process(), "encode0:src"):
+        stall(thread, STALL_S)
+
+
+def pace_through(rig: Rig, disturb: Callable[[Rig], None]) -> float:
+    """Disturbs the signal five times; returns by how much the pace of the output changed, in ms."""
     started_ms = time.monotonic() * 1000
     for _ in range(5):
         time.sleep(1)
-        rig.signal("sender", signal.SIGSTOP)
-        time.sleep(0.15)
-        rig.signal("sender", signal.SIGCONT)
+        disturb(rig)
     time.sleep(1)
     lateness = [arrived - pts for arrived, pts in rig.output_pictures() if arrived > started_ms]
     return max(lateness) - min(lateness)
 
 
-def uneven_sender(rig: Rig, report: Report) -> None:
-    """A sender that hangs for a moment changes the pace of the output, unless the buffer is on."""
+def steady_pace(rig: Rig, report: Report, disturb: Callable[[Rig], None], signal_feed: Callable[[], Path] | None = None) -> None:
+    """Whatever hangs for a moment changes the pace of the output, unless the buffer is on."""
     rig.start_rtmp_server()
     rig.start_pace_receiver()
     time.sleep(0.5)
     rig.start_engine()
     rig.wait_streaming("srt", "rtmp")
-    rig.start_sender(30)
+    rig.start_sender(30, signal_feed() if signal_feed else None)
     rig.wait_live()
     time.sleep(3)
-    exposed = freeze_sender(rig)
-    report.info("pace of the output without the buffer", f"{exposed:.0f} ms uneven")
+    exposed = pace_through(rig, disturb)
+    report.check("the disturbance shows without the buffer", exposed > MIN_DISTURBANCE_MS, f"{exposed:.0f} ms uneven")
     rig.command("set_output_buffer", output_buffer={"enabled": True})
     time.sleep(3)
-    held = freeze_sender(rig)
+    held = pace_through(rig, disturb)
     status = rig.status()
     report.check("steady pace with the buffer", held < MAX_UNEVEN_PACE_MS, f"{held:.0f} ms uneven")
     report.check("nothing left late", status["output_buffer"]["late_units_total"] == 0, status["output_buffer"])
@@ -555,7 +574,9 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
         "output_buffer": (output_buffer, {"bframes": bframes}),
-        "uneven_sender": (uneven_sender, {}),
+        "uneven_sender": (functools.partial(steady_pace, disturb=freeze_sender), {}),
+        "uneven_track": (functools.partial(steady_pace, disturb=leave_alone, signal_feed=stalled_track_feed), {}),
+        "hanging_encoder": (functools.partial(steady_pace, disturb=hang_encoder), {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),

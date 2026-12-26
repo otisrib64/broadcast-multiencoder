@@ -109,6 +109,36 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
     return bytes(out)
 
 
+def _is_sound(packet: bytes) -> bool:
+    header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
+    return bool(packet[1] & 0x40) and packet[header:header + 3] == b"\0\0\1" and 0xC0 <= packet[header + 3] < 0xE0
+
+
+def stall_sound_track(data: bytes, index: int, every_s: float, stall_s: float) -> bytes:
+    """Holds one sound track back for `stall_s` out of every `every_s`, and then sends it all at once."""
+    packets = [data[at:at + PACKET] for at in range(0, len(data) - PACKET + 1, PACKET)]
+    ids = [(packet[1] & 0x1F) << 8 | packet[2] for packet in packets]
+    track = sorted({pid for pid, packet in zip(ids, packets) if _is_sound(packet)})[index]
+    null = b"\x47\x1f\xff\x10" + b"\xff" * (PACKET - 4)
+    out: list[bytes] = []
+    held: list[bytes] = []
+    first = None
+    is_held = False
+    for pid, packet in zip(ids, packets):
+        pcr = _pcr(packet)
+        if pcr is not None:
+            first = pcr if first is None else first
+            is_held = (pcr - first) % PCR_CYCLE / PCR_HZ % every_s >= every_s - stall_s
+        if not is_held:
+            out += held
+            held = []
+        if pid == track and is_held:
+            held.append(packet)
+            packet = null
+        out.append(packet)
+    return b"".join([*out, *held])
+
+
 @dataclass(frozen=True)
 class TimelineReport:
     packets: int

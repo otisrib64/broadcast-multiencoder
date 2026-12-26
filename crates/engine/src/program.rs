@@ -335,7 +335,8 @@ impl ProgramPipeline {
             .iter()
             .enumerate()
             .map(|(index, profile)| {
-                let sink = build_video_encoder(&pipeline, &tee, cfg, profile)?;
+                let queue_name = format!("encode{index}");
+                let sink = build_video_encoder(&pipeline, &tee, cfg, profile, &queue_name)?;
                 forward_units(&sink, StreamKey::Video(index), on_unit.clone());
                 Ok(sink)
             })
@@ -518,8 +519,11 @@ fn build_video_encoder(
     tee: &gst::Element,
     cfg: &ProgramConfig,
     profile: &VideoProfile,
+    queue_name: &str,
 ) -> Result<gst_app::AppSink> {
+    // The thread takes this name, which tells it apart in top, gdb, and the tests.
     let queue = gst::ElementFactory::make("queue")
+        .name(queue_name)
         .property("max-size-buffers", 5u32)
         .property("max-size-bytes", 0u32)
         .property("max-size-time", 0u64)

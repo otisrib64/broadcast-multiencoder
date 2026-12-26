@@ -44,10 +44,10 @@ from channels import CHANNEL_FREQUENCIES_HZ, TONE_VOLUME_LINEAR  # noqa: E402
 
 PROGRAMS: Final[tuple[Case, ...]] = (
     Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native"),
-    Case("match", "1080i5994", 16, "shuffled", (0, 200), ("h265", "av1"), 2, "native"),
+    Case("match", "1080i5994", 16, "shuffled", (0, 200), ("h265", "av1"), 2, "native", "on"),
     Case("bunny", "1080i50", 16, "straight", (300, 0), ("h264", "av1"), 0, "to720"),
-    Case("match", "720p5994", 8, "shuffled", (1000, 1200), ("h265", "h264"), 2, "native"),
-    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native"),
+    Case("match", "720p5994", 8, "shuffled", (1000, 1200), ("h265", "h264"), 2, "native", "on"),
+    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native", "on"),
 )
 FAULTY: Final[str] = "program1"
 UNEVEN: Final[str] = "program5"
@@ -438,8 +438,8 @@ def take_sample(programs: list[Program], log: Log, minutes: float) -> dict[str, 
             continue
         liveness = status["liveness"]
         sample[program.name] = {
-            **{key: liveness[key] for key in ("ingest_frames_dropped_total", "ingest_sessions_total", "contingency_slate_active", "process_rss_bytes")},
-            "input_sync": status["input_sync"],
+            **liveness, "input_sync": status["input_sync"], "output_buffer": status["output_buffer"],
+            "late_units_total": status["output_buffer"]["late_units_total"],
             "failures": {d["id"]: d["failures_total"] for d in status["destinations"]}}
         if status["input_sync"]["level"] == "alert":
             log.problem(f"{program.name}: sync alert {status['input_sync']}")
@@ -451,7 +451,7 @@ def judge(first: dict[str, dict], last: dict[str, dict], log: Log, minutes: floa
     problems = list(log.problems)
     for name, before in first.items():
         after = last.get(name, before)
-        counters = () if name == FAULTY else ("ingest_frames_dropped_total", "ingest_sessions_total", "failures")
+        counters = () if name == FAULTY else ("ingest_frames_dropped_total", "ingest_audio_late_total", "ingest_sessions_total", "failures", "late_units_total")
         changed = [key for key in counters if after[key] != before[key]]
         problems += [f"{name}: {key} went from {before[key]} to {after[key]}" for key in changed]
         growth = after["process_rss_bytes"] - before["process_rss_bytes"]
