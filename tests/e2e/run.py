@@ -37,6 +37,7 @@ SETTLE_S: Final[float] = 1.2
 BLACK_LUMA: Final[float] = 20.0
 SILENCE_DB: Final[float] = -80.0
 MAX_SWITCH_SKEW_S: Final[float] = 0.1
+MAX_UNEVEN_PACE_MS: Final[float] = 40.0
 
 
 class Report:
@@ -432,6 +433,42 @@ def output_buffer(rig: Rig, report: Report) -> None:
         check_sync(report, f"SRT with the buffer {label}", live)
 
 
+def freeze_sender(rig: Rig) -> float:
+    """Hangs the sender for 150 ms five times; returns by how much the pace of the output changed, in ms."""
+    started_ms = time.monotonic() * 1000
+    for _ in range(5):
+        time.sleep(1)
+        rig.signal("sender", signal.SIGSTOP)
+        time.sleep(0.15)
+        rig.signal("sender", signal.SIGCONT)
+    time.sleep(1)
+    lateness = [arrived - pts for arrived, pts in rig.output_pictures() if arrived > started_ms]
+    return max(lateness) - min(lateness)
+
+
+def uneven_sender(rig: Rig, report: Report) -> None:
+    """A sender that hangs for a moment changes the pace of the output, unless the buffer is on."""
+    rig.start_rtmp_server()
+    rig.start_pace_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp")
+    rig.start_sender(30)
+    rig.wait_live()
+    time.sleep(3)
+    exposed = freeze_sender(rig)
+    report.info("pace of the output without the buffer", f"{exposed:.0f} ms uneven")
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(3)
+    held = freeze_sender(rig)
+    status = rig.status()
+    report.check("steady pace with the buffer", held < MAX_UNEVEN_PACE_MS, f"{held:.0f} ms uneven")
+    report.check("nothing left late", status["output_buffer"]["late_units_total"] == 0, status["output_buffer"])
+    dropped = status["liveness"]["ingest_frames_dropped_total"]
+    report.check("no frame missed its slot", dropped == 0, f"{dropped} frames")
+    finish(report, rig)
+
+
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
     rig.start_rtmp_server()
@@ -505,6 +542,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
         "output_buffer": (output_buffer, {}),
+        "uneven_sender": (uneven_sender, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),

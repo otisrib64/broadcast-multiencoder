@@ -251,6 +251,16 @@ class Rig:
         ])
         return path
 
+    def start_pace_receiver(self) -> None:
+        uri = f"srt://127.0.0.1:{self.srt_port}?mode=listener&passphrase={PASSPHRASE}"
+        self._spawn("pace_receiver", [sys.executable, "tests/e2e/pace.py", uri])
+
+    def output_pictures(self) -> list[tuple[float, float]]:
+        """(arrival, PTS) of every picture the pace receiver got, in ms."""
+        lines = (self.dir / "pace_receiver.log").read_text().splitlines()
+        pairs = [line.split() for line in lines[:-1]]
+        return [(float(pair[0]), float(pair[1])) for pair in pairs if len(pair) == 2]
+
     def start_rtmp_server(self) -> None:
         config = self.dir / "mediamtx.yml"
         config.write_text(f"""
