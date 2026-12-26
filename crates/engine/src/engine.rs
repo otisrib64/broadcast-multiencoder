@@ -65,7 +65,9 @@ fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProf
     let video_ms = |profile: &&VideoProfile| {
         // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
         let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
-        let held_ns = frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
+        // One to compose, and those that videorate waits for before it lets a frame go.
+        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
+        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
         held_ns.div_euclid(1_000_000) as u32 + 1
     };
     reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
@@ -433,8 +435,8 @@ mod tests {
         let cases = [
             (FrameRate::new(60_000, 1001), 0, 0, 215),
             (FrameRate::new(25, 1), 0, 0, 215),
-            (FrameRate::new(60_000, 1001), 2, 0, 234),
-            (FrameRate::new(25, 1), 2, 10, 727),
+            (FrameRate::new(60_000, 1001), 2, 0, 251),
+            (FrameRate::new(25, 1), 2, 10, 761),
         ];
         for (fps, bframes, lookahead, expected) in cases {
             (profile.fps, profile.bframes, profile.lookahead) = (fps, bframes, lookahead);

@@ -411,8 +411,9 @@ def output_buffer(rig: Rig, report: Report) -> None:
     too_short = {"command": "set_output_buffer", "output_buffer": {"enabled": True, "ms": 10}}
     code, body = rig.request("POST", "/v1/command", too_short)
     report.check("API refuses a buffer that is too short", code == 422, body)
-    # With no input every unit comes at the last moment, which is what the hold is made for.
-    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    # With no input every unit comes at the last moment, which is what the hold is made for. The
+    # shortest buffer leaves nothing to hide a hold that is too short.
+    rig.command("set_output_buffer", output_buffer={"enabled": True, "ms": 20})
     time.sleep(7)  # The engine does not measure its first 5 s.
     on_slate = rig.status()["output_buffer"]
     report.check("on the slate: every unit left on time",
@@ -562,6 +563,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
     available["contribution_input"] = (
         baseline, {"interlaced": True, "deinterlace": True, "is_contribution": True, "bframes": bframes})
+    if bframes:
+        available["output_buffer_without_bframes"] = (output_buffer, {})
     if encoder == "nvenc":
         available["av1_and_h265"] = (baseline, {"srt_codec": "h265", "rtmp_codec": "av1", "bframes": bframes})
         available["av1_destination_loss"] = (destination_loss, {"rtmp_codec": "av1"})
