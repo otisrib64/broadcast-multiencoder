@@ -6,28 +6,38 @@
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--or--later-blue)](LICENSE)
 ![Status](https://img.shields.io/badge/status-pr%C3%A9--lan%C3%A7amento-orange)
 
-Um encoder ao vivo para servidores Linux, escrito em Rust sobre o [GStreamer](https://gstreamer.freedesktop.org/). Ele recebe vários programas, trata cada canal de áudio separadamente e envia cada programa para vários destinos, tudo controlado por uma API.
+**Vários programas entrando. Cada canal de áudio tratado por si. Vários destinos saindo. Tudo controlado por API, em um servidor Linux que não precisa de tela.**
 
-| Feito para ter | O que isso significa hoje |
+O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.org/), e cada programa roda no próprio container.
+
+| Feito para ter | Em que ponto está hoje |
 |---|---|
-| **Estabilidade** | 27 h de teste com 162 falhas provocadas, e as 162 recuperadas. Uma entrada ou um destino pode falhar sem derrubar o programa |
-| **Capilaridade** | Cada programa alimenta vários destinos SRT e RTMP. Cada um tem a própria conexão e a própria mixagem de áudio |
-| **Escalabilidade** | Um container por programa. 8 programas em 1080p59.94 testados juntos em uma RTX 4070 Ti |
-| **Áudio** | Até 64 canais discretos por programa no engine, 8 nos testes longos. A meta são 16, comprovados por dias em SDI de verdade |
-| **Controle** | [API HTTP e WebSocket](docs/api.md): inicia, para e reconecta destinos, muda ganhos, delays e o mapa de áudio no ar. Métricas para o Prometheus |
+| **Estabilidade** | 27 h de teste, 162 falhas provocadas, 162 recuperadas. Quando uma entrada ou um destino falha, o programa continua |
+| **Capilaridade** | Um programa alimenta vários destinos SRT e RTMP, cada um com a própria conexão e a própria mixagem de áudio |
+| **Escalabilidade** | Precisa de mais um programa? Suba mais um container. 8 programas em 1080p59.94 rodaram juntos em uma RTX 4070 Ti |
+| **Áudio** | Até 64 canais discretos por programa, 8 nos testes longos. A meta: 16, comprovados por dias em SDI de verdade |
+| **Controle** | Destinos, ganhos, delays e mapa de áudio mudam no ar, por uma [API HTTP e WebSocket](docs/api.md). Métricas para o Prometheus |
 
 > [!WARNING]
 > **Pré-lançamento.** Ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
 
 ## Por que ele existe
 
-OBS, vMix e outros softwares deixam muito a desejar quando o trabalho é codificar vários programas, sem ninguém olhando, por dias: muitos canais de áudio discretos, vários destinos independentes, um servidor Linux sem tela e controle profundo por fora. Eles foram feitos para produzir um programa, e isso fazem bem. Este projeto quer ser o encoder que vem depois deles, aberto a todos.
+A transmissão ao vivo já não cabe em uma imagem e um par estéreo. O mesmo programa sai em vários idiomas, para várias plataformas, por horas ou dias. Ninguém deveria precisar ficar vigiando o encoder.
+
+Para esse trabalho, OBS, vMix e outros softwares deixam muito a desejar. Eles são bons para produzir o programa, mas são aplicativos de desktop, feitos para alguém na frente da tela. Falta a peça que vem depois deles: um servidor que recebe o programa pronto, codifica, entrega em todos os lugares e segue funcionando quando algo falha.
+
+É isso que estamos construindo, aberto a todos.
 
 ## Feito com IA, às claras
 
-Este projeto foi feito com IA, e não escondemos isso. A IA permitiu que alguém que trabalha com transmissão ao vivo, e sabe o que falta nela, transformasse essa necessidade em software que funciona. Ela não substitui engenheiros experientes. Por isso os [testes](tests), as [medições](docs/measurements.md) e as [limitações](docs/roadmap.md) estão todos aqui para você conferir.
+A necessidade veio de quem trabalha com transmissão ao vivo. O código foi escrito com IA. Dizemos isso logo de cara, porque você merece saber o que está lendo.
 
-**Se você é um desenvolvedor experiente, é aqui que você faz a diferença.** Revise o código, questione as decisões, quebre, melhore. Quem trabalha com transmissão ao vivo ou tem equipamento para testar ajuda tanto quanto. Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
+A IA trouxe o projeto até aqui: um engine que roda, é quebrado de propósito e se recupera. Levá-lo ao ar pede gente que já fez isso antes. E você não precisa acreditar na nossa palavra: os [testes](tests), as [medições](docs/measurements.md) e as [limitações](docs/roadmap.md) estão todos aqui.
+
+**Se você é um desenvolvedor experiente, é aqui que você faz a diferença.** Revise o código, questione as decisões, quebre e nos ajude a melhorar. Se você trabalha com transmissão ao vivo ou tem equipamento para testar, precisamos de você do mesmo jeito.
+
+Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
 
 ## Aonde queremos chegar
 

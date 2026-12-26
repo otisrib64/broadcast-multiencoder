@@ -6,28 +6,38 @@
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-A live encoder for Linux servers, written in Rust on top of [GStreamer](https://gstreamer.freedesktop.org/). It takes many programs in, treats every audio channel on its own, and sends each program to many destinations, all under the control of an API.
+**Many programs in. Every audio channel on its own. Many destinations out. All of it controlled by API, on a Linux server that needs no screen.**
 
-| Built for | What that means today |
+The engine is written in Rust on top of [GStreamer](https://gstreamer.freedesktop.org/), and each program runs in its own container.
+
+| Built for | Where it stands today |
 |---|---|
-| **Stability** | 27 h under test with 162 failures caused on purpose, and all 162 recovered. An input or a destination can fail without taking the program down |
-| **Reach** | Each program feeds many SRT and RTMP destinations. Each has its own connection and its own audio mix |
-| **Scale** | One container per program. 8 programs at 1080p59.94 tested together on one RTX 4070 Ti |
-| **Audio** | Up to 64 discrete channels per program in the engine, 8 in the long tests. The goal is 16, proven for days on real SDI |
-| **Control** | [HTTP and WebSocket API](docs/api.md): start, stop, and reconnect destinations, change gains, delays, and audio mapping on air. Metrics for Prometheus |
+| **Stability** | 27 h of testing, 162 failures caused on purpose, 162 recovered. When an input or a destination fails, the program goes on |
+| **Reach** | One program feeds many SRT and RTMP destinations, each with its own connection and its own audio mix |
+| **Scale** | Need another program? Start another container. 8 programs at 1080p59.94 ran together on one RTX 4070 Ti |
+| **Audio** | Up to 64 discrete channels per program, 8 in the long tests. The goal: 16, proven for days on real SDI |
+| **Control** | Destinations, gains, delays, and audio mapping change on air, through an [HTTP and WebSocket API](docs/api.md). Metrics for Prometheus |
 
 > [!WARNING]
 > **Pre-release.** It has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
 
 ## Why it exists
 
-OBS, vMix, and similar software leave a lot to be desired when the job is to encode many programs, unattended, for days: many discrete audio channels, many independent destinations, a Linux server with no screen, and deep control from outside. They were made to produce a show, and they do that well. This project wants to be the encoder that comes after them, open to everyone.
+Live production has outgrown one picture and one stereo pair. The same show leaves in several languages, for several platforms, for hours or days. Nobody should have to sit and watch the encoder.
+
+For that job, OBS, vMix, and similar software leave a lot to be desired. They are good at producing the show, but they are desktop programs, made for a person in front of a screen. What is missing is the piece that comes after them: a server that takes the finished program, encodes it, delivers it everywhere, and keeps going when something fails.
+
+That is what we are building, and it is open to everyone.
 
 ## Made with AI, in the open
 
-This project was made with AI, and we do not hide it. AI let someone who works in live production, and knows what is missing there, turn that need into working software. It does not replace experienced engineers. That is why the [tests](tests), the [measurements](docs/measurements.md), and the [limitations](docs/roadmap.md) are all here for you to check.
+The need comes from someone who works in live production. The code was written with AI. We say so up front, because you deserve to know what you are reading.
 
-**If you are an experienced developer, this is where you make the difference.** Review the code, question the decisions, break it, improve it. People who work in live production or have equipment to test help just as much. Open an [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) or write to **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, in English or Portuguese.
+AI brought the project this far: an engine that runs, is broken on purpose, and recovers. Taking it to air calls for people who have done this before. You do not have to take our word for anything: the [tests](tests), the [measurements](docs/measurements.md), and the [limitations](docs/roadmap.md) are all here.
+
+**If you are an experienced developer, this is where you make the difference.** Review the code, question the decisions, break it, and help us make it better. If you work in live production or have equipment to test, we need you just as much.
+
+Open an [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) or write to **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, in English or Portuguese.
 
 ## Where we want to get
 
