@@ -326,7 +326,7 @@ class Program:
             stereo = expected_positions(SHUFFLED_STEREO) if self.is_shuffled else expected_mix()
             check_channels(report, output, window, expected_positions(self.srt_order) if output == "SRT" else stereo)
         finally:
-            for leftover in self.dir.glob(f"{window.stem}*"):
+            for leftover in window.parent.glob(f"{window.stem}*"):
                 leftover.unlink()
 
     def _check_tones(self, output: str, window: Path, report: Report) -> None:
