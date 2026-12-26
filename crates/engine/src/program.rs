@@ -18,6 +18,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
+use crate::absent_tracks::AbsentTracks;
 use crate::av_sync::SyncMeter;
 use crate::clock::{running_time_ns, ProgramClock};
 use crate::contingency::{AirSwitch, Medium, OnAir};
@@ -76,6 +77,7 @@ pub struct ProgramFeed {
     late_frames: AtomicU64,
     frame_lock: Mutex<FrameLock>,
     pub sync: SyncMeter,
+    absent_tracks: Mutex<AbsentTracks>,
 }
 
 impl ProgramFeed {
@@ -104,8 +106,15 @@ impl ProgramFeed {
             return;
         };
         self.sync.audio_shifted(bus_block.shift_ns);
+        let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
+        for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
+            push_silence(silent, &bus_block);
+        }
         let mut buffer = f32_buffer(&bus_block.samples);
-        if let Some(writable) = buffer.get_mut().filter(|_| bus_block.is_restart) {
+        if let Some(writable) = buffer
+            .get_mut()
+            .filter(|_| bus_block.is_restart || attendance.has_returned)
+        {
             // Otherwise the mixer waits a second before it accepts the new position.
             writable.set_flags(gst::BufferFlags::RESYNC);
         }
@@ -130,6 +139,29 @@ fn push_stamped(source: &gst_app::AppSrc, mut buffer: gst::Buffer, running_time_
     }
     // Only fails while flushing/shutting down; pipeline errors arrive on the bus.
     let _ = source.push_buffer(buffer);
+}
+
+/// Tells the mixer not to wait for this source during `block`.
+fn push_silence(source: &gst_app::AppSrc, block: &ServoBlock) {
+    let caps = source.caps();
+    let channels = caps
+        .as_ref()
+        .and_then(|caps| caps.structure(0)?.get::<i32>("channels").ok());
+    let Some(frames) = channels
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| block.samples.len().checked_div(n))
+    else {
+        return;
+    };
+    let Ok(at_ns) = u64::try_from(block.at_ns) else {
+        return;
+    };
+    let duration_ns = frames as u64 * 1_000_000_000 / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+    let gap = gst::event::Gap::builder(gst::ClockTime::from_nseconds(at_ns))
+        .duration(gst::ClockTime::from_nseconds(duration_ns))
+        .build();
+    // Only fails while shutting down.
+    let _ = source.send_event(gap);
 }
 
 fn f32_buffer(samples: &[f32]) -> gst::Buffer {
@@ -331,6 +363,7 @@ impl ProgramPipeline {
             late_frames: AtomicU64::new(0),
             frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
             sync: SyncMeter::default(),
+            absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.unwrap_or(0))),
         });
         Ok(Self {
             pipeline,

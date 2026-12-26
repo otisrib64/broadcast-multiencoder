@@ -1,6 +1,7 @@
 //! Live program engine: SRT ingest, slate contingency, one encode per profile,
 //! and isolated SRT/RTMP destinations.
 
+mod absent_tracks;
 pub mod api;
 mod av1_flv;
 mod av_sync;
