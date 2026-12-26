@@ -24,13 +24,13 @@ FAN_TOP, FAN_BOTTOM = 178, 490
 
 COPY = {
     "": {
-        "title": "broadcast-multiencoder: many inputs, many audio channels, many outputs. Open-source live encoder for Linux, in Rust and GStreamer.",
-        "tagline": "Open-source live encoder for Linux, built in Rust on GStreamer.",
+        "title": "broadcast-multiencoder: many inputs, many audio channels, many outputs. Open-source live encoder for Linux, in Rust and GStreamer, made with AI.",
+        "tagline": "Open-source live encoder for Linux. Rust and GStreamer. Made with AI.",
         "columns": [("Many inputs", "SRT today, SDI planned"), ("Many audio channels", "Mapped and mixed on air by API"), ("Many outputs", "SRT and RTMP, each independent")],
     },
     ".pt-BR": {
-        "title": "broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer.",
-        "tagline": "Encoder ao vivo de código aberto para Linux, em Rust e GStreamer.",
+        "title": "broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer, feito com IA.",
+        "tagline": "Encoder ao vivo de código aberto para Linux. Rust e GStreamer. Feito com IA.",
         "columns": [("Várias entradas", "SRT hoje, SDI planejado"), ("Muitos canais de áudio", "Mapeados e mixados no ar pela API"), ("Várias saídas", "SRT e RTMP, cada uma isolada")],
     },
 }

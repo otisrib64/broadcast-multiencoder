@@ -1,6 +1,6 @@
 > **English** | [Português](README.pt-BR.md)
 
-<img src="docs/images/cover.svg" width="100%" alt="broadcast-multiencoder: many inputs, many audio channels, many outputs. Open-source live encoder for Linux, in Rust and GStreamer.">
+<img src="docs/images/cover.svg" width="100%" alt="broadcast-multiencoder: many inputs, many audio channels, many outputs. Open-source live encoder for Linux, in Rust and GStreamer, made with AI.">
 
 [![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
@@ -26,6 +26,10 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 Live production has outgrown one picture and one stereo pair. The same show leaves in several languages, for several platforms, for hours or days. Nobody should have to sit and watch the encoder.
 
 For that job, OBS, vMix, and similar software leave a lot to be desired. They are good at producing the show, but they are desktop programs, made for a person in front of a screen. What is missing is the piece that comes after them: a server that takes the finished program, encodes it, delivers it everywhere, and keeps going when something fails.
+
+Professional hardware encoders, such as the Blackmagic Web Presenter, AJA HELO, Haivision Makito, and Kiloview, do fill that place. But they are often expensive, out of reach for many productions, limited in protocols and in how many destinations they feed, and sometimes behind the times.
+
+This project tries to take the best of both worlds: the freedom of software and the reliability of a dedicated box. It will never be as stable as an FPGA-based hardware encoder. It can try to get close, at a much lower price. And if the price is low enough, you can afford the best backup there is: **always having two**.
 
 That is what we are building, open to everyone, and it needs the community to get there. If you know GStreamer or Rust, work in live production, or have equipment to test, [come and help](#contributing).
 

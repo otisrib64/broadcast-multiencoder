@@ -1,6 +1,6 @@
 > [English](README.md) | **Português**
 
-<img src="docs/images/cover.pt-BR.svg" width="100%" alt="broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer.">
+<img src="docs/images/cover.pt-BR.svg" width="100%" alt="broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer, feito com IA.">
 
 [![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--or--later-blue)](LICENSE)
@@ -26,6 +26,10 @@ O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.o
 A transmissão ao vivo já não cabe em uma imagem e um par estéreo. O mesmo programa sai em vários idiomas, para várias plataformas, por horas ou dias. Ninguém deveria precisar ficar vigiando o encoder.
 
 Para esse trabalho, OBS, vMix e outros softwares deixam muito a desejar. Eles são bons para produzir o programa, mas são aplicativos de desktop, feitos para alguém na frente da tela. Falta a peça que vem depois deles: um servidor que recebe o programa pronto, codifica, entrega em todos os lugares e segue funcionando quando algo falha.
+
+Os encoders profissionais em hardware, como Blackmagic Web Presenter, AJA HELO, Haivision Makito e Kiloview, ocupam esse lugar. Mas costumam ser caros, fora da realidade de muitas produções, limitados em protocolos e em quantos destinos alimentam, e às vezes defasados.
+
+Este projeto tenta pegar o melhor dos dois mundos: a liberdade do software e a confiabilidade de um equipamento dedicado. Ele nunca será tão estável quanto um encoder em hardware baseado em FPGA. Mas pode tentar chegar perto, por um preço bem mais baixo. E, se o preço for baixo o bastante, dá para ter o melhor backup que existe: **sempre duas unidades**.
 
 É isso que estamos construindo, aberto a todos, e só chegamos lá com a comunidade. Se você conhece GStreamer ou Rust, trabalha com transmissão ao vivo ou tem equipamento para testar, [venha ajudar](#como-ajudar).
 
