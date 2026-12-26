@@ -130,6 +130,29 @@ pub struct LivenessMetrics {
     pub process_rss_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncLevel {
+    #[default]
+    Steady,
+    Attention,
+    Alert,
+}
+
+/// How well the input keeps time. It cannot see an error that was already in the signal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputSyncStatus {
+    pub level: SyncLevel,
+    /// Added by the engine between sound and picture, without the configured delays. Positive: sound late.
+    pub av_offset_ms: f64,
+    /// Difference between the earliest and the latest arrival of the last second.
+    pub jitter_ms: f64,
+    /// Timing corrections too large to spread over time.
+    pub clock_jumps_total: u64,
+    pub frames_skipped_total: u64,
+    pub frames_repeated_total: u64,
+}
+
 /// Cumulative destination snapshot; counters never reset on reconnect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationStatus {
@@ -150,6 +173,7 @@ pub struct EngineStatus {
     pub contingency_mode: ContingencyMode,
     pub ingest_health: IngestHealth,
     pub liveness: LivenessMetrics,
+    pub input_sync: InputSyncStatus,
     pub destinations: Vec<DestinationStatus>,
     pub audio_mapping: AudioMappingStatus,
 }

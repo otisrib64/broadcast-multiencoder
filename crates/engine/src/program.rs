@@ -18,6 +18,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
+use crate::av_sync::SyncMeter;
 use crate::clock::{running_time_ns, ProgramClock};
 use crate::contingency::{AirSwitch, Medium, OnAir};
 use crate::encoder;
@@ -25,10 +26,6 @@ use crate::mixer::TrackMixer;
 use crate::servo::ServoBlock;
 use crate::timeline::{FrameLock, Stamp};
 
-/// How long after its timestamp a frame may still arrive: demux plus four frames of decoder
-/// delay at 1080i. The SRT window is not part of it, because srtsrc stamps packets as they leave
-/// that window (measured: arrival minus timestamp is the same at 120 and 600 ms).
-const INGEST_PROCESSING_MS: u64 = 150;
 /// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
 const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
@@ -78,6 +75,7 @@ pub struct ProgramFeed {
     latency_ns: i64,
     late_frames: AtomicU64,
     frame_lock: Mutex<FrameLock>,
+    pub sync: SyncMeter,
 }
 
 impl ProgramFeed {
@@ -92,15 +90,20 @@ impl ProgramFeed {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
         }
         // A taken slot means the sender runs faster than the program: one frame slips.
-        if let Some(slot_ns) = lock(&self.frame_lock).lock(running_time_ns) {
-            push_stamped(&self.video, frame.copy(), slot_ns);
-        }
+        let Some(locked) = lock(&self.frame_lock).lock(running_time_ns) else {
+            self.sync.video_skipped();
+            return;
+        };
+        self.sync
+            .video_shifted(locked.shift_ns, locked.follows_repeat);
+        push_stamped(&self.video, frame.copy(), locked.at_ns);
     }
 
     pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
         let Some(source) = self.audio.get(track) else {
             return;
         };
+        self.sync.audio_shifted(bus_block.shift_ns);
         let mut buffer = f32_buffer(&bus_block.samples);
         if let Some(writable) = buffer.get_mut().filter(|_| bus_block.is_restart) {
             // Otherwise the mixer waits a second before it accepts the new position.
@@ -270,7 +273,9 @@ impl ProgramPipeline {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("program");
         clock.attach(&pipeline);
-        let latency_ns = (INGEST_PROCESSING_MS * 1_000_000) as i64;
+        // The SRT window is not part of it, because srtsrc stamps packets as they leave that
+        // window (measured: arrival minus timestamp is the same at 120 and 600 ms).
+        let latency_ns = i64::from(cfg.input.reserve_ms) * 1_000_000;
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
@@ -325,6 +330,7 @@ impl ProgramPipeline {
             latency_ns,
             late_frames: AtomicU64::new(0),
             frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
+            sync: SyncMeter::default(),
         });
         Ok(Self {
             pipeline,

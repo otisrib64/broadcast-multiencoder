@@ -23,8 +23,8 @@ pub use config::{
 };
 pub use contracts::{
     AudioGainMatrix, ContingencyMode, DestinationAction, DestinationState, DestinationStatus,
-    EngineCommand, EngineStatus, IngestHealth, LivenessMetrics, AAC_FRAME_SAMPLES,
-    CANONICAL_AUDIO_SAMPLE_RATE_HZ, MAX_DISCRETE_CHANNELS,
+    EngineCommand, EngineStatus, IngestHealth, InputSyncStatus, LivenessMetrics, SyncLevel,
+    AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ, MAX_DISCRETE_CHANNELS,
 };
 pub use delay::{validate_delays, DelayConfig, MAX_DELAY_MS};
 pub use error::CoreError;

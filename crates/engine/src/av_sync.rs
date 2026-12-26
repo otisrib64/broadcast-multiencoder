@@ -1,0 +1,162 @@
+//! How far sound and picture are apart inside the program, and how loudly to say so.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use bme_core::{InputSyncStatus, SyncLevel};
+
+const NS_PER_MS: f64 = 1e6;
+/// Half of the 40 ms by which EBU R 37 lets sound lead the picture, and all of it.
+const ATTENTION_NS: i64 = 20_000_000;
+/// Arrivals this uneven eat a third of the default reserve.
+const UNEVEN_NS: i64 = 50_000_000;
+/// An alarm stays on until the trouble has been gone for this long.
+const CALM_MS: u64 = 5_000;
+
+/// Written by the streaming threads, read by status and the supervisor.
+#[derive(Default)]
+pub struct SyncMeter {
+    /// Presentation minus timestamp of the latest frame and of the latest audio block.
+    video_shift_ns: AtomicI64,
+    audio_shift_ns: AtomicI64,
+    jitter_ns: AtomicI64,
+    clock_jumps: AtomicU64,
+    skipped_frames: AtomicU64,
+    repeated_frames: AtomicU64,
+}
+
+impl SyncMeter {
+    pub fn video_shifted(&self, shift_ns: i64, repeated: bool) {
+        self.video_shift_ns.store(shift_ns, Ordering::Relaxed);
+        self.repeated_frames
+            .fetch_add(u64::from(repeated), Ordering::Relaxed);
+    }
+
+    pub fn video_skipped(&self) {
+        self.skipped_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn audio_shifted(&self, shift_ns: i64) {
+        self.audio_shift_ns.store(shift_ns, Ordering::Relaxed);
+    }
+
+    pub fn clock_observed(&self, jitter_ns: i64, new_jumps: u64) {
+        self.jitter_ns.store(jitter_ns, Ordering::Relaxed);
+        self.clock_jumps.fetch_add(new_jumps, Ordering::Relaxed);
+    }
+
+    /// Positive when the sound is late.
+    fn offset_ns(&self) -> i64 {
+        self.audio_shift_ns.load(Ordering::Relaxed) - self.video_shift_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn status(&self, level: SyncLevel) -> InputSyncStatus {
+        InputSyncStatus {
+            level,
+            av_offset_ms: tenths_of_ms(self.offset_ns()),
+            jitter_ms: tenths_of_ms(self.jitter_ns.load(Ordering::Relaxed)),
+            clock_jumps_total: self.clock_jumps.load(Ordering::Relaxed),
+            frames_skipped_total: self.skipped_frames.load(Ordering::Relaxed),
+            frames_repeated_total: self.repeated_frames.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn tenths_of_ms(ns: i64) -> f64 {
+    (ns as f64 / NS_PER_MS * 10.0).round() / 10.0
+}
+
+pub struct SyncAlarm {
+    /// Frames only move whole, so up to one frame apart is normal operation.
+    attention_ns: i64,
+    level: SyncLevel,
+    calmer_since_ms: Option<u64>,
+}
+
+impl SyncAlarm {
+    pub fn new(frame_ns: i64) -> Self {
+        Self {
+            attention_ns: ATTENTION_NS.max(frame_ns),
+            level: SyncLevel::Steady,
+            calmer_since_ms: None,
+        }
+    }
+
+    pub fn level(&self) -> SyncLevel {
+        self.level
+    }
+
+    /// The new level, only when it changed.
+    pub fn tick(&mut self, now_ms: u64, meter: &SyncMeter) -> Option<SyncLevel> {
+        let measured = self.measure(meter);
+        if measured >= self.level {
+            self.calmer_since_ms = None;
+            return (measured > self.level).then(|| self.change(measured));
+        }
+        let since_ms = *self.calmer_since_ms.get_or_insert(now_ms);
+        (now_ms.saturating_sub(since_ms) >= CALM_MS).then(|| self.change(measured))
+    }
+
+    fn change(&mut self, level: SyncLevel) -> SyncLevel {
+        self.calmer_since_ms = None;
+        self.level = level;
+        level
+    }
+
+    fn measure(&self, meter: &SyncMeter) -> SyncLevel {
+        let apart_ns = meter.offset_ns().abs();
+        if apart_ns >= 2 * self.attention_ns {
+            return SyncLevel::Alert;
+        }
+        let is_uneven = meter.jitter_ns.load(Ordering::Relaxed) >= UNEVEN_NS;
+        if apart_ns >= self.attention_ns || is_uneven {
+            return SyncLevel::Attention;
+        }
+        SyncLevel::Steady
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = 1_000_000;
+
+    fn meter(video_ms: i64, audio_ms: i64, jitter_ms: i64) -> SyncMeter {
+        let meter = SyncMeter::default();
+        meter.video_shifted(video_ms * MS, false);
+        meter.audio_shifted(audio_ms * MS);
+        meter.clock_observed(jitter_ms * MS, 0);
+        meter
+    }
+
+    #[test]
+    fn grades_the_distance_and_the_unevenness() {
+        let cases = [
+            (17, meter(8, -8, 10), SyncLevel::Steady),
+            (17, meter(10, -11, 0), SyncLevel::Attention),
+            (17, meter(-20, 21, 0), SyncLevel::Alert),
+            (17, meter(0, 0, 50), SyncLevel::Attention),
+            // At 25 fps one frame is 40 ms.
+            (40, meter(-20, 15, 0), SyncLevel::Steady),
+            (40, meter(-40, 41, 0), SyncLevel::Alert),
+        ];
+        for (index, (frame_ms, meter, expected)) in cases.iter().enumerate() {
+            let mut alarm = SyncAlarm::new(frame_ms * MS);
+            alarm.tick(0, meter);
+            assert_eq!(alarm.level(), *expected, "case {index}");
+        }
+    }
+
+    #[test]
+    fn announces_trouble_at_once_and_calm_only_after_a_while() {
+        let (bad, good) = (meter(0, 50, 0), meter(0, 0, 0));
+        let mut alarm = SyncAlarm::new(17 * MS);
+        assert_eq!(alarm.tick(0, &bad), Some(SyncLevel::Alert));
+        assert_eq!(alarm.tick(100, &bad), None);
+        assert_eq!(alarm.tick(200, &good), None);
+        assert_eq!(alarm.tick(3_000, &bad), None);
+        assert_eq!(alarm.tick(4_000, &good), None);
+        assert_eq!(alarm.tick(8_999, &good), None);
+        assert_eq!(alarm.tick(9_000, &good), Some(SyncLevel::Steady));
+    }
+}

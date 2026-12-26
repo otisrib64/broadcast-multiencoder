@@ -57,7 +57,9 @@ fn summary_from_config(cfg: &ProgramConfig, engine: EngineLink) -> ProgramSummar
 
 fn link_from(result: Result<EngineStatus, EngineError>) -> EngineLink {
     match result {
-        Ok(status) => EngineLink::Online { status },
+        Ok(status) => EngineLink::Online {
+            status: Box::new(status),
+        },
         Err(err) => EngineLink::Unreachable {
             error: redact_secrets(&err.to_string()),
         },

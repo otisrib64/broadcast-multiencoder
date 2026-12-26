@@ -18,6 +18,8 @@ const MIN_CONFIRM_MS: u64 = 100;
 const MAX_CONFIRM_MS: u64 = 60_000;
 const MAX_GOP_FRAMES: u32 = 600;
 const MAX_INPUT_LATENCY_MS: u32 = 10_000;
+/// Decoding 1080i takes up to 66 ms; decoded frames beyond a second would not fit the queue.
+const INPUT_RESERVE_MS: std::ops::RangeInclusive<u32> = 100..=1_000;
 const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,6 +71,9 @@ pub struct InputConfig {
     pub passphrase_env: Option<String>,
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
+    /// How late a frame may arrive and still go on air. All of it is added to the latency.
+    #[serde(default = "default_reserve_ms")]
+    pub reserve_ms: u32,
     pub video: InputVideoConfig,
     #[serde(default)]
     pub audio_map: Vec<AudioMapEntry>,
@@ -84,6 +89,10 @@ pub enum SrtMode {
 
 fn default_latency_ms() -> u32 {
     200
+}
+
+fn default_reserve_ms() -> u32 {
+    150
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,6 +527,12 @@ impl ProgramConfig {
             return Err(CoreError::invalid_field(
                 "input.latency_ms",
                 format!("must be in 0..={MAX_INPUT_LATENCY_MS}"),
+            ));
+        }
+        if !INPUT_RESERVE_MS.contains(&input.reserve_ms) {
+            return Err(CoreError::invalid_field(
+                "input.reserve_ms",
+                format!("must be in {INPUT_RESERVE_MS:?}"),
             ));
         }
         let mut routed = HashSet::with_capacity(input.audio_map.len());

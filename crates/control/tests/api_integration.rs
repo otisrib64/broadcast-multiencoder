@@ -49,6 +49,7 @@ fn engine_status(program_id: &str) -> EngineStatus {
         delays: Default::default(),
         contingency_mode: Default::default(),
         ingest_health: IngestHealth::Locked,
+        input_sync: Default::default(),
         liveness: Default::default(),
         destinations,
         audio_mapping: AudioMappingStatus {
