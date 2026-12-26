@@ -10,12 +10,14 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use bme_core::{
     validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
-    EngineCommand, EngineStatus, LivenessMetrics, ProgramConfig, VideoProfile, DEFAULT_RAMP_MS,
+    EngineCommand, EngineStatus, FrameRate, LivenessMetrics, ProgramConfig, SyncLevel,
+    VideoProfile, DEFAULT_RAMP_MS,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
 
+use crate::av_sync::SyncAlarm;
 use crate::clock::ProgramClock;
 use crate::contingency::{Contingency, OnAir};
 use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
@@ -36,6 +38,7 @@ pub struct Engine {
     program: Arc<ProgramPipeline>,
     contingency: Mutex<Contingency>,
     is_on_slate: AtomicBool,
+    sync_alarm: Mutex<SyncAlarm>,
     delays: Mutex<DelayConfig>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
@@ -47,6 +50,10 @@ pub struct Engine {
     last_video_ms: Arc<AtomicI64>,
     slate_switches: AtomicU64,
     shutdown: Arc<AtomicBool>,
+}
+
+fn frame_ns(rate: FrameRate) -> i64 {
+    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
 }
 
 /// Profiles actually referenced by a destination, in stable order.
@@ -126,6 +133,7 @@ impl Engine {
             program,
             contingency: Mutex::new(Contingency::new(&cfg.contingency)),
             is_on_slate: AtomicBool::new(true),
+            sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
             delays: Mutex::new(cfg.delays),
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
@@ -147,6 +155,7 @@ impl Engine {
                 bail!("program pipeline: {error}");
             }
             self.update_contingency();
+            self.update_sync_alarm();
             self.check_encoder_progress()?;
         }
         Ok(())
@@ -168,6 +177,23 @@ impl Engine {
             "contingency",
             json!({ "on_air": on_air, "switches": switches }),
         );
+    }
+
+    fn update_sync_alarm(&self) {
+        // Nothing to measure while nobody sees the input.
+        if self.is_on_slate.load(Ordering::Relaxed) {
+            return;
+        }
+        let meter = &self.program.feed.sync;
+        let Some(level) = lock(&self.sync_alarm).tick(self.clock.now_ms(), meter) else {
+            return;
+        };
+        let severity = if level == SyncLevel::Steady {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        log_event(severity, "input_sync", json!(meter.status(level)));
     }
 
     fn encoded_age_ms(&self) -> Option<u64> {
@@ -208,6 +234,11 @@ impl Engine {
                 process_open_fds: open_fds,
                 process_rss_bytes: rss_bytes,
             },
+            input_sync: self
+                .program
+                .feed
+                .sync
+                .status(lock(&self.sync_alarm).level()),
             destinations: self.destinations.iter().map(|d| d.inlet.status()).collect(),
             audio_mapping: AudioMappingStatus {
                 storage: self.mapping_store.storage(),

@@ -61,7 +61,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-const PROGRAM_METRICS: [ProgramMetric; 13] = [
+const PROGRAM_METRICS: [ProgramMetric; 19] = [
     (
         "bme_engine_uptime_ms",
         "gauge",
@@ -115,6 +115,42 @@ const PROGRAM_METRICS: [ProgramMetric; 13] = [
         "counter",
         "Ingest frames that arrived too late for the program.",
         |s| Some(s.liveness.ingest_frames_dropped_total),
+    ),
+    (
+        "bme_input_sync_level",
+        "gauge",
+        "0 steady, 1 attention, 2 alert.",
+        |s| Some(s.input_sync.level as u64),
+    ),
+    (
+        "bme_input_av_offset_ms",
+        "gauge",
+        "Distance between sound and picture added by the engine, without the configured delays.",
+        |s| Some(s.input_sync.av_offset_ms.abs().round() as u64),
+    ),
+    (
+        "bme_input_jitter_ms",
+        "gauge",
+        "Difference between the earliest and the latest arrival of the last second.",
+        |s| Some(s.input_sync.jitter_ms.round() as u64),
+    ),
+    (
+        "bme_input_clock_jumps_total",
+        "counter",
+        "Timing corrections too large to spread over time.",
+        |s| Some(s.input_sync.clock_jumps_total),
+    ),
+    (
+        "bme_input_frames_skipped_total",
+        "counter",
+        "Frames skipped to follow the clock of the sender.",
+        |s| Some(s.input_sync.frames_skipped_total),
+    ),
+    (
+        "bme_input_frames_repeated_total",
+        "counter",
+        "Frames shown twice to follow the clock of the sender.",
+        |s| Some(s.input_sync.frames_repeated_total),
     ),
     (
         "bme_audio_clipped_samples_total",

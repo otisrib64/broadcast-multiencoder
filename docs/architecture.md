@@ -41,6 +41,8 @@ flowchart LR
 | Part | Source | Responsibility |
 |---|---|---|
 | Ingest | `ingest.rs`, `psi.rs` | Connection lifetime, PID order from the PMT, decode |
+| Input clock | `input_clock.rs` | Smooths the arrival of the sender's clock (pure, unit tested) |
+| Sync alarm | `av_sync.rs` | Measures and grades the distance between sound and picture |
 | Program | `program.rs`, `encoder.rs`, `mixer.rs` | Compositing, encoders, audio matrix |
 | Audio clock servo | `servo.rs` | Resamples decoded audio to stay on its timestamps (pure, unit tested) |
 | Timeline | `timeline.rs` | Frame lock, retiming, GOP-aware gate (pure, unit tested) |
@@ -51,9 +53,10 @@ flowchart LR
 ## Clock, sync, and latency
 
 - All pipelines share one clock and base time, so a timestamp means the same instant everywhere.
+- The arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
 - Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`servo.rs`).
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
-- A frame may arrive up to **150 ms** after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
+- A frame may arrive up to **150 ms** (`input.reserve_ms`) after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
 - The SRT window is not added to that budget: `srtsrc` stamps packets as they leave the window.
 - Measured source-to-decoded-output latency: about **0.73 s**, of which 0.32 s are the two SRT windows ([measurements](measurements.md)).
 

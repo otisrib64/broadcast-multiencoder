@@ -19,6 +19,7 @@ use gstreamer_video as gst_video;
 use serde_json::json;
 
 use crate::clock::{running_time_ns, ProgramClock};
+use crate::input_clock::InputClock;
 use crate::mixer::{route_to_bus, Route};
 use crate::program::{describe_error, lock, read_f32, ProgramFeed};
 use crate::psi::ProgramMapReader;
@@ -41,6 +42,9 @@ const CALLER_RETRY: ReconnectPolicy = ReconnectPolicy {
     initial_backoff_ms: 500,
     max_backoff_ms: 2_000,
 };
+/// Longest time from the timestamp to the decoded frame, measured at 1080i with three B-frames.
+const DECODING_MS: u32 = 70;
+const MIN_LATE_LIMIT_MS: u32 = 30;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
 const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
 const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
@@ -101,6 +105,7 @@ impl IngestMonitor {
 pub struct Ingest {
     endpoint: Endpoint,
     latency_ms: u32,
+    reserve_ms: u32,
     interlaced: bool,
     deinterlace: bool,
     routes: Vec<Vec<Route>>,
@@ -136,6 +141,7 @@ impl Ingest {
         Self {
             endpoint,
             latency_ms: cfg.input.latency_ms,
+            reserve_ms: cfg.input.reserve_ms,
             interlaced: cfg.input.video.is_interlaced(),
             deinterlace: cfg.input.video.is_interlaced() && !cfg.output_interlaced(),
             routes: group_routes(&cfg.input.audio_map),
@@ -246,7 +252,7 @@ impl Ingest {
         source.link(&demux)?;
 
         let audio_pids = Arc::new(Mutex::new(Vec::new()));
-        self.watch_program_map(&source, audio_pids.clone())?;
+        self.watch_transport(&source, audio_pids.clone())?;
         let ingest = Arc::downgrade(self);
         let weak_pipeline = pipeline.downgrade();
         demux.connect_pad_added(move |demux, pad| {
@@ -266,14 +272,21 @@ impl Ingest {
         Ok(pipeline)
     }
 
-    /// Tracks declared audio PIDs ahead of the demuxer. Senders may announce them one by one.
-    fn watch_program_map(
+    /// Reads the transport ahead of the demuxer: declared audio PIDs, which senders may announce
+    /// one by one, and the clock, whose smoothed arrival replaces the real one.
+    fn watch_transport(
         self: &Arc<Self>,
         source: &gst::Element,
         audio_pids: Arc<Mutex<Vec<u16>>>,
     ) -> Result<()> {
         let monitor = self.monitor.clone();
-        let reader = Mutex::new(ProgramMapReader::default());
+        let feed = self.feed.clone();
+        let late_limit_ms = self
+            .reserve_ms
+            .saturating_sub(DECODING_MS)
+            .max(MIN_LATE_LIMIT_MS);
+        let input_clock = InputClock::new(i64::from(late_limit_ms) * 1_000_000);
+        let state = Mutex::new((ProgramMapReader::default(), input_clock));
         let pad = source.static_pad("src").context("srtsrc src pad")?;
         let ended_source = source.downgrade();
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
@@ -286,9 +299,31 @@ impl Ingest {
         });
         pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
             monitor.mark(&monitor.last_bytes_ms);
-            let map = info.buffer().and_then(|b| b.map_readable().ok());
-            if let Some(pids) = map.and_then(|m| lock(&reader).push(m.as_slice())) {
+            let Some(buffer) = info.buffer_mut() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let (reader, clock) = &mut *lock(&state);
+            let Some(found) = buffer
+                .map_readable()
+                .ok()
+                .map(|m| reader.push(m.as_slice()))
+            else {
+                return gst::PadProbeReturn::Ok;
+            };
+            if let Some(pids) = found.audio_pids {
                 *lock(&audio_pids) = pids;
+            }
+            if let (Some(pcr), Some(arrived)) = (found.clock_reference, buffer.dts_or_pts()) {
+                let jumps = clock.jumps();
+                clock.observe(pcr, arrived.nseconds() as i64);
+                feed.sync
+                    .clock_observed(clock.jitter_ns(), clock.jumps() - jumps);
+            }
+            let smoothed = clock.current_ns().and_then(|ns| u64::try_from(ns).ok());
+            if let Some(at) = smoothed.map(gst::ClockTime::from_nseconds) {
+                let buffer = buffer.make_mut();
+                buffer.set_pts(at);
+                buffer.set_dts(at);
             }
             gst::PadProbeReturn::Ok
         });

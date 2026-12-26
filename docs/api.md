@@ -43,6 +43,20 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 | 422 | The engine refused the command, and says why |
 | 502, 503 | The engine does not answer, or is not configured |
 
+## Sound and picture
+
+The state of each program has `input_sync`, which says how well the input keeps time:
+
+| Field | Meaning |
+|---|---|
+| `av_offset_ms` | Distance between sound and picture that the engine adds right now. Positive: the sound is late. The delays you configured are not included |
+| `jitter_ms` | How uneven the arrivals of the last second were |
+| `level` | `attention` from 20 ms apart (or one frame, if longer) or with arrivals 50 ms uneven, `alert` from twice that distance. It returns to `steady` after 5 calm seconds, and every change is in the log |
+| `frames_skipped_total`, `frames_repeated_total` | Single frames skipped or shown twice to follow the clock of the sender |
+| `clock_jumps_total` | Corrections too large to spread over time: each one is a visible skip |
+
+**It cannot see an error that is already in the signal.** For that, send a flash with a beep and measure the output.
+
 ## Audio mapping
 
 Any program channel can go to any position of any destination, and one command changes them all. Here channel 8 goes to position 1, and channel 3 to position 2:
@@ -91,6 +105,7 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 | `bme_destination_state` | the `streaming` state is 0 |
 | `bme_ingest_frames_dropped_total`, `bme_destination_dropped_units_total` | increasing |
 | `bme_audio_clipped_samples_total` | increasing: the mix is too loud |
+| `bme_input_sync_level` | 2: sound and picture are drifting apart |
 
 `bme_ingest_frames_dropped_total` counts frames that arrived too late or did not fit the queue. It does not count the single frames skipped to follow a sender whose clock runs fast.
 

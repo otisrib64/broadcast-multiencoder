@@ -7,6 +7,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Added
 - **Free audio mapping on air.** One command sends any channel to any position of any destination, all in the same instant, and the API shows the mapping in use (`GET`, `PUT`, and `DELETE …/audio/mapping`).
 - Audio changes made through the API come back after a restart, with `BME_STATE_DIR`. An edited program file wins over them.
+- **A missing audio track no longer delays the program.** A track that was configured but never arrived added about 200 ms to everything. Now it is silent after one second, and comes back 0.2 s after it returns.
+- **One clock for sound and picture.** An uneven sender used to pull them apart by up to 93 ms; now they move together, at most 10 ms apart with the same signal.
+- `input_sync` in the state, the log, and Prometheus: distance between sound and picture, unevenness of the input, and frames skipped or repeated, with `attention` and `alert` levels ([meaning](docs/api.md#sound-and-picture)).
+- `input.reserve_ms`: how late a frame may arrive.
 - **AV1 output** on NVENC over Enhanced RTMP: `codec: av1` with `protocol: ertmp`. Destinations of one program may mix H.264, H.265, and AV1. Tested with MediaMTX, not with a platform yet ([which codec goes where](docs/outputs-srt-rtmp.md#which-codec-goes-where)).
 
 ## [0.2.0] - 2026-12-25 (pre-release)
