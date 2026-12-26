@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::av_sync::SyncAlarm;
 use crate::clock::ProgramClock;
-use crate::contingency::{Contingency, OnAir};
+use crate::contingency::OnAir;
 use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
 use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
 use crate::ingest::{Ingest, IngestMonitor};
@@ -37,8 +37,7 @@ pub struct Engine {
     program_id: String,
     clock: ProgramClock,
     program: Arc<ProgramPipeline>,
-    contingency: Mutex<Contingency>,
-    is_on_slate: AtomicBool,
+    on_air: Mutex<OnAir>,
     sync_alarm: Mutex<SyncAlarm>,
     delays: Mutex<DelayConfig>,
     output_meter: Arc<OutputMeter>,
@@ -156,8 +155,7 @@ impl Engine {
             program_id: cfg.program.id.clone(),
             clock,
             program,
-            contingency: Mutex::new(Contingency::new(&cfg.contingency)),
-            is_on_slate: AtomicBool::new(true),
+            on_air: Mutex::new(OnAir::Slate),
             sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
             delays: Mutex::new(cfg.delays),
             output_meter,
@@ -188,16 +186,19 @@ impl Engine {
     }
 
     fn update_contingency(&self) {
-        let last_frame = self.ingest.last_frame_ms();
-        let on_air = lock(&self.contingency).tick(self.clock.now_ms(), last_frame);
-        let on_slate = on_air == OnAir::Slate;
-        if self.is_on_slate.swap(on_slate, Ordering::Relaxed) == on_slate {
+        let mut previous = lock(&self.on_air);
+        let on_air = self.program.feed.update_contingency(*previous);
+        if *previous == on_air {
             return;
         }
+        *previous = on_air;
         self.program.set_on_air(on_air);
         let switches = self.slate_switches.fetch_add(1, Ordering::Relaxed) + 1;
-        let level = if on_slate { Level::Warn } else { Level::Info };
-        let on_air = if on_slate { "slate" } else { "live" };
+        let (level, on_air) = match on_air {
+            OnAir::Live => (Level::Info, "live"),
+            OnAir::Slate => (Level::Warn, "slate"),
+            OnAir::Freeze => (Level::Warn, "freeze"),
+        };
         log_event(
             level,
             "contingency",
@@ -207,7 +208,7 @@ impl Engine {
 
     fn update_sync_alarm(&self) {
         // Nothing to measure while nobody sees the input.
-        if self.is_on_slate.load(Ordering::Relaxed) {
+        if *lock(&self.on_air) != OnAir::Live {
             return;
         }
         let meter = &self.program.feed.sync;
@@ -246,7 +247,7 @@ impl Engine {
             uptime_ms: now,
             delays: *lock(&self.delays),
             output_buffer: self.output_meter.status(),
-            contingency_mode: lock(&self.contingency).mode(),
+            contingency_mode: self.program.feed.contingency_mode(),
             ingest_health: self.ingest.health(),
             liveness: LivenessMetrics {
                 input_last_frame_age_ms: self
@@ -254,7 +255,7 @@ impl Engine {
                     .last_frame_ms()
                     .map(|at| now.saturating_sub(at)),
                 encoded_last_packet_age_ms: self.encoded_age_ms(),
-                contingency_slate_active: self.is_on_slate.load(Ordering::Relaxed),
+                contingency_slate_active: *lock(&self.on_air) == OnAir::Slate,
                 ingest_sessions_total: self.ingest.sessions(),
                 ingest_frames_dropped_total: self.program.feed.dropped_frames(),
                 ingest_audio_late_total: self.program.feed.late_audio_blocks(),
@@ -281,7 +282,7 @@ impl Engine {
         match command {
             EngineCommand::Start => self.command_all(DestinationAction::Start),
             EngineCommand::Stop => self.command_all(DestinationAction::Stop),
-            EngineCommand::SetContingency { mode } => lock(&self.contingency).set_mode(mode),
+            EngineCommand::SetContingency { mode } => self.program.feed.set_contingency_mode(mode),
             EngineCommand::SetDelays { delays } => {
                 validate_delays(delays)?;
                 let fanout = lock(&self.fanout);

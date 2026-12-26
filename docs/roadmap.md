@@ -68,9 +68,9 @@ Not commitments: nothing here is decided, and none of it holds back a release.
 
 ### Freeze on input loss
 
-Today the engine cuts to the slate by itself when the input is lost ([contingency](contingency.md)). In professional productions someone is watching and ready to act, so that choice could belong to them.
+Today the engine defaults to the slate. Programs can opt into a [configurable freeze](contingency.md#freeze-and-recovery) with frame-based recovery. In professional productions someone is watching and ready to act, so that choice could belong to them.
 
-By default, the program would hold the last frame, go back to live by itself, and report two [events](#after-the-pilot-an-event-api): one when the input is lost and one when it returns. The destinations stay connected all the time. **Everything here is configurable, per program.** The defaults are only a starting point:
+A proposed new default would hold the last frame, go back to live by itself, and report two [events](#after-the-pilot-an-event-api): one when the input is lost and one when it returns. The destinations stay connected all the time. **Everything here is configurable, per program.** The defaults are only a starting point:
 
 | | Default | Can be changed to |
 |---|---|---|
@@ -103,7 +103,7 @@ Everything an operator can set should be readable and controllable through the A
 
 | | Through the API today | Missing |
 |---|---|---|
-| **Input loss** | Force the slate or live, or return to automatic | Freeze, and the options above |
+| **Input loss** | Force the slate or live, or return to automatic | Change freeze settings while running |
 | **Delay** | Video and audio, on air, for the whole program | |
 | **Audio mapping** | Any channel to any position of each destination, with its gain, on air | Adding or removing tracks |
 | **Outputs** | Start, stop, and reconnect | Add, remove, and edit |

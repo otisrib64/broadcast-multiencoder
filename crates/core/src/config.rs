@@ -167,6 +167,8 @@ pub enum RecoveryMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<FreezeConfig>,
     /// PNG shown while the input is lost; black when absent.
     #[serde(default)]
     pub slate: Option<String>,
@@ -174,6 +176,24 @@ pub struct ContingencyConfig {
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
     pub audio: ContingencyAudio,
+}
+
+pub const FREEZE_HISTORY: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FreezeConfig {
+    pub frame: usize,
+    pub recovery_frames: usize,
+}
+
+impl Default for FreezeConfig {
+    fn default() -> Self {
+        Self {
+            frame: 2,
+            recovery_frames: 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,8 +437,10 @@ fn discrete_pair(index: u16) -> AudioTrackMix {
 impl ProgramConfig {
     /// Parses and validates a program YAML string at the boundary (parse, don't validate).
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
-        let cfg: Self =
-            serde_yaml_ng::from_str(raw).map_err(|e| CoreError::YamlParse(e.to_string()))?;
+        // JSON object keys are strings, including numeric channel IDs.
+        let cfg: Self = serde_json::from_str(raw)
+            .or_else(|_| serde_yaml_ng::from_str(raw))
+            .map_err(|e| CoreError::YamlParse(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -560,6 +582,19 @@ impl ProgramConfig {
 
     fn validate_contingency(&self) -> Result<(), CoreError> {
         let contingency = &self.contingency;
+        if let Some(freeze) = contingency.freeze {
+            for (field, value) in [
+                ("contingency.freeze.frame", freeze.frame),
+                ("contingency.freeze.recovery_frames", freeze.recovery_frames),
+            ] {
+                if !(1..=FREEZE_HISTORY).contains(&value) {
+                    return Err(CoreError::invalid_field(
+                        field,
+                        format!("must be in 1..={FREEZE_HISTORY}"),
+                    ));
+                }
+            }
+        }
         let confirmations = [
             (
                 "contingency.failover_confirm_ms",
@@ -766,6 +801,31 @@ mod tests {
     const EXAMPLE_YAML: &str = include_str!("../../../config/examples/program-example.yaml");
     const BASELINE_8CH_YAML: &str =
         include_str!("../../../config/examples/program-4x-8ch-cbr.yaml");
+
+    #[test]
+    fn validates_freeze_json_and_defaults() {
+        let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        assert_eq!(cfg.contingency.freeze, None);
+        let mut json = serde_json::to_value(cfg).unwrap();
+        json["contingency"]["freeze"] = serde_json::json!({});
+        let parsed = ProgramConfig::from_yaml_str(&json.to_string()).unwrap();
+        assert_eq!(
+            parsed.contingency.freeze,
+            Some(FreezeConfig {
+                frame: 2,
+                recovery_frames: 5
+            })
+        );
+        for field in ["frame", "recovery_frames"] {
+            for value in [0, 1, 10, 11] {
+                json["contingency"]["freeze"] = serde_json::json!({(field): value});
+                assert_eq!(
+                    ProgramConfig::from_yaml_str(&json.to_string()).is_ok(),
+                    (1..=10).contains(&value)
+                );
+            }
+        }
+    }
 
     #[test]
     fn parses_repository_program_example_yaml() {

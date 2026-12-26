@@ -59,10 +59,14 @@ It does not cover the network after the encoder: that is the job of the SRT wind
 | Field | Values | Meaning |
 |---|---|---|
 | `slate` | path to a PNG | Black when absent |
-| `failover_confirm_ms` | 100 to 60000 | Time without frames before the slate |
-| `recovery_confirm_ms` | 100 to 60000 | Time of steady input before going back to live |
+| `failover_confirm_ms` | 100 to 60000 | Time without frames before the slate or freeze |
+| `recovery_confirm_ms` | 100 to 60000 | Steady input required at startup and when recovering from slate |
 | `recovery` | `automatic`, `manual` | `manual` waits for the operator |
-| `audio` | `silence` | Sound under the slate |
+| `audio` | `silence` | Sound during slate or freeze |
+| `freeze.frame` | 1 to 10, default 2 | Count backwards from the latest input frame |
+| `freeze.recovery_frames` | 1 to 10, default 5 | Resume on this consecutive frame after loss |
+
+Add `freeze: {}` under `contingency` to enable the defaults. Omit it for the original slate behavior. The program file accepts YAML or JSON. See [freeze and recovery](contingency.md#freeze-and-recovery).
 
 ## `video_profiles`
 

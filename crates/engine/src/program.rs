@@ -4,11 +4,12 @@
 //! It touches no network. `compositor` and `audiomixer` run with `force-live`,
 //! so output cadence depends only on the clock and never on the input.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bme_core::config::FieldOrder;
+use bme_core::config::{FieldOrder, FREEZE_HISTORY};
 use bme_core::{
     AudioGainMatrix, AudioMapping, ProgramConfig, VideoCodec, VideoProfile, AAC_FRAME_SAMPLES,
     CANONICAL_AUDIO_SAMPLE_RATE_HZ,
@@ -21,7 +22,7 @@ use gstreamer_video as gst_video;
 use crate::absent_tracks::AbsentTracks;
 use crate::av_sync::SyncMeter;
 use crate::clock::{running_time_ns, ProgramClock};
-use crate::contingency::{AirSwitch, Medium, OnAir};
+use crate::contingency::{AirSwitch, Contingency, Medium, OnAir};
 use crate::encoder;
 use crate::mixer::TrackMixer;
 use crate::servo::ServoBlock;
@@ -68,6 +69,41 @@ struct TrackChain {
 /// reaches every track at the same sample.
 type Mixers = Arc<Mutex<Vec<TrackMixer>>>;
 
+struct VideoInput {
+    slots: FrameLock,
+    contingency: Contingency,
+    last_frame_ms: Option<u64>,
+    freeze_frame: Option<usize>,
+    history: VecDeque<gst::Buffer>,
+}
+
+impl VideoInput {
+    fn new(cfg: &ProgramConfig) -> Self {
+        Self {
+            slots: FrameLock::new(cfg.program_frame_rate()),
+            contingency: Contingency::new(&cfg.contingency),
+            last_frame_ms: None,
+            freeze_frame: cfg.contingency.freeze.map(|freeze| freeze.frame),
+            history: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, frame: &gst::BufferRef) {
+        if self.freeze_frame.is_none() {
+            return;
+        }
+        if self.history.len() == FREEZE_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(frame.copy());
+    }
+
+    fn selected(&self) -> Option<gst::Buffer> {
+        let index = self.history.len().saturating_sub(self.freeze_frame?);
+        self.history.get(index).map(|frame| frame.copy())
+    }
+}
+
 /// Input side of the program, shared with every ingest session.
 pub struct ProgramFeed {
     clock: ProgramClock,
@@ -76,7 +112,7 @@ pub struct ProgramFeed {
     latency_ns: i64,
     late_frames: AtomicU64,
     late_audio_blocks: AtomicU64,
-    frame_lock: Mutex<FrameLock>,
+    video_input: Mutex<VideoInput>,
     pub sync: SyncMeter,
     absent_tracks: Mutex<AbsentTracks>,
 }
@@ -96,13 +132,39 @@ impl ProgramFeed {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
         }
         // A taken slot means the sender runs faster than the program: one frame slips.
-        let Some(locked) = lock(&self.frame_lock).lock(running_time_ns) else {
+        let mut input = lock(&self.video_input);
+        let Some(locked) = input.slots.lock(running_time_ns) else {
             self.sync.video_skipped();
             return;
         };
         self.sync
             .video_shifted(locked.shift_ns, locked.follows_repeat);
-        push_stamped(&self.video, frame.copy(), locked.at_ns);
+        let now = self.clock.now_ms();
+        input.last_frame_ms = Some(now);
+        input.remember(frame);
+        if input.contingency.accept_frame(now) {
+            push_stamped(&self.video, frame.copy(), locked.at_ns);
+        }
+    }
+
+    pub fn contingency_mode(&self) -> bme_core::ContingencyMode {
+        lock(&self.video_input).contingency.mode()
+    }
+
+    pub fn set_contingency_mode(&self, mode: bme_core::ContingencyMode) {
+        lock(&self.video_input).contingency.set_mode(mode);
+    }
+
+    pub fn update_contingency(&self, previous: OnAir) -> OnAir {
+        let mut input = lock(&self.video_input);
+        let last = input.last_frame_ms;
+        let next = input.contingency.tick(self.clock.now_ms(), last);
+        if next == OnAir::Freeze && previous != next {
+            if let Some(frame) = input.selected() {
+                push_stamped(&self.video, frame, self.clock.now_ns());
+            }
+        }
+        next
     }
 
     pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
@@ -377,7 +439,7 @@ impl ProgramPipeline {
             latency_ns,
             late_frames: AtomicU64::new(0),
             late_audio_blocks: AtomicU64::new(0),
-            frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
+            video_input: Mutex::new(VideoInput::new(cfg)),
             sync: SyncMeter::default(),
             absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.unwrap_or(0))),
         });
@@ -621,7 +683,9 @@ fn follow_switch(live_pads: &[gst::Pad], medium: Medium, air_switch: &Arc<Mutex<
         let is_live = on_air == OnAir::Live;
         for pad in pads {
             match medium {
-                Medium::Video => pad.set_property("alpha", if is_live { 1.0f64 } else { 0.0 }),
+                Medium::Video => {
+                    pad.set_property("alpha", if on_air != OnAir::Slate { 1.0f64 } else { 0.0 })
+                }
                 Medium::Audio => pad.set_property("mute", !is_live),
             }
         }
@@ -777,4 +841,39 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         encoder::find_factory(profile.encoder, profile.codec)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bme_core::config::FreezeConfig;
+
+    #[test]
+    fn selects_from_the_ten_latest_input_frames() {
+        gst::init().unwrap();
+        let mut config = ProgramConfig::from_yaml_str(include_str!(
+            "../../../config/examples/program-example.yaml"
+        ))
+        .unwrap();
+        config.contingency.freeze = Some(FreezeConfig::default());
+        let mut input = VideoInput::new(&config);
+        assert!(input.selected().is_none());
+        input.remember(&gst::Buffer::from_slice([1u8]));
+        assert_eq!(
+            input.selected().unwrap().map_readable().unwrap().as_slice(),
+            &[1]
+        );
+        for value in 2u8..=15 {
+            input.remember(&gst::Buffer::from_slice([value]));
+        }
+        assert_eq!(input.history.len(), 10);
+        for position in 1..=10 {
+            input.freeze_frame = Some(position);
+            let selected = input.selected().unwrap();
+            assert_eq!(
+                selected.map_readable().unwrap().as_slice(),
+                &[16 - position as u8]
+            );
+        }
+    }
 }

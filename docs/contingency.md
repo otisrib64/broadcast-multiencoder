@@ -16,6 +16,26 @@ Implementation: `crates/engine/src/contingency.rs` decides; `program.rs` applies
 
 Acceptance test: `tests/e2e/run.py input_loss` kills a real SRT sender and starts another. No video frame or AAC unit is missing from the outputs.
 
+## Freeze and recovery
+
+To freeze on confirmed loss, use this section in the program file and restart the engine.
+
+```json
+{
+  "contingency": {
+    "failover_confirm_ms": 1000,
+    "recovery_confirm_ms": 3000,
+    "recovery": "automatic",
+    "audio": "silence",
+    "freeze": { "frame": 2, "recovery_frames": 5 }
+  }
+}
+```
+
+With `"freeze": {}` the same defaults apply. The compositor holds the most recent picture during the confirmation window. Once loss is confirmed, the engine mutes audio and holds the selected picture. Frame 1 is the latest, 2 the previous one, and 10 the oldest in the ten-frame history. If the history is shorter, the oldest available frame is used.
+
+The initial slate still uses `recovery_confirm_ms`. After a freeze, automatic recovery displays the Nth new input frame (1–10). A gap of 250 ms or the loss timeout, whichever is shorter, restarts the count. Repeated output pictures do not count. Manual recovery waits for `force_live`, which overrides the frame count. The current input is SRT.
+
 ## What contingency does not cover
 
 A failed **output destination** is handled by that destination's reconnection policy ([outputs](outputs-srt-rtmp.md#recovery)).
