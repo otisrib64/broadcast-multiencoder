@@ -1,40 +1,33 @@
 > [English](README.md) | **Português**
 
-<div align="center">
-
-# broadcast-multiencoder
-
-**Um encoder ao vivo que continua no ar quando a entrada, a rede ou um destino falha.**
+<img src="docs/images/cover.pt-BR.svg" width="100%" alt="broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer, feito com IA.">
 
 [![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
-![Rust](https://img.shields.io/badge/Rust-stable-b7410e?logo=rust&logoColor=white)
-![GStreamer](https://img.shields.io/badge/GStreamer-1.28-c4122f)
-![Status](https://img.shields.io/badge/status-pre--release-orange)
+[![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--or--later-blue)](LICENSE)
+![Status](https://img.shields.io/badge/status-pr%C3%A9--lan%C3%A7amento-orange)
 
-**27 h com 162 falhas provocadas** &bull; **todas recuperadas** &bull; **até 64 canais de áudio** &bull; **0,25 núcleo de CPU por programa**
+Um encoder ao vivo para servidores Linux, escrito em Rust sobre o [GStreamer](https://gstreamer.freedesktop.org/). Ele recebe vários programas, trata cada canal de áudio separadamente e envia cada programa para vários destinos, tudo controlado por uma API.
 
-</div>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss.pt-BR-dark.svg">
-  <img src="docs/images/input-loss.pt-BR-light.svg" alt="A câmera fica desligada por quatro segundos. Três destinos passam de ao vivo para a tela de espera e voltam, sem parar.">
-</picture>
-
-Quando o link da câmera cai, a maioria dos encoders derruba a transmissão junto. A plataforma encerra a sessão e o público vê uma mensagem de erro.
-
-Aqui a saída nunca depende da entrada. Quem envia o sinal se conecta a um pipeline descartável, e o programa por trás dele continua gerando quadros, ao vivo ou com a tela de espera (slate). Os destinos RTMP e SRT saem desse programa, cada um isolado dos outros.
-
-Roda em Linux, com Docker, um container por programa, em GPU NVIDIA ou só na CPU. O engine é escrito em Rust, sobre o GStreamer.
+| Feito para ter | O que isso significa hoje |
+|---|---|
+| **Estabilidade** | 27 h de teste com 162 falhas provocadas, e as 162 recuperadas. Uma entrada ou um destino pode falhar sem derrubar o programa |
+| **Capilaridade** | Cada programa alimenta vários destinos SRT e RTMP. Cada um tem a própria conexão e a própria mixagem de áudio |
+| **Escalabilidade** | Um container por programa. 8 programas em 1080p59.94 testados juntos em uma RTX 4070 Ti |
+| **Áudio** | Até 64 canais discretos por programa no engine, 8 nos testes longos. A meta são 16, comprovados por dias em SDI de verdade |
+| **Controle** | [API HTTP e WebSocket](docs/api.md): inicia, para e reconecta destinos, muda ganhos, delays e o mapa de áudio no ar. Métricas para o Prometheus |
 
 > [!WARNING]
-> **Pré-lançamento.** Passou por 27 h de falhas em GPU, mas ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
+> **Pré-lançamento.** Ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
 
 ## Por que ele existe
 
-OBS e vMix são bons para produzir um programa. Nenhum dos dois atende bem a uma demanda que vemos no mercado: um encoder estável, baseado em Linux, que rode sozinho, com muitos canais de áudio, vários destinos e alta qualidade de imagem. Este projeto quer ser esse encoder, aberto a todos e baseado no [GStreamer](https://gstreamer.freedesktop.org/).
+OBS, vMix e outros softwares deixam muito a desejar quando o trabalho é codificar vários programas, sem ninguém olhando, por dias: muitos canais de áudio discretos, vários destinos independentes, um servidor Linux sem tela e controle profundo por fora. Eles foram feitos para produzir um programa, e isso fazem bem. Este projeto quer ser o encoder que vem depois deles, aberto a todos.
 
-**Ele é feito com IA e precisa do apoio da comunidade** para chegar a esse nível: gente que trabalha com transmissão ao vivo, conhece GStreamer ou Rust, ou tem equipamento para testar. Críticas são tão bem-vindas quanto código. Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
+## Feito com IA, às claras
+
+Este projeto foi feito com IA, e não escondemos isso. A IA permitiu que alguém que trabalha com transmissão ao vivo, e sabe o que falta nela, transformasse essa necessidade em software que funciona. Ela não substitui engenheiros experientes. Por isso os [testes](tests), as [medições](docs/measurements.md) e as [limitações](docs/roadmap.md) estão todos aqui para você conferir.
+
+**Se você é um desenvolvedor experiente, é aqui que você faz a diferença.** Revise o código, questione as decisões, quebre, melhore. Quem trabalha com transmissão ao vivo ou tem equipamento para testar ajuda tanto quanto. Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
 
 ## Aonde queremos chegar
 

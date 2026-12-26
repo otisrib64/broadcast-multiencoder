@@ -1,40 +1,33 @@
 > **English** | [Português](README.pt-BR.md)
 
-<div align="center">
-
-# broadcast-multiencoder
-
-**A live encoder that stays on air when the input, the network, or a destination fails.**
+<img src="docs/images/cover.svg" width="100%" alt="broadcast-multiencoder: many inputs, many audio channels, many outputs. Open-source live encoder for Linux, in Rust and GStreamer, made with AI.">
 
 [![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
-![Rust](https://img.shields.io/badge/Rust-stable-b7410e?logo=rust&logoColor=white)
-![GStreamer](https://img.shields.io/badge/GStreamer-1.28-c4122f)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
-**27 h with 162 injected failures** &bull; **every one recovered** &bull; **up to 64 audio channels** &bull; **0.25 CPU core per program**
+A live encoder for Linux servers, written in Rust on top of [GStreamer](https://gstreamer.freedesktop.org/). It takes many programs in, treats every audio channel on its own, and sends each program to many destinations, all under the control of an API.
 
-</div>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/input-loss-dark.svg">
-  <img src="docs/images/input-loss-light.svg" alt="The camera is unplugged for four seconds. Three destinations go from live to slate to live and never stop.">
-</picture>
-
-When a camera link drops, most encoders drop the stream with it. The platform closes the session, and viewers see an error.
-
-Here the output never depends on the input. A sender connects to a pipeline that can be thrown away, and the program behind it keeps producing frames, live or slate. RTMP and SRT destinations hang from that program, each on its own.
-
-It runs on Linux, in Docker, one container per program, on an NVIDIA GPU or on the CPU. The engine is written in Rust on top of GStreamer.
+| Built for | What that means today |
+|---|---|
+| **Stability** | 27 h under test with 162 failures caused on purpose, and all 162 recovered. An input or a destination can fail without taking the program down |
+| **Reach** | Each program feeds many SRT and RTMP destinations. Each has its own connection and its own audio mix |
+| **Scale** | One container per program. 8 programs at 1080p59.94 tested together on one RTX 4070 Ti |
+| **Audio** | Up to 64 discrete channels per program in the engine, 8 in the long tests. The goal is 16, proven for days on real SDI |
+| **Control** | [HTTP and WebSocket API](docs/api.md): start, stop, and reconnect destinations, change gains, delays, and audio mapping on air. Metrics for Prometheus |
 
 > [!WARNING]
-> **Pre-release.** It passed 27 h of failures on a GPU, but it has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
+> **Pre-release.** It has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
 
 ## Why it exists
 
-OBS and vMix are good at producing a show. Neither meets a demand we see in the market: a stable, Linux-based encoder that runs unattended, with many audio channels, many destinations, and high picture quality. This project wants to be that encoder, open to everyone and built on [GStreamer](https://gstreamer.freedesktop.org/).
+OBS, vMix, and similar software leave a lot to be desired when the job is to encode many programs, unattended, for days: many discrete audio channels, many independent destinations, a Linux server with no screen, and deep control from outside. They were made to produce a show, and they do that well. This project wants to be the encoder that comes after them, open to everyone.
 
-**It is made with AI, and it needs the community** to reach that level: people who work in live production, know GStreamer or Rust, or have equipment to test. Criticism is as welcome as code. Open an [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) or write to **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, in English or Portuguese.
+## Made with AI, in the open
+
+This project was made with AI, and we do not hide it. AI let someone who works in live production, and knows what is missing there, turn that need into working software. It does not replace experienced engineers. That is why the [tests](tests), the [measurements](docs/measurements.md), and the [limitations](docs/roadmap.md) are all here for you to check.
+
+**If you are an experienced developer, this is where you make the difference.** Review the code, question the decisions, break it, improve it. People who work in live production or have equipment to test help just as much. Open an [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) or write to **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, in English or Portuguese.
 
 ## Where we want to get
 
