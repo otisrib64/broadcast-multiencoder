@@ -223,7 +223,7 @@ contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: 500, recovery: a
 video_profiles:{profiles}
 destinations:
   - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {case.codecs[0]},
-      audio_format: aac-{case.channels // 2}x2, transport_bitrate_kbps: 9000 }}
+      audio_format: aac-{case.channels // 2}x2 }}
   - id: rtmp
     protocol: {"rtmp" if case.codecs[1] == "h264" else "ertmp"}
     url_env: RTMP_URL
@@ -241,7 +241,9 @@ def check_picture(report: Report, name: str, capture: Path, case: Case, codec: s
                             str(capture)], capture_output=True, text=True, check=True, timeout=60).stdout.split()[0].strip(",")
     report.check(f"{name}: raster", shown == f"{case.output_height * 16 // 9},{case.output_height}", shown)
     for selector, period_ms in (("v:0", 1000 / float(case.output_rate)), ("a:0", AAC_FRAME_MS)):
-        line = analyze_timeline(capture, selector)
+        # MediaMTX keeps only the PTS of H.265.
+        is_dts_recomputed = name == "RTMP" and codec == "h265" and selector == "v:0"
+        line = analyze_timeline(capture, selector, is_dts_recomputed)
         report.check(f"{name}: uninterrupted {selector}", line.non_monotonic_dts == 0 and line.max_gap_ms <= period_ms + FLV_ROUNDING_MS,
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms")
 
