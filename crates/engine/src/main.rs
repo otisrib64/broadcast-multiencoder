@@ -222,10 +222,11 @@ mod tests {
 
     #[test]
     fn summarizes_8ch_cbr_baseline_with_delays_and_separate_transport_bitrate() {
-        let cfg = ProgramConfig::from_yaml_str(include_str!(
-            "../../../config/examples/program-4x-8ch-cbr.yaml"
-        ))
-        .expect("valid 8ch CBR config");
+        let yaml = include_str!("../../../config/examples/program-4x-8ch-cbr.yaml").replace(
+            "audio_format: aac-4x2",
+            "transport_bitrate_kbps: 8000\n    audio_format: aac-4x2",
+        );
+        let cfg = ProgramConfig::from_yaml_str(&yaml).expect("valid 8ch CBR config");
         let summary = summarize_plan(&cfg);
         assert_eq!(summary["audio_bus"]["channel_count"], 8);
         assert_eq!(summary["delays"]["audio_ms"], 40);

@@ -80,5 +80,4 @@ destinations:
     passphrase_env: PGM1_SRT_OUT_PASSPHRASE
     video_profile: hd-cbr-6m
     audio_format: aac-4x2     # 4 stereo AAC PIDs = 8 discrete channels
-    transport_bitrate_kbps: 8000  # MPEG-TS CBR muxrate (> 6000 video + 768 audio + TS overhead)
     reconnect: { initial_backoff_ms: 1000, max_backoff_ms: 30000 }

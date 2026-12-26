@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_8ch_cbr_baseline_with_delays_and_transport_bitrate() {
+    fn parses_8ch_cbr_baseline_with_delays_and_no_transport_bitrate() {
         let cfg = ProgramConfig::from_yaml_str(BASELINE_8CH_YAML)
             .expect("8ch CBR baseline YAML must parse cleanly");
         assert_eq!(cfg.declared_channel_count(), 8);
@@ -777,7 +777,7 @@ mod tests {
             .iter()
             .find(|d| d.id == "srt-8ch-cbr")
             .unwrap();
-        assert_eq!(srt.transport_bitrate_kbps, Some(8000));
+        assert_eq!(srt.transport_bitrate_kbps, None);
         assert_eq!(cfg.destination_audio_bitrate_kbps(srt), 768);
     }
 
@@ -823,11 +823,16 @@ mod tests {
 
     #[test]
     fn rejects_undersized_srt_transport_bitrate() {
-        let yaml = BASELINE_8CH_YAML.replace(
-            "transport_bitrate_kbps: 8000",
-            "transport_bitrate_kbps: 6200",
-        );
-        let err = ProgramConfig::from_yaml_str(&yaml)
+        let with_transport_bitrate = |kbps: u32| {
+            let yaml = BASELINE_8CH_YAML.replace(
+                "audio_format: aac-4x2",
+                &format!("transport_bitrate_kbps: {kbps}\n    audio_format: aac-4x2"),
+            );
+            ProgramConfig::from_yaml_str(&yaml)
+        };
+        let accepted = with_transport_bitrate(8000).expect("8000 kbps must parse");
+        assert_eq!(accepted.destinations[1].transport_bitrate_kbps, Some(8000));
+        let err = with_transport_bitrate(6200)
             .expect_err("transport bitrate below video+audio+overhead must fail");
         assert!(matches!(err, CoreError::TransportBitrateTooLow { .. }));
     }
@@ -887,8 +892,8 @@ mod tests {
         let cases = [
             (
                 "typo in a field",
-                "transport_bitrate_kbps:",
-                "transport_bitrate_kpbs:",
+                "audio_format: aac-4x2",
+                "audio_fromat: aac-4x2",
             ),
             ("unparseable fps", "fps: 60000/1001", "fps: fast"),
             (
