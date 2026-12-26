@@ -21,7 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::json;
 
-use crate::av1_flv;
+use crate::enhanced_flv;
 use crate::fanout::UnitConsumer;
 use crate::program::{describe_error, lock, AccessUnit, StreamKey};
 use crate::settings::Endpoint;
@@ -52,14 +52,23 @@ pub struct DestinationSpec {
     pub reconnect: ReconnectPolicy,
 }
 
+impl DestinationSpec {
+    /// The codec that goes under an Enhanced RTMP header.
+    fn enhanced(&self) -> Option<VideoCodec> {
+        let is_enhanced =
+            self.protocol != DestinationProtocol::Srt && self.codec != VideoCodec::H264;
+        is_enhanced.then_some(self.codec)
+    }
+}
+
 struct Session {
     video: gst_app::AppSrc,
     audio: Vec<gst_app::AppSrc>,
     gate: Gate,
     /// First DTS of an RTMP session: each FLV connection starts near zero.
     origin_ns: Option<i64>,
-    /// How the muxer sees AV1 video, known from the first keyframe on.
-    av1_caps: Option<gst::Caps>,
+    /// How the muxer sees Enhanced RTMP video, known from the first keyframe on.
+    enhanced_caps: Option<gst::Caps>,
 }
 
 impl Session {
@@ -67,19 +76,19 @@ impl Session {
     fn muxable(
         &mut self,
         unit: &AccessUnit,
-        codec: VideoCodec,
+        enhanced: Option<VideoCodec>,
     ) -> Result<(gst::Buffer, gst::Caps)> {
-        if codec != VideoCodec::Av1 || !matches!(unit.stream, StreamKey::Video(_)) {
+        let Some(codec) = enhanced.filter(|_| matches!(unit.stream, StreamKey::Video(_))) else {
             return Ok((unit.buffer.copy(), unit.caps.clone()));
-        }
+        };
         if unit.is_keyframe {
-            self.av1_caps = Some(av1_flv::muxer_caps(&unit.buffer)?);
+            self.enhanced_caps = Some(enhanced_flv::muxer_caps(&unit.buffer, codec)?);
         }
         let caps = self
-            .av1_caps
+            .enhanced_caps
             .clone()
-            .context("AV1 before its first keyframe")?;
-        Ok((av1_flv::muxer_buffer(&unit.buffer)?, caps))
+            .context("video before its first keyframe")?;
+        Ok((enhanced_flv::muxer_buffer(&unit.buffer, codec)?, caps))
     }
 }
 
@@ -88,7 +97,7 @@ pub struct Inlet {
     id: String,
     video: StreamKey,
     audio: Vec<StreamKey>,
-    codec: VideoCodec,
+    enhanced: Option<VideoCodec>,
     is_rebased: bool,
     session: Mutex<Option<Session>>,
     state: Mutex<DestinationState>,
@@ -161,7 +170,7 @@ impl UnitConsumer for Inlet {
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
             return;
         };
-        let (mut buffer, caps) = match session.muxable(unit, self.codec) {
+        let (mut buffer, caps) = match session.muxable(unit, self.enhanced) {
             Ok(muxable) => muxable,
             Err(err) => {
                 self.dropped_units.fetch_add(1, Ordering::Relaxed);
@@ -228,7 +237,7 @@ pub fn spawn(
         id: spec.id.clone(),
         video: spec.video,
         audio: spec.audio.clone(),
-        codec: spec.codec,
+        enhanced: spec.enhanced(),
         is_rebased: spec.protocol != DestinationProtocol::Srt,
         session: Mutex::new(None),
         state: Mutex::new(DestinationState::Stopped),
@@ -469,10 +478,10 @@ impl Destination {
         mux.link(&sink)?;
         let is_ts = self.spec.protocol == DestinationProtocol::Srt;
         let parser = match self.spec.codec {
-            VideoCodec::H264 => "h264parse",
+            // Already in the form that `enhanced_flv` declares.
+            _ if self.spec.enhanced().is_some() => "identity",
             VideoCodec::H265 => "h265parse",
-            // Already in the form that `av1_flv` declares.
-            VideoCodec::Av1 => "identity",
+            _ => "h264parse",
         };
         let video_pad = if is_ts { "sink_256" } else { "video" };
         let video = add_source(&pipeline, parser, &mux, video_pad)?;
@@ -491,7 +500,7 @@ impl Destination {
             audio,
             gate: Gate::AwaitingKeyframe,
             origin_ns: None,
-            av1_caps: None,
+            enhanced_caps: None,
         };
         Ok((pipeline, sink, session))
     }
@@ -522,8 +531,8 @@ impl Destination {
             .property("streamable", true)
             .build()
             .context("create flvmux")?;
-        if self.spec.codec == VideoCodec::Av1 {
-            av1_flv::announce_av1(&mux)?;
+        if let Some(codec) = self.spec.enhanced() {
+            enhanced_flv::announce(&mux, codec)?;
         }
         let sink = gst::ElementFactory::make("rtmp2sink")
             .property("location", &self.spec.endpoint.uri)

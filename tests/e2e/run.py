@@ -67,11 +67,12 @@ def check_transport(report: Report, capture: Path) -> None:
     report.check("SRT: CBR muxrate", rate_ok, f"{ts.muxrate_kbps:.1f} kbps, {ts.null_ratio:.1%} null")
 
 
-def check_continuous(report: Report, name: str, capture: Path, interlaced: bool = False) -> None:
+def check_continuous(report: Report, name: str, capture: Path, interlaced: bool = False,
+                     is_dts_recomputed: bool = False) -> None:
     """The output never skips: one frame period between consecutive units, start to end."""
     limits = {"v:0": FRAME_MS[interlaced], "a:0": AAC_FRAME_MS}
     for selector, period_ms in limits.items():
-        line = analyze_timeline(capture, selector)
+        line = analyze_timeline(capture, selector, is_dts_recomputed and selector == "v:0")
         ok = line.non_monotonic_dts == 0 and line.max_gap_ms <= period_ms + FLV_ROUNDING_MS
         report.check(f"{name}: uninterrupted {selector}", ok,
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms, {line.non_monotonic_dts} regressions")
@@ -207,7 +208,7 @@ def baseline(rig: Rig, report: Report) -> None:
     report.check("RTMP: one unbroken session", len(recordings) == 1, f"{len(recordings)} recordings")
     for recording in recordings:
         check_codec(report, "RTMP", recording, rig.codecs["RTMP"])
-        check_continuous(report, "RTMP", recording, rig.output_interlaced)
+        check_continuous(report, "RTMP", recording, rig.output_interlaced, rig.is_rtmp_dts_recomputed)
         live = cut(recording, live_at + SETTLE_S, 7, f"rtmp_live.{rig.recording}")
         check_sync(report, "RTMP", live, rig.output_interlaced)
         check_channels(report, "RTMP mix", live, expected_mix())
@@ -300,7 +301,7 @@ def destination_loss(rig: Rig, report: Report) -> None:
     check_continuous(report, "SRT", capture)
     recordings = rig.rtmp_recordings()
     report.check("RTMP: reconnected with a new session", len(recordings) >= 3, f"{len(recordings)} recordings")
-    check_continuous(report, "RTMP last session", recordings[-1])
+    check_continuous(report, "RTMP last session", recordings[-1], is_dts_recomputed=rig.is_rtmp_dts_recomputed)
 
 
 def operator_commands(rig: Rig, report: Report) -> None:
@@ -589,6 +590,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     if encoder == "nvenc":
         available["av1_and_h265"] = (baseline, {"srt_codec": "h265", "rtmp_codec": "av1", "bframes": bframes})
         available["av1_destination_loss"] = (destination_loss, {"rtmp_codec": "av1"})
+        available["h265_over_rtmp"] = (baseline, {"rtmp_codec": "h265", "bframes": bframes})
+        available["h265_destination_loss"] = (destination_loss, {"rtmp_codec": "h265", "bframes": bframes})
     if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
         available["output_buffer_interlaced"] = (output_buffer, {"interlaced": True, "bframes": bframes})

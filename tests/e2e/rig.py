@@ -208,6 +208,8 @@ class Rig:
         # MPEG-TS has no final mapping for AV1.
         self.recording = "mp4" if rtmp_codec == "av1" else "ts"
         self.codecs = {"SRT": srt_codec, "RTMP": rtmp_codec}
+        # MediaMTX keeps only the PTS of H.265, and guesses the first three DTS of each recording.
+        self.is_rtmp_dts_recomputed = rtmp_codec == "h265"
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
         self.cpu_at_start = cpu_times()

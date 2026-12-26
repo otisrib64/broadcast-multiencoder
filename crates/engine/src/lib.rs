@@ -3,14 +3,15 @@
 
 mod absent_tracks;
 pub mod api;
-mod av1_flv;
 mod av_sync;
 mod clock;
 mod contingency;
 mod destination;
 mod encoder;
 pub mod engine;
+mod enhanced_flv;
 mod fanout;
+mod hevc_flv;
 mod ingest;
 mod input_clock;
 mod mapping_store;

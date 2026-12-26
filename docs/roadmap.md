@@ -58,7 +58,7 @@ This is about the **output**. The focus is H.264, which every receiver accepts, 
 |---|---|---|
 | **H.264** | Works over SRT and RTMP | |
 | **AV1** | Works on NVENC over Enhanced RTMP, in the next version | A test with YouTube, a long test, and SRT once the mapping to MPEG-TS is final |
-| **H.265** | Works on NVENC, over SRT only | Enhanced RTMP: GStreamer 1.28.2 writes a header that servers refuse |
+| **H.265** | Works on NVENC, over SRT and, in the next version, Enhanced RTMP | A long test |
 
 **Patents, to check with a lawyer before selling or distributing a product.** All three have patent holders or pools that claim fees, AV1 included, although its creators offer it royalty-free. The license of this project covers its code, not those patents, and neither does using an NVIDIA card. Notes from December 2026, not legal advice.
 

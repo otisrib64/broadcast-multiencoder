@@ -1,11 +1,14 @@
-//! AV1 in FLV (Enhanced RTMP), which GStreamer's FLV muxers do not write.
+//! AV1 and H.265 in FLV (Enhanced RTMP), which GStreamer's FLV muxers do not write.
 //!
-//! The enhanced video header is exactly as long as the classic AVC one, so `flvmux` interleaves
-//! AV1 under AVC caps and the headers are rewritten in place on their way to the server.
+//! `flvmux` interleaves them under AVC caps, and the headers are rewritten on their way to the
+//! server. Only H.265 keeps the composition time, which makes its header longer.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use bme_core::VideoCodec;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+
+use crate::hevc_flv;
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
@@ -17,7 +20,12 @@ const TAG_HEADER_LEN: usize = 11;
 const VIDEO_HEADER_LEN: usize = 5;
 const CODEC_ID_AVC: u8 = 7;
 const IS_ENHANCED: u8 = 0x80;
-const FOURCC: &[u8; 4] = b"av01";
+const CODED_FRAMES: u8 = 1;
+/// After the body, the length of the whole tag.
+const TAG_LENGTH_LEN: usize = 4;
+type FourCc = [u8; 4];
+const AV1: FourCc = *b"av01";
+const HEVC: FourCc = *b"hvc1";
 /// The metadata property, followed by the AMF marker of a number.
 const CODEC_PROPERTY: &[u8] = b"videocodecid\0";
 
@@ -102,65 +110,90 @@ fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// What to declare to `flvmux`, read from a keyframe.
-pub fn muxer_caps(keyframe: &gst::BufferRef) -> Result<gst::Caps> {
-    let data = keyframe.map_readable().context("map AV1 keyframe")?;
-    let record = configuration_record(&data).context("AV1 keyframe without a usable header")?;
+pub fn muxer_caps(keyframe: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Caps> {
+    let data = keyframe.map_readable().context("map keyframe")?;
+    let record = match codec {
+        VideoCodec::H265 => hevc_flv::configuration_record(&data),
+        _ => configuration_record(&data),
+    }
+    .context("keyframe without a usable header")?;
     Ok(gst::Caps::builder("video/x-h264")
         .field("stream-format", "avc")
         .field("codec_data", gst::Buffer::from_mut_slice(record))
         .build())
 }
 
-pub fn muxer_buffer(unit: &gst::BufferRef) -> Result<gst::Buffer> {
-    let start = {
-        let data = unit.map_readable().context("map AV1 unit")?;
-        data.len() - without_delimiter(&data).len()
-    };
+pub fn muxer_buffer(unit: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Buffer> {
+    let data = unit.map_readable().context("map unit")?;
+    if codec == VideoCodec::H265 {
+        let mut sample = gst::Buffer::from_mut_slice(hevc_flv::with_lengths(&data));
+        let flags = gst::BufferCopyFlags::FLAGS | gst::BufferCopyFlags::TIMESTAMPS;
+        unit.copy_into(sample.make_mut(), flags, ..)
+            .context("copy H.265 times")?;
+        return Ok(sample);
+    }
+    let start = data.len() - without_delimiter(&data).len();
+    drop(data);
     unit.copy_region(gst::BufferCopyFlags::all(), start..)
         .context("copy AV1 unit")
 }
 
-/// Turns the AVC header of one FLV tag into the AV1 one. Other tags pass untouched.
-fn rewrite_tag(tag: &mut [u8]) {
+/// Turns the AVC header of one FLV tag into that of `codec`. Other tags pass untouched.
+fn rewrite_tag(tag: &mut Vec<u8>, codec: FourCc) {
     match tag.first() {
-        Some(&TAG_VIDEO) => {
-            let Some(header) = tag.get_mut(TAG_HEADER_LEN..TAG_HEADER_LEN + VIDEO_HEADER_LEN)
-            else {
-                return;
-            };
-            if header[0] & 0x0f != CODEC_ID_AVC {
-                return;
-            }
-            // Sequence start, coded frames, and sequence end are 0, 1, and 2 in both.
-            let (frame_type, packet_type) = (header[0] & 0x70, header[1]);
-            header[0] = IS_ENHANCED | frame_type | packet_type;
-            header[1..].copy_from_slice(FOURCC);
-        }
+        Some(&TAG_VIDEO) => rewrite_video(tag, codec),
         Some(&TAG_SCRIPT) => {
             let property = tag
                 .windows(CODEC_PROPERTY.len())
                 .position(|window| window == CODEC_PROPERTY);
             let value = property.map(|at| at + CODEC_PROPERTY.len());
             if let Some(value) = value.and_then(|at| tag.get_mut(at..at + 8)) {
-                value.copy_from_slice(&f64::from(u32::from_be_bytes(*FOURCC)).to_be_bytes());
+                value.copy_from_slice(&f64::from(u32::from_be_bytes(codec)).to_be_bytes());
             }
         }
         _ => {}
     }
 }
 
-fn rewritten(buffer: &gst::Buffer) -> Option<gst::Buffer> {
-    let mut copy = buffer.copy_deep().ok()?;
-    rewrite_tag(copy.get_mut()?.map_writable().ok()?.as_mut_slice());
-    Some(copy)
+fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
+    let body = TAG_HEADER_LEN..TAG_HEADER_LEN + VIDEO_HEADER_LEN;
+    let Some(&[kinds, packet_type, ref composition_time @ ..]) = tag.get(body.clone()) else {
+        return;
+    };
+    if kinds & 0x0f != CODEC_ID_AVC {
+        return;
+    }
+    // Sequence start, coded frames, and sequence end are 0, 1, and 2 in both.
+    let mut header = vec![IS_ENHANCED | (kinds & 0x70) | packet_type];
+    header.extend_from_slice(&codec);
+    if codec == HEVC && packet_type == CODED_FRAMES {
+        header.extend_from_slice(composition_time);
+    }
+    let added = header.len() - VIDEO_HEADER_LEN;
+    tag.splice(body, header);
+    if added > 0 {
+        let body_len = tag.len() - TAG_HEADER_LEN - TAG_LENGTH_LEN;
+        tag[1..4].copy_from_slice(&(body_len as u32).to_be_bytes()[1..]);
+        let end = tag.len() - TAG_LENGTH_LEN;
+        tag[end..].copy_from_slice(&(end as u32).to_be_bytes());
+    }
+}
+
+fn rewritten(buffer: &gst::Buffer, codec: FourCc) -> Option<gst::Buffer> {
+    let mut tag = buffer.map_readable().ok()?.to_vec();
+    rewrite_tag(&mut tag, codec);
+    let mut changed = gst::Buffer::from_mut_slice(tag);
+    let kept = gst::BufferCopyFlags::FLAGS | gst::BufferCopyFlags::TIMESTAMPS;
+    buffer.copy_into(changed.get_mut()?, kept, ..).ok()?;
+    Some(changed)
 }
 
 /// The sink sends the opening tags from the caps, not from the buffers.
-fn rewritten_caps(caps: &gst::CapsRef) -> Option<gst::Caps> {
+fn rewritten_caps(caps: &gst::CapsRef, codec: FourCc) -> Option<gst::Caps> {
     let headers = caps.structure(0)?.get::<gst::Array>("streamheader").ok()?;
     let headers = headers
         .iter()
-        .map(|value| Some(rewritten(&value.get::<gst::Buffer>().ok()?)?.to_send_value()))
+        .map(|value| Some(rewritten(&value.get::<gst::Buffer>().ok()?, codec)?.to_send_value()))
         .collect::<Option<Vec<_>>>()?;
     let mut caps = caps.to_owned();
     caps.make_mut()
@@ -168,28 +201,33 @@ fn rewritten_caps(caps: &gst::CapsRef) -> Option<gst::Caps> {
     Some(caps)
 }
 
-/// Makes everything that leaves `mux` say AV1.
-pub fn announce_av1(mux: &gst::Element) -> Result<()> {
+/// Makes everything that leaves `mux` say `codec`.
+pub fn announce(mux: &gst::Element, codec: VideoCodec) -> Result<()> {
+    let codec = match codec {
+        VideoCodec::Av1 => AV1,
+        VideoCodec::H265 => HEVC,
+        VideoCodec::H264 => bail!("H.264 needs no Enhanced RTMP"),
+    };
     let pad = mux.static_pad("src").context("flvmux src")?;
     // Lists carry the tags that open and close the video.
     let kinds = gst::PadProbeType::BUFFER
         | gst::PadProbeType::BUFFER_LIST
         | gst::PadProbeType::EVENT_DOWNSTREAM;
-    pad.add_probe(kinds, |_, info| {
+    pad.add_probe(kinds, move |_, info| {
         match &mut info.data {
             Some(gst::PadProbeData::Buffer(buffer)) => {
-                if let Some(changed) = rewritten(buffer) {
+                if let Some(changed) = rewritten(buffer, codec) {
                     *buffer = changed;
                 }
             }
             Some(gst::PadProbeData::BufferList(list)) => {
-                if let Some(changed) = list.iter_owned().map(|b| rewritten(&b)).collect() {
+                if let Some(changed) = list.iter_owned().map(|b| rewritten(&b, codec)).collect() {
                     *list = changed;
                 }
             }
             Some(gst::PadProbeData::Event(event)) => {
                 let caps = match event.view() {
-                    gst::EventView::Caps(event) => rewritten_caps(event.caps()),
+                    gst::EventView::Caps(event) => rewritten_caps(event.caps(), codec),
                     _ => None,
                 };
                 if let Some(caps) = caps {
@@ -247,20 +285,23 @@ mod tests {
         assert_eq!(without_delimiter(&DELTA[2..]), &DELTA[2..]);
     }
 
-    /// Splits what the muxer wrote into (type, body) tags.
+    const FILE_HEADER_LEN: usize = 13;
+
+    /// Splits what the muxer wrote into (type, body) tags, and checks the length after each.
     fn tags(mut data: &[u8]) -> Vec<(u8, Vec<u8>)> {
         let mut found = Vec::new();
         while data.len() > TAG_HEADER_LEN {
             let size = u32::from_be_bytes([0, data[1], data[2], data[3]]) as usize;
             let end = TAG_HEADER_LEN + size;
             found.push((data[0], data[TAG_HEADER_LEN..end].to_vec()));
+            assert_eq!(data[end..end + 4], (end as u32).to_be_bytes());
             data = &data[end + 4..];
         }
         found
     }
 
-    #[test]
-    fn muxes_av1_as_enhanced_flv() {
+    /// Everything the muxer wrote after two units, from its buffers and from its caps.
+    fn mux_two(units: [&[u8]; 2], codec: VideoCodec, composition_ms: u64) -> (Vec<u8>, Vec<u8>) {
         gst::init().unwrap();
         let pipeline = gst::Pipeline::new();
         let source = gst_app::AppSrc::builder().format(gst::Format::Time).build();
@@ -274,18 +315,20 @@ mod tests {
             .unwrap();
         source.link_pads(Some("src"), &mux, Some("video")).unwrap();
         mux.link(&sink).unwrap();
-        announce_av1(&mux).unwrap();
+        announce(&mux, codec).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
 
-        let caps = muxer_caps(&gst::Buffer::from_slice(KEYFRAME)).unwrap();
-        for (index, unit) in [&KEYFRAME[..], &DELTA[..]].into_iter().enumerate() {
-            let mut buffer = muxer_buffer(&gst::Buffer::from_slice(unit.to_vec())).unwrap();
-            let writable = buffer.make_mut();
-            writable.set_pts(gst::ClockTime::from_mseconds(20 * index as u64));
-            writable.set_dts(gst::ClockTime::from_mseconds(20 * index as u64));
+        let caps = muxer_caps(&gst::Buffer::from_slice(units[0].to_vec()), codec).unwrap();
+        for (index, unit) in units.into_iter().enumerate() {
+            let mut timed = gst::Buffer::from_slice(unit.to_vec());
+            let writable = timed.make_mut();
+            let dts = 20 * index as u64;
+            writable.set_pts(gst::ClockTime::from_mseconds(dts + composition_ms));
+            writable.set_dts(gst::ClockTime::from_mseconds(dts));
             if index > 0 {
                 writable.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
+            let buffer = muxer_buffer(&timed, codec).unwrap();
             let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
             source.push_sample(&sample).unwrap();
         }
@@ -299,37 +342,66 @@ mod tests {
             opening = headers
                 .iter()
                 .flat_map(|h| {
-                    h.get::<gst::Buffer>()
-                        .unwrap()
-                        .map_readable()
-                        .unwrap()
-                        .to_vec()
+                    let header = h.get::<gst::Buffer>().unwrap();
+                    let bytes = header.map_readable().unwrap().to_vec();
+                    bytes
                 })
                 .collect();
         }
         pipeline.set_state(gst::State::Null).unwrap();
+        (stream, opening)
+    }
 
-        const FILE_HEADER_LEN: usize = 13;
-        let record = configuration_record(&KEYFRAME).unwrap();
-        let sequence_start = [&[0x90][..], FOURCC, &record].concat();
-        for (which, data) in [("buffers", &stream), ("caps", &opening)] {
+    fn check_opening(outputs: [&[u8]; 2], fourcc: FourCc, record: &[u8]) {
+        let sequence_start = [&[0x90][..], &fourcc, record].concat();
+        for data in outputs {
             let tags = tags(&data[FILE_HEADER_LEN..]);
-            let video: Vec<_> = tags.iter().filter(|(kind, _)| *kind == TAG_VIDEO).collect();
-            assert_eq!(video[0].1, sequence_start, "{which}");
+            let video = tags.iter().find(|(kind, _)| *kind == TAG_VIDEO).unwrap();
+            assert_eq!(video.1, sequence_start);
             let script = &tags.iter().find(|(kind, _)| *kind == TAG_SCRIPT).unwrap().1;
             let at = script
                 .windows(CODEC_PROPERTY.len())
                 .position(|w| w == CODEC_PROPERTY)
                 .unwrap();
             let codec = &script[at + CODEC_PROPERTY.len()..][..8];
-            assert_eq!(codec, 1_635_135_537f64.to_be_bytes());
+            assert_eq!(codec, f64::from(u32::from_be_bytes(fourcc)).to_be_bytes());
         }
-        let frames: Vec<_> = tags(&stream[FILE_HEADER_LEN..])
+    }
+
+    fn frames(stream: &[u8]) -> Vec<Vec<u8>> {
+        tags(&stream[FILE_HEADER_LEN..])
             .into_iter()
-            .filter(|(kind, body)| *kind == TAG_VIDEO && body[0] & 0x0f == 1)
+            .filter(|(kind, body)| *kind == TAG_VIDEO && body[0] & 0x0f == CODED_FRAMES)
             .map(|(_, body)| body)
-            .collect();
-        assert_eq!(frames[0], [&[0x91][..], FOURCC, &KEYFRAME[2..]].concat());
-        assert_eq!(frames[1], [&[0xa1][..], FOURCC, &DELTA[2..]].concat());
+            .collect()
+    }
+
+    #[test]
+    fn muxes_av1_as_enhanced_flv() {
+        let (stream, opening) = mux_two([&KEYFRAME, &DELTA], VideoCodec::Av1, 0);
+        let record = configuration_record(&KEYFRAME).unwrap();
+        check_opening([&stream, &opening], AV1, &record);
+        let frames = frames(&stream);
+        assert_eq!(frames[0], [&[0x91][..], &AV1, &KEYFRAME[2..]].concat());
+        assert_eq!(frames[1], [&[0xa1][..], &AV1, &DELTA[2..]].concat());
+    }
+
+    #[test]
+    fn muxes_h265_with_its_composition_time() {
+        let keyframe = hevc_flv::tests::keyframe();
+        let delta = [0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x80];
+        let (stream, opening) = mux_two([&keyframe, &delta], VideoCodec::H265, 33);
+        let record = hevc_flv::configuration_record(&keyframe).unwrap();
+        check_opening([&stream, &opening], HEVC, &record);
+        let frames = frames(&stream);
+        let picture = hevc_flv::with_lengths(&keyframe);
+        assert_eq!(
+            frames[0],
+            [&[0x91][..], &HEVC, &[0, 0, 33], &picture].concat()
+        );
+        assert_eq!(
+            frames[1],
+            [&[0xa1][..], &HEVC, &[0, 0, 33, 0, 0, 0, 4], &delta[4..]].concat()
+        );
     }
 }

@@ -139,6 +139,9 @@ def stall_sound_track(data: bytes, index: int, every_s: float, stall_s: float) -
     return b"".join([*out, *held])
 
 
+REORDERED_PICTURES: Final[int] = 4
+
+
 @dataclass(frozen=True)
 class TimelineReport:
     packets: int
@@ -147,13 +150,19 @@ class TimelineReport:
     non_monotonic_dts: int
 
 
-def analyze_timeline(path: Path, selector: str) -> TimelineReport:
-    """DTS (not PTS) must increase strictly: PTS legitimately reorders with B-frames."""
+def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:
+    """DTS (not PTS) must increase strictly: PTS legitimately reorders with B-frames.
+
+    When the recorder made up the DTS, the pictures count in the order they are shown.
+    """
     command = ["ffprobe", "-v", "error", "-select_streams", selector, "-show_entries",
                "packet=pts_time,dts_time", "-of", "json", str(path)]
     output = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True).stdout
     packets = json.loads(output)["packets"]
     times = [float(p.get("dts_time", p.get("pts_time"))) for p in packets if "pts_time" in p]
+    if is_dts_recomputed:
+        # The recording may end between a picture and the B-frames shown before it.
+        times = sorted(float(p["pts_time"]) for p in packets if "pts_time" in p)[:-REORDERED_PICTURES]
     wrap = PTS_CYCLE / 90_000
     deltas = []
     for previous, current in zip(times, times[1:]):

@@ -12,6 +12,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - `input_sync` in the state, the log, and Prometheus: distance between sound and picture, unevenness of the input, and frames skipped or repeated, with `attention` and `alert` levels ([meaning](docs/api.md#sound-and-picture)).
 - **Output buffer**, off by default: every frame leaves at a fixed time, so a late input or a slow encoder no longer shows as a peak of latency. It can change on air, and the state shows how much of it is in use ([details](docs/configuration.md#output_buffer)).
 - `input.reserve_ms`: how late a frame may arrive.
+- **H.265 over Enhanced RTMP**: `codec: h265` with `protocol: ertmp`, B-frames included. Before, H.265 went out over SRT only.
 - **AV1 output** on NVENC over Enhanced RTMP: `codec: av1` with `protocol: ertmp`. Destinations of one program may mix H.264, H.265, and AV1. Tested with MediaMTX, not with a platform yet ([which codec goes where](docs/outputs-srt-rtmp.md#which-codec-goes-where)).
 
 ## [0.2.0] - 2026-12-25 (pre-release)

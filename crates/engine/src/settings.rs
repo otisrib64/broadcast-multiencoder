@@ -184,16 +184,9 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
     }
     for dest in &cfg.destinations {
         let codec = cfg.video_profiles.get(&dest.video_profile).map(|p| p.codec);
-        match (dest.protocol, codec) {
-            // The mapping of AV1 to MPEG-TS is still a draft.
-            (DestinationProtocol::Srt, Some(VideoCodec::Av1)) => {
-                return unsupported("destinations.video_profile", "AV1 over SRT");
-            }
-            // GStreamer 1.28.2 writes an H.265 header that servers refuse.
-            (DestinationProtocol::Ertmp, Some(VideoCodec::H265)) => {
-                return unsupported("destinations.video_profile", "H.265 over RTMP");
-            }
-            _ => {}
+        // The mapping of AV1 to MPEG-TS is still a draft.
+        if dest.protocol == DestinationProtocol::Srt && codec == Some(VideoCodec::Av1) {
+            return unsupported("destinations.video_profile", "AV1 over SRT");
         }
     }
     Ok(())
@@ -243,7 +236,7 @@ mod tests {
     fn accepts_a_codec_only_where_it_can_be_sent() {
         let cases = [
             ("ertmp", "h264", "nvenc", true),
-            ("ertmp", "h265", "nvenc", false),
+            ("ertmp", "h265", "nvenc", true),
             ("ertmp", "av1", "nvenc", true),
             ("srt", "h265", "nvenc", true),
             ("srt", "av1", "nvenc", false),
