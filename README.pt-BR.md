@@ -27,7 +27,7 @@ A transmissão ao vivo já não cabe em uma imagem e um par estéreo. O mesmo pr
 
 Para esse trabalho, OBS, vMix e outros softwares deixam muito a desejar. Eles são bons para produzir o programa, mas são aplicativos de desktop, feitos para alguém na frente da tela. Falta a peça que vem depois deles: um servidor que recebe o programa pronto, codifica, entrega em todos os lugares e segue funcionando quando algo falha.
 
-Os encoders profissionais em hardware, como Blackmagic Web Presenter, AJA HELO, Haivision Makito e Kiloview, ocupam esse lugar. Mas costumam ser caros, fora da realidade de muitas produções, limitados em protocolos e em quantos destinos alimentam, e às vezes defasados.
+Os encoders profissionais em hardware, como Blackmagic Web Presenter, AJA BRIDGE LIVE, Haivision Makito e Kiloview, ocupam esse lugar. Mas costumam ser caros, fora da realidade de muitas produções, limitados em protocolos e em quantos destinos alimentam, e às vezes defasados.
 
 Este projeto tenta pegar o melhor dos dois mundos: a liberdade do software e a confiabilidade de um equipamento dedicado. Ele nunca será tão estável quanto um encoder em hardware baseado em FPGA. Mas pode tentar chegar perto, por um preço bem mais baixo. E, se o preço for baixo o bastante, dá para ter o melhor backup que existe: **sempre duas unidades**.
 

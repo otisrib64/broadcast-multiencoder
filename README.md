@@ -27,7 +27,7 @@ Live production has outgrown one picture and one stereo pair. The same show leav
 
 For that job, OBS, vMix, and similar software leave a lot to be desired. They are good at producing the show, but they are desktop programs, made for a person in front of a screen. What is missing is the piece that comes after them: a server that takes the finished program, encodes it, delivers it everywhere, and keeps going when something fails.
 
-Professional hardware encoders, such as the Blackmagic Web Presenter, AJA HELO, Haivision Makito, and Kiloview, do fill that place. But they are often expensive, out of reach for many productions, limited in protocols and in how many destinations they feed, and sometimes behind the times.
+Professional hardware encoders, such as the Blackmagic Web Presenter, AJA BRIDGE LIVE, Haivision Makito, and Kiloview, do fill that place. But they are often expensive, out of reach for many productions, limited in protocols and in how many destinations they feed, and sometimes behind the times.
 
 This project tries to take the best of both worlds: the freedom of software and the reliability of a dedicated box. It will never be as stable as an FPGA-based hardware encoder. It can try to get close, at a much lower price. And if the price is low enough, you can afford the best backup there is: **always having two**.
 
