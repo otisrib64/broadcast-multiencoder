@@ -59,13 +59,14 @@ fn frame_ns(rate: FrameRate) -> i64 {
 }
 
 /// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
-fn readiness_ms(reserve_ms: u32, profiles: &[&VideoProfile]) -> u32 {
-    /// One block to mix, and the priming that the retimer takes off the timestamps.
-    const AUDIO_MS: u32 = 2 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
+fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
+    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
+    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
     let video_ms = |profile: &&VideoProfile| {
         // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
-        let frames = 1 + 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
-        (frames * frame_ns(profile.fps)).div_euclid(1_000_000) as u32 + 1
+        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
+        let held_ns = frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
+        held_ns.div_euclid(1_000_000) as u32 + 1
     };
     reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
 }
@@ -120,7 +121,11 @@ impl Engine {
             clock: clock.clone(),
             delays: cfg.delays,
             buffer: cfg.output_buffer,
-            readiness_ms: readiness_ms(cfg.input.reserve_ms, &raw_profiles),
+            readiness_ms: readiness_ms(
+                cfg.input.reserve_ms,
+                cfg.program_frame_rate(),
+                &raw_profiles,
+            ),
             meter: output_meter.clone(),
             consumers: destinations
                 .iter()
@@ -277,14 +282,17 @@ impl Engine {
             EngineCommand::SetContingency { mode } => lock(&self.contingency).set_mode(mode),
             EngineCommand::SetDelays { delays } => {
                 validate_delays(delays)?;
+                let fanout = lock(&self.fanout);
                 *lock(&self.delays) = delays;
-                let _ = lock(&self.fanout).send(FanoutInput::SetDelays(delays));
+                let _ = fanout.send(FanoutInput::SetDelays(delays));
             }
             EngineCommand::SetOutputBuffer { output_buffer } => {
                 output_buffer.validate()?;
-                // Here and not in the fan-out, so that the answer already shows it.
+                let fanout = lock(&self.fanout);
+                // Shown here and not in the fan-out, so that the answer already has it, and under
+                // the lock, so that two commands at once end with the same setting on both sides.
                 self.output_meter.show(output_buffer);
-                let _ = lock(&self.fanout).send(FanoutInput::SetOutputBuffer(output_buffer));
+                let _ = fanout.send(FanoutInput::SetOutputBuffer(output_buffer));
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
@@ -423,18 +431,15 @@ mod tests {
         let cfg = ProgramConfig::from_yaml_str(yaml).expect("valid example");
         let mut profile = cfg.video_profiles.values().next().expect("profile").clone();
         let cases = [
-            (FrameRate::new(60_000, 1001), 0, 0, 193),
-            (FrameRate::new(25, 1), 0, 0, 193),
+            (FrameRate::new(60_000, 1001), 0, 0, 215),
+            (FrameRate::new(25, 1), 0, 0, 215),
             (FrameRate::new(60_000, 1001), 2, 0, 234),
-            (FrameRate::new(25, 1), 2, 10, 751),
+            (FrameRate::new(25, 1), 2, 10, 727),
         ];
         for (fps, bframes, lookahead, expected) in cases {
             (profile.fps, profile.bframes, profile.lookahead) = (fps, bframes, lookahead);
-            assert_eq!(
-                readiness_ms(150, &[&profile]),
-                expected,
-                "{fps:?} {bframes}"
-            );
+            let actual = readiness_ms(150, FrameRate::new(60_000, 1001), &[&profile]);
+            assert_eq!(actual, expected, "{fps:?} {bframes}");
         }
     }
 }

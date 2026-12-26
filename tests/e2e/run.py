@@ -411,9 +411,16 @@ def output_buffer(rig: Rig, report: Report) -> None:
     too_short = {"command": "set_output_buffer", "output_buffer": {"enabled": True, "ms": 10}}
     code, body = rig.request("POST", "/v1/command", too_short)
     report.check("API refuses a buffer that is too short", code == 422, body)
+    # With no input every unit comes at the last moment, which is what the hold is made for.
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(7)  # The engine does not measure its first 5 s.
+    on_slate = rig.status()["output_buffer"]
+    report.check("on the slate: every unit left on time",
+                 on_slate["lowest_margin_ms"] is not None and on_slate["late_units_total"] == 0, on_slate)
+    rig.command("set_output_buffer", output_buffer={"enabled": False})
     rig.start_sender(30)
     rig.wait_live()
-    time.sleep(5)  # The engine does not measure its first 5 s.
+    time.sleep(2)
     before = rig.status()["output_buffer"]
     report.check("off by default, but measured", not before["enabled"] and before["swing_ms"] > 0, before)
     rig.command("set_output_buffer", output_buffer={"enabled": True})
@@ -426,7 +433,7 @@ def output_buffer(rig: Rig, report: Report) -> None:
         report.check(f"{name}: no reconnection", rig.destination(name)["failures_total"] == 0)
     finish(report, rig)
     live_at, live_end = live_spans(report, "SRT", capture)[0]
-    windows = {"on": (live_at + 7, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
+    windows = {"on": (live_at + 4, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
     for name, received in (("SRT", capture), ("RTMP", rig.rtmp_recordings()[0])):
         for selector in ("v:0", "a:0"):
             line = analyze_timeline(received, selector)

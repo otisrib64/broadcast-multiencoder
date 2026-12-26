@@ -35,7 +35,8 @@ const OUTPUT_BUFFER_MS: std::ops::RangeInclusive<u32> = 20..=2_000;
 #[serde(deny_unknown_fields)]
 pub struct OutputBufferConfig {
     pub enabled: bool,
-    /// How long the encoder may hang. What the input and the encoder need anyway is added to it.
+    /// For the encoding time and for moments when the encoder hangs. The input reserve and the
+    /// frames that the encoder reorders are added to it.
     #[serde(default = "default_output_buffer_ms")]
     pub ms: u32,
 }
