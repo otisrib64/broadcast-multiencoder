@@ -1,6 +1,6 @@
 > [English](README.md) | **Português**
 
-<img src="docs/images/cover.pt-BR.svg" width="100%" alt="broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer, feito com IA.">
+<img src="docs/images/cover.pt-BR.svg" width="100%" alt="broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer.">
 
 [![CI](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml/badge.svg)](https://github.com/otisrib64/broadcast-multiencoder/actions/workflows/ci.yml)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--or--later-blue)](LICENSE)
@@ -27,17 +27,7 @@ A transmissão ao vivo já não cabe em uma imagem e um par estéreo. O mesmo pr
 
 Para esse trabalho, OBS, vMix e outros softwares deixam muito a desejar. Eles são bons para produzir o programa, mas são aplicativos de desktop, feitos para alguém na frente da tela. Falta a peça que vem depois deles: um servidor que recebe o programa pronto, codifica, entrega em todos os lugares e segue funcionando quando algo falha.
 
-É isso que estamos construindo, aberto a todos.
-
-## Feito com IA, às claras
-
-A necessidade veio de quem trabalha com transmissão ao vivo. O código foi escrito com IA. Dizemos isso logo de cara, porque você merece saber o que está lendo.
-
-A IA trouxe o projeto até aqui: um engine que roda, é quebrado de propósito e se recupera. Levá-lo ao ar pede gente que já fez isso antes. E você não precisa acreditar na nossa palavra: os [testes](tests), as [medições](docs/measurements.md) e as [limitações](docs/roadmap.md) estão todos aqui.
-
-**Se você é um desenvolvedor experiente, é aqui que você faz a diferença.** Revise o código, questione as decisões, quebre e nos ajude a melhorar. Se você trabalha com transmissão ao vivo ou tem equipamento para testar, precisamos de você do mesmo jeito.
-
-Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para **[otisrib64@gmail.com](mailto:otisrib64@gmail.com)**, em português ou inglês.
+É isso que estamos construindo, aberto a todos, e só chegamos lá com a comunidade. Se você conhece GStreamer ou Rust, trabalha com transmissão ao vivo ou tem equipamento para testar, [venha ajudar](#como-ajudar).
 
 ## Aonde queremos chegar
 
@@ -53,7 +43,7 @@ São metas grandes, de propósito. Nada da coluna da direita existe ainda, e nad
 | **Operação** | API HTTP e métricas | Um dashboard organizado, com preview, medidores de áudio e alarmes de todos os programas |
 | **Imagem** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2 e 1080i nativo |
 
-Uma dessas é a sua especialidade? [Venha ajudar](#como-ajudar). O que vem primeiro está nos [próximos passos](docs/roadmap.md).
+O que vem primeiro está nos [próximos passos](docs/roadmap.md).
 
 ## Teste em casa
 
@@ -188,6 +178,10 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x26
 ## Como ajudar
 
 O que mais ajuda é um relato de equipamento que não temos: outras placas NVIDIA, encoders e receptores SRT de verdade, redes ruins. Para isso você não precisa programar, e pode escrever em português. [Como contribuir](CONTRIBUTING.md) · [Relatar uma vulnerabilidade](SECURITY.md)
+
+Desenvolvedores experientes são muito bem-vindos: revisem o código, questionem as decisões, quebrem. O projeto foi desenvolvido com a ajuda de IA, então um olhar humano atento vale muito aqui. Os [testes](tests) e as [medições](docs/measurements.md) estão abertos para vocês conferirem.
+
+Abra uma [issue](https://github.com/otisrib64/broadcast-multiencoder/issues) ou escreva para [otisrib64@gmail.com](mailto:otisrib64@gmail.com), em português ou inglês.
 
 ## Licença
 
