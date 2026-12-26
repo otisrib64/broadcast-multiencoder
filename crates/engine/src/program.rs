@@ -110,6 +110,9 @@ impl ProgramFeed {
         for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
             push_silence(silent, &bus_block);
         }
+        if attendance.is_unconfirmed {
+            return;
+        }
         let mut buffer = f32_buffer(&bus_block.samples);
         if let Some(writable) = buffer
             .get_mut()
