@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audio_mapping::{AudioMappingStatus, AudioMappingUpdate};
-use crate::delay::DelayConfig;
+use crate::delay::{DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 
 /// Canonical internal audio sample rate across all buses (Hz).
@@ -125,9 +125,53 @@ pub struct LivenessMetrics {
     pub contingency_slate_active: bool,
     pub ingest_sessions_total: u64,
     pub ingest_frames_dropped_total: u64,
+    /// Blocks of sound that arrived too late and were heard as silence.
+    pub ingest_audio_late_total: u64,
     pub audio_clipped_samples_total: u64,
     pub process_open_fds: u64,
     pub process_rss_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncLevel {
+    #[default]
+    Steady,
+    Attention,
+    Alert,
+}
+
+/// How well the input keeps time. It cannot see an error that was already in the signal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InputSyncStatus {
+    pub level: SyncLevel,
+    /// Added by the engine between sound and picture, without the configured delays. Positive: sound late.
+    pub av_offset_ms: f64,
+    /// Difference between the earliest and the latest arrival of the last second.
+    pub jitter_ms: f64,
+    /// Timing corrections too large to spread over time.
+    pub clock_jumps_total: u64,
+    pub frames_skipped_total: u64,
+    pub frames_repeated_total: u64,
+}
+
+/// The output buffer, and how evenly the encoder delivers. The swing is measured even while it is off.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutputBufferStatus {
+    pub enabled: bool,
+    pub ms: u32,
+    /// How long pictures wait in the buffer right now, without the configured delay. The latency
+    /// grows by a little less: without the buffer they wait for their sound in the multiplexer.
+    pub holding_ms: f64,
+    /// Shortest wait since the buffer was set; negative: something left late.
+    pub lowest_margin_ms: Option<f64>,
+    /// Units that left late because the buffer was too short.
+    pub late_units_total: u64,
+    /// How uneven the encoder delivered in the last minute: slowest minus fastest unit of the
+    /// worst stream, before the buffer.
+    pub swing_ms: f64,
+    /// Highest swing since the start or since the buffer or the delays were set.
+    pub highest_swing_ms: f64,
 }
 
 /// Cumulative destination snapshot; counters never reset on reconnect.
@@ -147,9 +191,11 @@ pub struct EngineStatus {
     pub program_id: String,
     pub uptime_ms: u64,
     pub delays: DelayConfig,
+    pub output_buffer: OutputBufferStatus,
     pub contingency_mode: ContingencyMode,
     pub ingest_health: IngestHealth,
     pub liveness: LivenessMetrics,
+    pub input_sync: InputSyncStatus,
     pub destinations: Vec<DestinationStatus>,
     pub audio_mapping: AudioMappingStatus,
 }
@@ -167,6 +213,9 @@ pub enum EngineCommand {
     },
     SetDelays {
         delays: DelayConfig,
+    },
+    SetOutputBuffer {
+        output_buffer: OutputBufferConfig,
     },
     SetGain {
         update: AudioGainMatrix,

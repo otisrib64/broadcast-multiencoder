@@ -29,7 +29,7 @@ ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme
 
 sys.path.insert(0, str(ROOT / "tests" / "media"))
 from channels import create_channel  # noqa: E402
-from transport import PTS_CYCLE, shift_timestamps  # noqa: E402
+from transport import PTS_CYCLE, shift_timestamps, stall_sound_track  # noqa: E402
 
 
 # The 33-bit MPEG clock wraps every 26.5 h; this feed wraps 6 s after it starts.
@@ -123,6 +123,17 @@ def rollover_feed() -> Path:
             capture_output=True, text=True, check=True, timeout=60).stdout)["packets"] if "pts_time" in p)
         partial = path.with_suffix(".partial")
         partial.write_bytes(shift_timestamps(source.read_bytes(), PTS_CYCLE - round((first + ROLLOVER_AFTER_S) * 90_000)))
+        partial.rename(path)
+    return path
+
+
+def stalled_track_feed() -> Path:
+    source = feed(interlaced=False)
+    path = source.with_name(f"{source.stem}-stalled-track.ts")
+    if not path.exists():
+        partial = path.with_suffix(".partial")
+        # The sound is sent 125 ms ahead of its time: a shorter stall would not be heard.
+        partial.write_bytes(stall_sound_track(source.read_bytes(), index=3, every_s=1.25, stall_s=0.25))
         partial.rename(path)
     return path
 
@@ -251,6 +262,16 @@ class Rig:
         ])
         return path
 
+    def start_pace_receiver(self) -> None:
+        uri = f"srt://127.0.0.1:{self.srt_port}?mode=listener&passphrase={PASSPHRASE}"
+        self._spawn("pace_receiver", [sys.executable, "tests/e2e/pace.py", uri])
+
+    def output_pictures(self) -> list[tuple[float, float]]:
+        """(arrival, PTS) of every picture the pace receiver got, in ms."""
+        lines = (self.dir / "pace_receiver.log").read_text().splitlines()
+        pairs = [line.split() for line in lines[:-1]]
+        return [(float(pair[0]), float(pair[1])) for pair in pairs if len(pair) == 2]
+
     def start_rtmp_server(self) -> None:
         config = self.dir / "mediamtx.yml"
         config.write_text(f"""
@@ -292,6 +313,17 @@ paths:
         destination = f"srt://127.0.0.1:{self.sender_port}?mode=caller&passphrase={PASSPHRASE}"
         self._spawn("sender", [
             sys.executable, "tests/e2e/growing_sender.py", destination, str(PROGRESSIVE_HEIGHT), str(seconds)])
+
+    def engine_process(self) -> int:
+        """The engine itself: what was started may be `docker run`."""
+        for folder in Path("/proc").glob("[0-9]*"):
+            try:
+                command = (folder / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if command[0].endswith(b"bme-engine") and str(self.config).encode() in command:
+                return int(folder.name)
+        raise CheckFailed("no engine process")
 
     def signal(self, name: str, signum: int) -> None:
         self.processes[name].send_signal(signum)

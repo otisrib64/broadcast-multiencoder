@@ -22,6 +22,10 @@ srt://192.0.2.10:9001?mode=caller&latency=200000&passphrase=your-passphrase
 
 Set OBS to 1920×1080, 59.94 fps, 48 kHz audio, and a 2 s keyframe interval. In the program file: `format: 1080p5994`. [OBS guide](https://obsproject.com/kb/srt-protocol-streaming-guide)
 
+### FFmpeg
+
+FFmpeg does not keep an even pace when it reads a file: it strays by up to 0.5 s from its own clock. The engine keeps sound and picture together (at most 10 ms apart in our test), but skips a frame every few seconds. For a test, that is fine. For anything on air, use an encoder with a steady clock.
+
 ### vMix
 
 In the SRT settings of an output: type **Caller**, hostname `192.0.2.10`, port `9001`, latency `200`, and the passphrase. The hostname goes alone, without `srt://`. [vMix manual](https://www.vmix.com/help30/SRTStreaming.html)

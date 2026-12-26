@@ -8,7 +8,7 @@ use bme_core::FrameRate;
 
 pub const NS_PER_MS: i64 = 1_000_000;
 /// Added to every timestamp so B-frame DTS and AAC priming never go negative.
-const TIMELINE_ORIGIN_NS: i64 = 1_000 * NS_PER_MS;
+pub const TIMELINE_ORIGIN_NS: i64 = 1_000 * NS_PER_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
@@ -28,8 +28,10 @@ impl Stamp {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Retimed {
     Emit(Stamp),
-    /// The unit cannot be sent without breaking DTS order or decodability.
-    Drop,
+    /// The timeline has not passed what was already sent.
+    TooEarly,
+    /// Not decodable without a keyframe.
+    NeedsKeyframe,
 }
 
 pub struct Retimer {
@@ -61,16 +63,8 @@ impl Retimer {
         }
     }
 
-    pub fn delay_ns(&self) -> i64 {
-        self.delay_ns
-    }
-
     pub fn set_delay_ms(&mut self, delay_ms: u32) {
         self.delay_ns = i64::from(delay_ms) * NS_PER_MS;
-    }
-
-    pub fn is_awaiting_keyframe(&self) -> bool {
-        self.awaiting_keyframe
     }
 
     /// A longer delay leaves a forward gap. A shorter one drops units until the
@@ -79,10 +73,10 @@ impl Retimer {
         let out = stamp.shifted(TIMELINE_ORIGIN_NS + self.correction_ns + self.delay_ns);
         if self.last_dts.is_some_and(|last| out.dts <= last) {
             self.awaiting_keyframe = self.needs_keyframe_to_resume;
-            return Retimed::Drop;
+            return Retimed::TooEarly;
         }
         if self.awaiting_keyframe && !is_keyframe {
-            return Retimed::Drop;
+            return Retimed::NeedsKeyframe;
         }
         self.awaiting_keyframe = false;
         self.last_dts = Some(out.dts);
@@ -93,6 +87,15 @@ impl Retimer {
 /// Phase deviation tolerated before a frame is reassigned to another slot. Above
 /// 0.5 so that timestamp jitter at a slot boundary never causes repeat/drop judder.
 const FRAME_LOCK_HYSTERESIS: f64 = 0.75;
+
+/// A frame on the program's grid.
+pub struct LockedFrame {
+    pub at_ns: i64,
+    /// Presentation minus timestamp: positive when this frame shows late.
+    pub shift_ns: i64,
+    /// One slot stayed empty, so the previous frame was shown twice.
+    pub follows_repeat: bool,
+}
 
 /// Frame synchronizer: locks input frames onto the program's nominal frame grid.
 ///
@@ -120,7 +123,7 @@ impl FrameLock {
     }
 
     /// Presentation time for a frame, or `None` if its slot is already taken.
-    pub fn lock(&mut self, running_time_ns: i64) -> Option<i64> {
+    pub fn lock(&mut self, running_time_ns: i64) -> Option<LockedFrame> {
         let ideal = running_time_ns as f64 / self.period_ns();
         let continued = self.last.map(|(slot, at)| {
             slot + ((running_time_ns - at) as f64 / self.period_ns()).round() as i64
@@ -128,11 +131,16 @@ impl FrameLock {
         let slot = continued
             .filter(|&slot| (ideal - slot as f64).abs() <= FRAME_LOCK_HYSTERESIS)
             .unwrap_or_else(|| ideal.round() as i64);
-        if self.last.is_some_and(|(last, _)| slot <= last) {
+        let previous = self.last.map(|(last, _)| last);
+        if previous.is_some_and(|last| slot <= last) {
             return None;
         }
         self.last = Some((slot, running_time_ns));
-        Some(self.slot_time_ns(slot))
+        Some(LockedFrame {
+            at_ns: self.slot_time_ns(slot),
+            shift_ns: ((slot as f64 - ideal) * self.period_ns()).round() as i64,
+            follows_repeat: previous.is_some_and(|last| slot == last + 2),
+        })
     }
 }
 
@@ -191,7 +199,7 @@ mod tests {
                 };
                 match r.retime(stamp, key) {
                     Retimed::Emit(out) => Some((out.dts, key)),
-                    Retimed::Drop => None,
+                    Retimed::TooEarly | Retimed::NeedsKeyframe => None,
                 }
             })
             .collect()
@@ -257,7 +265,7 @@ mod tests {
                 let jitter = if n % 2 == 0 { jitter_ns } else { -jitter_ns };
                 lock.lock(ideal as i64 + jitter)
             })
-            .map(|at| (at as f64 / period).floor() as i64)
+            .map(|frame| (frame.at_ns as f64 / period).floor() as i64)
             .collect()
     }
 
@@ -292,7 +300,8 @@ mod tests {
         for start in [0.0, 1_000.3, 5_000.8] {
             for n in 0..50 {
                 let at = ((start + n as f64) * period) as i64;
-                let shown = lock.lock(at).expect("slot is free") as f64 - period / 2.0;
+                let shown = lock.lock(at).expect("slot is free");
+                let shown = shown.at_ns as f64 - period / 2.0;
                 assert!((shown - at as f64).abs() <= period * FRAME_LOCK_HYSTERESIS + 2.0);
             }
         }

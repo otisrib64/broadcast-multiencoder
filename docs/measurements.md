@@ -60,6 +60,27 @@ The soak ran the engine code of 0.2.0, built before the version number changed.
   <img src="images/soak-sync-light.svg" alt="A/V sync of four engines over 27 hours: every measurement stays between -17.3 and +8.1 ms">
 </picture>
 
+## One hour of everything at once
+
+RTX 4070 Ti, 26 December 2026, with the [output buffer](configuration.md#output_buffer) code. Five programs sent SRT and RTMP to a receiver in another container, two latency probes ran the whole hour, and one more slot ran tests in sequence: 8 to 12 encoder sessions, 11 most of the time.
+
+| Total latency, 1199 marks each | Buffer off | Buffer on (50 ms) |
+|---|---|---|
+| Picture, median (lowest to highest) | 500 ms (441 to 525) | 764 ms (741 to 782) |
+| Sound, median (lowest to highest) | 484 ms (413 to 510) | 758 ms (729 to 770) |
+| Pace of the output, sender hangs for 150 ms | 165 to 181 ms uneven | 21 to 22 ms uneven |
+| Pace, one audio track hangs for 250 ms | 253 to 254 ms uneven | 21 to 22 ms uneven |
+| Pace, encoder thread hangs for 150 ms | 158 to 165 ms uneven | 22 ms uneven |
+
+- No input frame dropped, no late sound, and no late unit in the five programs and the two probes. All 546 one-minute recordings passed.
+- The deliberately uneven sender made the frame lock skip 35 frames and repeat 4, all in its first 4 minutes.
+- Sender lost six times: back in 1.2 to 1.3 s. Receiver lost six times: the output was already back at the first check.
+- 34 combinations of picture, format, channels, delays, codecs, B-frames, and buffer, twice: no failure. 17 scenarios, twice: no failure.
+- Encoder use 70% (median) and 96% (highest). Memory of the programs did not grow, except about 20 MB in the one that lost its sender.
+- With `transport_bitrate_kbps`, the PCR ran up to 1056 ms ahead after a cut from a still to a busy picture. Without it, never.
+
+One hour does not show slow leaks, and the receiver was software.
+
 ## Memory after reconnections
 
 An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.

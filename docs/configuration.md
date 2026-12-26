@@ -27,6 +27,7 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | `url_env` | variable name | `srt://` address, for `caller` |
 | `passphrase_env` | variable name | SRT encryption, 10 to 79 characters. Without it, anyone who reaches the port can feed the program |
 | `latency_ms` | default 200, up to 10000 | SRT window: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
+| `reserve_ms` | default 150, 100 to 1000 | How late a frame may arrive and still go on air. It costs latency only while part of the input is missing, or with the [output buffer](#output_buffer) on. Raise it for an unsteady sender |
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
@@ -39,6 +40,19 @@ Optional names, by channel number: `5: "Commentary PT"`. A program has up to 64 
 ## `delays`
 
 `video_ms` and `audio_ms`, each from 0 to 10000. They can change on air through the [API](api.md).
+
+## `output_buffer`
+
+Off by default. The encoder normally sends each frame as soon as it is ready, so a late input or a slow moment of the encoder reaches the receiver as a peak of latency. With the buffer on, every frame leaves at a **fixed time** after its timestamp: more latency, always the same.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `enabled` | `true`, `false` | |
+| `ms` | default 50, 20 to 2000 | Room for the encoding time and for moments when the encoder hangs. The input reserve, B-frames, and `lookahead` are added by themselves, so a sender that hangs for less than `input.reserve_ms` is covered too |
+
+A sender that hung for 150 ms made the pace of the output vary by about 195 ms without the buffer and 21 ms with it, on an RTX 4070 Ti. The price is about 0.26 s more latency with the default values; a shorter `reserve_ms` lowers it and protects less. It can change on air through the [API](api.md#output-buffer), which also shows how much of it is in use. Turning it on or off interrupts sound and picture for about 0.3 s.
+
+It does not cover the network after the encoder: that is the job of the SRT window.
 
 ## `contingency`
 
