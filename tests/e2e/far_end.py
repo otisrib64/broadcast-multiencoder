@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The other end of the network: sends to four engines on another machine and checks what comes back.
+"""The other end of the network: sends to five engines on another machine and checks what comes back.
 
 Usage, first on the machine with the GPU, then on this one:
   far_end.py write --far THIS_HOST --out DIR     (one directory per engine: program.yaml and env; and secrets.json)
@@ -7,7 +7,9 @@ Usage, first on the machine with the GPU, then on this one:
 
 Every `write` makes new secrets. Copy secrets.json to this machine: both ends listen on the network.
 
-Every minute of each output is checked for gaps, codec, raster, sync, and the place of each channel.
+Every minute of each output is checked for gaps, codec, and raster; every second one also for sync and
+the place of each channel. Meanwhile program 1 loses its sender or its receiver every ten minutes, and
+program 5 gets an uneven sender. The others must not notice.
 DIR gets events.jsonl, samples.jsonl, summary.json (rewritten as it goes), and any bad minute.
 """
 from __future__ import annotations
@@ -29,10 +31,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Final
 
-from combinations import (FORMATS, SAMPLE_RATE, Case, case_yaml, check_channels, check_delay, check_picture, picture_filter,
-                          picture_input)
+import numpy as np
+
+from combinations import (FORMATS, SAMPLE_RATE, SHUFFLED, SHUFFLED_STEREO, Case, case_yaml, check_channels, check_delay, check_picture,
+                          decode_channels, picture_filter, picture_input)
 from rig import CheckFailed, expected_mix, expected_positions
-from run import Report
+from run import Report, measure_offsets, position_mapping
 from transport import analyze_transport
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "media"))
@@ -40,10 +44,19 @@ from channels import CHANNEL_FREQUENCIES_HZ, TONE_VOLUME_LINEAR  # noqa: E402
 
 PROGRAMS: Final[tuple[Case, ...]] = (
     Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native"),
-    Case("match", "1080i5994", 16, "straight", (0, 200), ("h265", "av1"), 2, "native"),
+    Case("match", "1080i5994", 16, "shuffled", (0, 200), ("h265", "av1"), 2, "native"),
     Case("bunny", "1080i50", 16, "straight", (300, 0), ("h264", "av1"), 0, "to720"),
-    Case("match", "720p5994", 8, "straight", (1000, 1200), ("h265", "h264"), 2, "native"),
+    Case("match", "720p5994", 8, "shuffled", (1000, 1200), ("h265", "h264"), 2, "native"),
+    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native"),
 )
+FAULTY: Final[str] = "program1"
+UNEVEN: Final[str] = "program5"
+FAULT_EVERY_S: Final[float] = 600
+RECOVERY_S: Final[float] = 30
+DEEP_EVERY: Final[int] = 2
+# Worth keeping the recording, although it is within the tolerance.
+UNSTEADY_MS: Final[float] = 5
+MAX_MEMORY_GROWTH_BYTES: Final[int] = 80_000_000
 FIRST_PORT: Final[int] = 24000
 RTMP_PORT: Final[int] = 1935
 SEGMENT_S: Final[float] = 60
@@ -133,7 +146,7 @@ def signal_command(case: Case, sources: Path) -> list[str]:
     period = every / pictures
     beep = f"0.1*sin(2*PI*3000*t)*lt(mod(t+0.000001,{period.numerator}/{period.denominator}),0.04)"
     tones = [f"{TONE_VOLUME_LINEAR}*sin(2*PI*{hz}*t)" for hz in CHANNEL_FREQUENCIES_HZ[:case.channels]]
-    tones[0] += f"+{beep}"
+    tones = [f"{tone}+{beep}" for tone in tones]
     pairs = [f"aevalsrc=exprs='{tones[n]}|{tones[n + 1]}':c=stereo:s={SAMPLE_RATE}[a{n // 2}]" for n in range(0, case.channels, 2)]
     scan = ["-flags", "+ildct+ilme", "-x264-params", "tff=1"] if case.interlaced else []
     color = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709"
@@ -150,14 +163,13 @@ def pace_command(uri: str, passphrase: str) -> list[str]:
             "srtsink", f"uri={uri}", f"passphrase={passphrase}", "latency=200", "sync=true"]
 
 
-def decoded_window(path: Path, is_interlaced: bool) -> Path:
+def decoded_window(path: Path) -> Path:
     """Eight seconds to look at closely. Copying packets instead would move the sound of an MP4 by up to one AAC frame."""
     window = path.with_name(f"{path.stem}_window.nut")
-    interlacing = ["-flags", "+ildct+ilme", "-x264-params", "tff=1"] if is_interlaced else []
     # Low priority: the checks may lag, the senders on the same machine may not.
     subprocess.run(["nice", "-n", "15", "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(path), "-ss", "20", "-t", "8",
                     "-map", "0", "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-c:v", "libx264", "-threads", "2",
-                    "-preset", "ultrafast", "-qp", "10", *interlacing, "-c:a", "pcm_f32le", str(window)],
+                    "-preset", "ultrafast", "-qp", "10", "-c:a", "pcm_f32le", str(window)],
                    check=True, timeout=120, stderr=subprocess.DEVNULL)
     return window
 
@@ -171,15 +183,25 @@ class Program:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.senders: list[subprocess.Popen[bytes]] = []
         self.is_stopping = False
+        self.last_fault = 0.0
+        self.is_shuffled = self.case.order == "shuffled"
+        first, *others = SHUFFLED[self.case.channels]
+        # The highest tone would mask the beep in the first position, where sync is measured.
+        self.srt_order = (*others, first) if self.is_shuffled else tuple(range(1, self.case.channels + 1))
 
     def start_receiver(self) -> None:
         self.receiver = subprocess.Popen(
             ["gst-launch-1.0", "-q", "srtsrc", f"uri=srt://0.0.0.0:{self.output_port}?mode=listener", f"passphrase={self.args.keys.passphrase}",
              "latency=200", "!", "fdsink", "fd=1", "sync=false"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def start_slicing(self) -> None:
         threading.Thread(target=self._slice, daemon=True).start()
 
     def start_sender(self) -> None:
         self._kill(self.senders)
+        if self.name == UNEVEN:
+            self._start_uneven_sender()
+            return
         uri = f"srt://{self.args.engine}:{self.input_port}?mode=caller"
         with open(self.dir / "sender.log", "ab") as log:
             source = subprocess.Popen(signal_command(self.case, self.args.sources), stdout=subprocess.PIPE, stderr=log)
@@ -189,47 +211,90 @@ class Program:
         source.stdout.close()
         self.senders = [source, pacer]
 
+    def _start_uneven_sender(self) -> None:
+        uri = (f"srt://{self.args.engine}:{self.input_port}?mode=caller&latency=200000&pkt_size=1316"
+               f"&passphrase={self.args.keys.passphrase}")
+        command = signal_command(self.case, self.args.sources)[:-1]
+        command.insert(command.index("-i"), "-re")
+        with open(self.dir / "sender.log", "ab") as log:
+            self.senders = [subprocess.Popen([*command, uri], stdout=log, stderr=log)]
+
+    def shuffle(self) -> None:
+        """On air, as an operator would."""
+        if not self.is_shuffled:
+            return
+        destinations = [position_mapping("srt", self.srt_order), position_mapping("rtmp", SHUFFLED_STEREO)]
+        body = json.dumps({"command": "set_audio_mapping", "update": {"destinations": destinations}}).encode()
+        self._request("/v1/command", body)
+
+    def lose_sender(self) -> None:
+        self._kill(self.senders)
+        time.sleep(5)
+        self.start_sender()
+
+    def lose_receiver(self) -> None:
+        self._kill([self.receiver])
+        time.sleep(5)
+        self.start_receiver()
+
+    def is_healthy(self) -> bool:
+        status = self.status()
+        return status is not None and not status["liveness"]["contingency_slate_active"] and all(
+            destination["state"]["state"] == "streaming" for destination in status["destinations"])
+
     def is_sending(self) -> bool:
         return all(process.poll() is None for process in self.senders)
 
+    def _request(self, path: str, body: bytes | None = None) -> dict:
+        request = urllib.request.Request(f"http://{self.args.engine}:{self.api_port}{path}", body, {
+            "Authorization": f"Bearer {self.args.keys.token}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return json.loads(response.read())
+
     def status(self) -> dict | None:
-        request = urllib.request.Request(f"http://{self.args.engine}:{self.api_port}/v1/status", headers={"Authorization": f"Bearer {self.args.keys.token}"})
         try:
-            with urllib.request.urlopen(request, timeout=3) as response:
-                return json.loads(response.read())
+            return self._request("/v1/status")
         except (OSError, ValueError):
             return None
 
     def _slice(self) -> None:
-        assert self.receiver.stdout is not None
         index = 0
         while not self.is_stopping:
             path = self.dir / f"srt_{index}.ts"
             started = time.time()
             with open(path, "wb") as segment:
                 while time.time() - started < SEGMENT_S:
-                    chunk = self.receiver.stdout.read(188 * 700)
-                    if not chunk:
-                        if not self.is_stopping:
-                            self.log.problem(f"{self.name}: SRT receiver ended")
+                    receiver = self.receiver
+                    chunk = receiver.stdout.read(188 * 700) if receiver.stdout else b""
+                    if chunk:
+                        segment.write(chunk)
+                    elif self.is_stopping:
                         return
-                    segment.write(chunk)
+                    elif self.name == FAULTY:
+                        time.sleep(0.2)
+                    else:
+                        self.log.problem(f"{self.name}: SRT receiver ended")
+                        return
             self.submit("SRT", path, started)
             index += 1
 
     def submit(self, output: str, path: Path, started: float) -> None:
-        if started < self.args.started or self.is_stopping:
+        # A minute with a fault shows the fault, not the engine.
+        has_fault = started < self.last_fault + RECOVERY_S
+        if started < self.args.started or self.is_stopping or has_fault:
             path.unlink(missing_ok=True)
             return
         self.pool.submit(self._check, output, path)
 
     def _check(self, output: str, path: Path) -> None:
         report = Report()
+        checked = self.log.count(f"{self.name} {output} minutes checked")
         try:
             self._inspect(output, path, report)
+            if checked % DEEP_EVERY == 0:
+                self._inspect_content(output, path, report)
         except (CheckFailed, OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as error:
             report.check(f"{output}: check ran", False, f"{error!r:.300}")
-        checked = self.log.count(f"{self.name} {output} minutes checked")
         self.log.write("checks", program=self.name, output=output, minute=checked, lines=[line.strip() for line in report.lines])
         if report.failed:
             failures = "; ".join(line.strip() for line in report.lines if "[FAIL]" in line)
@@ -245,13 +310,35 @@ class Program:
             errors = analyze_transport(path).continuity_errors
             report.check("SRT: continuity counters", errors == 0, f"{errors} errors")
         check_picture(report, output, path, self.case, codec)
-        window = decoded_window(path, self.case.interlaced and self.case.output == "native")
+
+    def _inspect_content(self, output: str, path: Path, report: Report) -> None:
+        window = decoded_window(path)
         try:
+            offsets = measure_offsets(window)
+            if offsets and max(offsets) - min(offsets) > UNSTEADY_MS and self.name != UNEVEN:
+                self.log.write("unsteady", program=self.name, output=output, file=path.name, offsets_ms=[round(o, 1) for o in offsets])
+                if self.log.count("unsteady") <= MAX_EVIDENCE:
+                    shutil.copy(path, self.args.out / f"unsteady-{self.name}-{path.name}")
             check_delay(report, output, window, self.case)
-            check_channels(report, output, window, expected_positions(range(1, self.case.channels + 1)) if is_srt else expected_mix())
+            if self.name == UNEVEN:
+                self._check_tones(output, window, report)
+                return
+            stereo = expected_positions(SHUFFLED_STEREO) if self.is_shuffled else expected_mix()
+            check_channels(report, output, window, expected_positions(self.srt_order) if output == "SRT" else stereo)
         finally:
             for leftover in self.dir.glob(f"{window.stem}*"):
                 leftover.unlink()
+
+    def _check_tones(self, output: str, window: Path, report: Report) -> None:
+        """Following an uneven sender shifts the pitch by up to 0.25%, which the exact analyzer takes for loss."""
+        expected = [CHANNEL_FREQUENCIES_HZ[n - 1] for n in self.srt_order] if output == "SRT" else CHANNEL_FREQUENCIES_HZ[:2]
+        heard = decode_channels(window, len(expected) // 2, 0, 8)
+        spectrum = np.abs(np.fft.rfft(heard * np.hanning(len(heard))[:, None], axis=0))
+        strongest = spectrum.argmax(axis=0) * SAMPLE_RATE / len(heard)
+        is_right = all(abs(tone / hz - 1) < 0.01 for tone, hz in zip(strongest, expected))
+        level = float(np.sqrt((heard ** 2).mean(axis=0)).min())
+        report.check(f"{output}: each channel in its place", is_right and level > TONE_VOLUME_LINEAR / 2,
+                     f"{[round(float(tone)) for tone in strongest]} Hz, quietest {level:.3f}")
 
     def stop(self) -> None:
         self.is_stopping = True
@@ -262,6 +349,28 @@ class Program:
         for process in processes:
             process.kill()
             process.wait()
+
+
+class Faults:
+    """Breaks one program at a time of its own, so that its recovery and the calm of the others both count."""
+
+    def __init__(self, program: Program, log: Log) -> None:
+        self.program, self.log, self.done = program, log, 0
+
+    def next(self) -> None:
+        action = (self.program.lose_sender, self.program.lose_receiver)[self.done % 2]
+        self.done += 1
+        self.program.last_fault = time.time()
+        action()
+        restored = time.time()
+        while not self.program.is_healthy() and time.time() - restored < RECOVERY_S:
+            time.sleep(0.2)
+        seconds = round(time.time() - restored, 1)
+        self.program.last_fault = time.time()
+        self.log.write("events", fault=action.__name__, recovered_s=seconds)
+        self.log.count(f"{action.__name__} recovered" if seconds < RECOVERY_S else f"{action.__name__} not recovered")
+        if seconds >= RECOVERY_S:
+            self.log.problem(f"{self.program.name}: not back {RECOVERY_S:.0f} s after {action.__name__}")
 
 
 def start_rtmp_server(args: argparse.Namespace) -> subprocess.Popen[bytes]:
@@ -313,7 +422,10 @@ def take_sample(programs: list[Program], log: Log, minutes: float) -> dict[str, 
         liveness = status["liveness"]
         sample[program.name] = {
             **{key: liveness[key] for key in ("ingest_frames_dropped_total", "ingest_sessions_total", "contingency_slate_active", "process_rss_bytes")},
+            "input_sync": status["input_sync"],
             "failures": {d["id"]: d["failures_total"] for d in status["destinations"]}}
+        if status["input_sync"]["level"] == "alert":
+            log.problem(f"{program.name}: sync alert {status['input_sync']}")
     log.write("samples", minutes=round(minutes, 1), load=os.getloadavg()[0], **sample)
     return sample
 
@@ -322,8 +434,12 @@ def judge(first: dict[str, dict], last: dict[str, dict], log: Log, minutes: floa
     problems = list(log.problems)
     for name, before in first.items():
         after = last.get(name, before)
-        changed = [key for key in ("ingest_frames_dropped_total", "ingest_sessions_total", "failures") if after[key] != before[key]]
+        counters = () if name == FAULTY else ("ingest_frames_dropped_total", "ingest_sessions_total", "failures")
+        changed = [key for key in counters if after[key] != before[key]]
         problems += [f"{name}: {key} went from {before[key]} to {after[key]}" for key in changed]
+        growth = after["process_rss_bytes"] - before["process_rss_bytes"]
+        if growth > MAX_MEMORY_GROWTH_BYTES:
+            problems.append(f"{name}: memory grew by {growth / 1e6:.0f} MB")
         if after["contingency_slate_active"]:
             problems.append(f"{name}: slate on air")
     if len(first) != len(PROGRAMS):
@@ -346,13 +462,21 @@ def watch(args: argparse.Namespace) -> int:
     try:
         for program in programs:
             program.start_receiver()
+            program.start_slicing()
             program.start_sender()
         # Reconnections with backoff, the longest delay, and the first full pictures.
         stop.wait(45)
+        for program in programs:
+            program.shuffle()
+        faults = Faults(next(program for program in programs if program.name == FAULTY), log)
+        next_fault = time.time() + args.fault_every
         args.started = time.time()
         first = last = take_sample(programs, log, 0)
         while minutes * 60 < args.seconds and not stop.wait(SAMPLE_S):
             minutes = (time.time() - args.started) / 60
+            if time.time() >= next_fault:
+                next_fault += args.fault_every
+                faults.next()
             last = take_sample(programs, log, minutes) or last
             collect_recordings(programs, args, seen)
             (args.out / "summary.json").write_text(json.dumps(judge(first, last, log, minutes), indent=2) + "\n")
@@ -375,6 +499,7 @@ def main() -> int:
     watcher = commands.add_parser("watch")
     watcher.add_argument("--sources", type=Path, required=True)
     watcher.add_argument("--seconds", type=float, default=3600)
+    watcher.add_argument("--fault-every", type=float, default=FAULT_EVERY_S)
     watcher.add_argument("--engine", required=True, help="IP address")
     watcher.add_argument("--secrets", type=Path, required=True)
     for command in (writer, watcher):

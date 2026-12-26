@@ -27,6 +27,7 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | `url_env` | variable name | `srt://` address, for `caller` |
 | `passphrase_env` | variable name | SRT encryption, 10 to 79 characters. Without it, anyone who reaches the port can feed the program |
 | `latency_ms` | default 200, up to 10000 | SRT window: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
+| `reserve_ms` | default 150, 100 to 1000 | How late a frame may arrive and still go on air. All of it is added to the latency. Raise it for an unsteady sender |
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
