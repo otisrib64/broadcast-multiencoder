@@ -79,7 +79,7 @@ Each profile is encoded **once**, however many destinations use it.
 | `video_profile` | One of the profiles above |
 | `tracks` | The audio mix: see [Audio matrix](audio-matrix.md). RTMP takes one track |
 | `audio_format` | SRT shortcut without a mix: `aac-4x2` sends channels 1–8 as four stereo tracks, `aac-8x2` sends 1–16 as eight |
-| `transport_bitrate_kbps` | SRT only: constant rate of the whole MPEG-TS. At least 5% above video plus audio |
+| `transport_bitrate_kbps` | SRT only: constant rate of the whole MPEG-TS. At least 5% above video plus audio. Off unless you write it, and best left off: [known problem](outputs-srt-rtmp.md#transport) |
 | `reconnect` | `initial_backoff_ms` (1000) and `max_backoff_ms` (30000) |
 
 Without `tracks` or `audio_format`, a destination receives channels 1 and 2.

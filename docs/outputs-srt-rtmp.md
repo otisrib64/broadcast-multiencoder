@@ -54,3 +54,5 @@ A new session starts on a keyframe. Its audio may begin up to 0.4 s after the pi
 ## Transport
 
 With `transport_bitrate_kbps`, SRT carries a constant-muxrate MPEG-TS (null packets fill the rest). Packets leave in one burst per frame, not evenly spaced; the receiver's SRT window absorbs it.
+
+**Known problem: leave it out unless the receiver requires a constant rate.** When a still picture becomes busy, the clock of the MPEG-TS (PCR) runs up to about 1 s ahead of the frames, and a hardware receiver may drop them or lose sync. Without this option the clock stayed right in the same test.
