@@ -94,6 +94,28 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     Some(pids)
 }
 
+/// Program clock reference in 27 MHz ticks, if the packet carries one.
+fn clock_reference(packet: &[u8]) -> Option<u64> {
+    let has_adaptation = packet[3] & 0x20 != 0;
+    let has_reference = has_adaptation && packet[4] >= 7 && packet[5] & 0x10 != 0;
+    has_reference.then(|| {
+        let base = (u64::from(u32::from_be_bytes([
+            packet[6], packet[7], packet[8], packet[9],
+        ])) << 1)
+            | u64::from(packet[10] >> 7);
+        base * 300 + u64::from(be16(packet, 10) & 0x01FF)
+    })
+}
+
+/// What one push found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// Latest declared audio PIDs, ascending.
+    pub audio_pids: Option<Vec<u16>>,
+    /// First clock reference of the program.
+    pub clock_reference: Option<u64>,
+}
+
 /// Streaming reader: feed raw TS bytes, get the audio PID list whenever a PMT completes.
 #[derive(Default)]
 pub struct ProgramMapReader {
@@ -101,13 +123,13 @@ pub struct ProgramMapReader {
     pat: SectionAssembler,
     pmt: SectionAssembler,
     pmt_pid: Option<u16>,
+    clock_pid: Option<u16>,
 }
 
 impl ProgramMapReader {
-    /// Returns the latest declared audio PIDs (ascending) found in `bytes`.
-    pub fn push(&mut self, bytes: &[u8]) -> Option<Vec<u16>> {
+    pub fn push(&mut self, bytes: &[u8]) -> Found {
         self.pending.extend_from_slice(bytes);
-        let mut latest = None;
+        let mut found = Found::default();
         let mut at = 0;
         while at + PACKET_LEN <= self.pending.len() {
             if self.pending[at] != SYNC_BYTE {
@@ -115,11 +137,15 @@ impl ProgramMapReader {
                 continue;
             }
             let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
-            latest = self.read_packet(&packet).or(latest);
+            if found.clock_reference.is_none() && self.clock_pid == Some(be16(&packet, 1) & 0x1FFF)
+            {
+                found.clock_reference = clock_reference(&packet);
+            }
+            found.audio_pids = self.read_packet(&packet).or(found.audio_pids);
             at += PACKET_LEN;
         }
         self.pending.drain(..at);
-        latest
+        found
     }
 
     fn read_packet(&mut self, packet: &[u8]) -> Option<Vec<u16>> {
@@ -144,6 +170,7 @@ impl ProgramMapReader {
         if section[0] != PMT_TABLE_ID {
             return None;
         }
+        self.clock_pid = Some(be16(&section, 8) & 0x1FFF);
         audio_pids(&section)
     }
 }
@@ -201,12 +228,15 @@ mod tests {
     #[test]
     fn ranks_declared_audio_pids_regardless_of_pmt_order() {
         let mut reader = ProgramMapReader::default();
-        assert_eq!(reader.push(&pat()), None);
+        assert_eq!(reader.push(&pat()), Found::default());
         let map = pmt(
             &[(0x1B, 0x100), (0x0F, 0x106), (0x0F, 0x105), (0x04, 0x101)],
             0,
         );
-        assert_eq!(reader.push(&map), Some(vec![0x101, 0x105, 0x106]));
+        assert_eq!(
+            reader.push(&map).audio_pids,
+            Some(vec![0x101, 0x105, 0x106])
+        );
     }
 
     #[test]
@@ -218,8 +248,28 @@ mod tests {
         stream.extend(pat());
         stream.extend(map);
         let mut reader = ProgramMapReader::default();
-        let found = stream.chunks(77).filter_map(|c| reader.push(c)).last();
+        let found = stream
+            .chunks(77)
+            .filter_map(|c| reader.push(c).audio_pids)
+            .last();
         assert_eq!(found.map(|pids| pids.len()), Some(16));
+    }
+
+    #[test]
+    fn reads_the_clock_reference_of_the_program_only() {
+        let mut reader = ProgramMapReader::default();
+        reader.push(&pat());
+        reader.push(&pmt(&[(0x0F, 0x101)], 0));
+        // Base 2^33 - 1 and extension 299: the last value before the wrap.
+        let reference = |pid: u16| {
+            let mut packet = vec![SYNC_BYTE, (pid >> 8) as u8, pid as u8, 0x20, 183, 0x10];
+            packet.extend([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x2B]);
+            packet.resize(PACKET_LEN, 0xFF);
+            packet
+        };
+        assert_eq!(reader.push(&reference(0x101)).clock_reference, None);
+        let last = (1u64 << 33) * 300 - 1;
+        assert_eq!(reader.push(&reference(0x100)).clock_reference, Some(last));
     }
 
     #[test]
@@ -228,7 +278,7 @@ mod tests {
         reader.push(&pat());
         let mut map = pmt(&[(0x0F, 0x101)], 0);
         map[25] ^= 0xFF;
-        assert_eq!(reader.push(&map), None);
+        assert_eq!(reader.push(&map), Found::default());
         let mut seed = 7u32;
         let noise: Vec<u8> = (0..200_000)
             .map(|_| {

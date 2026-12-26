@@ -67,6 +67,8 @@ pub struct ServoBlock {
     /// Interleaved, same channels as the input.
     pub samples: Vec<f32>,
     pub at_ns: i64,
+    /// Presentation minus timestamp: positive when this audio plays late.
+    pub shift_ns: i64,
     /// The block does not continue the previous one.
     pub is_restart: bool,
 }
@@ -113,6 +115,7 @@ impl ClockServo {
         ServoBlock {
             samples: self.resample(1.0 - correction(followed.unwrap_or(0.0))),
             at_ns: block_ns.round() as i64,
+            shift_ns: -followed.unwrap_or(0.0).round() as i64,
             is_restart: followed.is_none(),
         }
     }

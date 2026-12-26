@@ -94,6 +94,15 @@ impl Retimer {
 /// 0.5 so that timestamp jitter at a slot boundary never causes repeat/drop judder.
 const FRAME_LOCK_HYSTERESIS: f64 = 0.75;
 
+/// A frame on the program's grid.
+pub struct LockedFrame {
+    pub at_ns: i64,
+    /// Presentation minus timestamp: positive when this frame shows late.
+    pub shift_ns: i64,
+    /// One slot stayed empty, so the previous frame was shown twice.
+    pub follows_repeat: bool,
+}
+
 /// Frame synchronizer: locks input frames onto the program's nominal frame grid.
 ///
 /// Phase error is at most half a frame at lock time. A sender clock drifting past
@@ -120,7 +129,7 @@ impl FrameLock {
     }
 
     /// Presentation time for a frame, or `None` if its slot is already taken.
-    pub fn lock(&mut self, running_time_ns: i64) -> Option<i64> {
+    pub fn lock(&mut self, running_time_ns: i64) -> Option<LockedFrame> {
         let ideal = running_time_ns as f64 / self.period_ns();
         let continued = self.last.map(|(slot, at)| {
             slot + ((running_time_ns - at) as f64 / self.period_ns()).round() as i64
@@ -128,11 +137,16 @@ impl FrameLock {
         let slot = continued
             .filter(|&slot| (ideal - slot as f64).abs() <= FRAME_LOCK_HYSTERESIS)
             .unwrap_or_else(|| ideal.round() as i64);
-        if self.last.is_some_and(|(last, _)| slot <= last) {
+        let previous = self.last.map(|(last, _)| last);
+        if previous.is_some_and(|last| slot <= last) {
             return None;
         }
         self.last = Some((slot, running_time_ns));
-        Some(self.slot_time_ns(slot))
+        Some(LockedFrame {
+            at_ns: self.slot_time_ns(slot),
+            shift_ns: ((slot as f64 - ideal) * self.period_ns()).round() as i64,
+            follows_repeat: previous.is_some_and(|last| slot == last + 2),
+        })
     }
 }
 
@@ -257,7 +271,7 @@ mod tests {
                 let jitter = if n % 2 == 0 { jitter_ns } else { -jitter_ns };
                 lock.lock(ideal as i64 + jitter)
             })
-            .map(|at| (at as f64 / period).floor() as i64)
+            .map(|frame| (frame.at_ns as f64 / period).floor() as i64)
             .collect()
     }
 
@@ -292,7 +306,8 @@ mod tests {
         for start in [0.0, 1_000.3, 5_000.8] {
             for n in 0..50 {
                 let at = ((start + n as f64) * period) as i64;
-                let shown = lock.lock(at).expect("slot is free") as f64 - period / 2.0;
+                let shown = lock.lock(at).expect("slot is free");
+                let shown = shown.at_ns as f64 - period / 2.0;
                 assert!((shown - at as f64).abs() <= period * FRAME_LOCK_HYSTERESIS + 2.0);
             }
         }
