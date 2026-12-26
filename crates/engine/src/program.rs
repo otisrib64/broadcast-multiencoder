@@ -483,12 +483,19 @@ fn build_video_encoder(
     let (parser, media) = match profile.codec {
         VideoCodec::H264 => ("h264parse", "video/x-h264"),
         VideoCodec::H265 => ("h265parse", "video/x-h265"),
+        VideoCodec::Av1 => ("av1parse", "video/x-av1"),
     };
     let parse = make(parser)?;
-    parse.set_property("config-interval", -1i32);
+    let (stream_format, alignment) = match profile.codec {
+        VideoCodec::Av1 => ("obu-stream", "tu"),
+        VideoCodec::H264 | VideoCodec::H265 => {
+            parse.set_property("config-interval", -1i32);
+            ("byte-stream", "au")
+        }
+    };
     let mut units = gst::Caps::builder(media)
-        .field("stream-format", "byte-stream")
-        .field("alignment", "au");
+        .field("stream-format", stream_format)
+        .field("alignment", alignment);
     if let Some(name) = encoder::required_profile(profile) {
         units = units.field("profile", name);
     }
@@ -533,8 +540,11 @@ fn forward_units(sink: &gst_app::AppSink, stream: StreamKey, on_unit: UnitHandle
 fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
     let buffer = sample.buffer_owned()?;
     let pts = running_time_ns(sample, buffer.pts()?)?;
+    // AV1 units come in display order, and FLV has no separate decoding time for them.
+    let has_decoding_time = !sample.caps()?.structure(0)?.has_name("video/x-av1");
     let dts = buffer
         .dts()
+        .filter(|_| has_decoding_time)
         .and_then(|dts| running_time_ns(sample, dts))
         .unwrap_or(pts);
     let is_keyframe = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);

@@ -71,6 +71,14 @@ def check_continuous(report: Report, name: str, capture: Path, interlaced: bool 
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms, {line.non_monotonic_dts} regressions")
 
 
+def check_codec(report: Report, name: str, capture: Path, codec: str) -> None:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "json", str(capture)],
+        capture_output=True, text=True, check=True, timeout=60)
+    found = json.loads(result.stdout)["streams"][0]["codec_name"]
+    report.check(f"{name}: codec", found == {"h265": "hevc"}.get(codec, codec), found)
+
+
 def check_scan(report: Report, capture: Path, interlaced: bool) -> None:
     """Fields woven into progressive frames look like success to every other check."""
     result = subprocess.run(
@@ -182,6 +190,7 @@ def baseline(rig: Rig, report: Report) -> None:
     rig.wait_exit("sender", 25)
     finish(report, rig)
     check_transport(report, capture)
+    check_codec(report, "SRT", capture, rig.codecs["SRT"])
     check_scan(report, capture, rig.output_interlaced)
     check_continuous(report, "SRT", capture, rig.output_interlaced)
     live_at, _ = live_spans(report, "SRT", capture)[0]
@@ -191,8 +200,9 @@ def baseline(rig: Rig, report: Report) -> None:
     recordings = rig.rtmp_recordings()
     report.check("RTMP: one unbroken session", len(recordings) == 1, f"{len(recordings)} recordings")
     for recording in recordings:
+        check_codec(report, "RTMP", recording, rig.codecs["RTMP"])
         check_continuous(report, "RTMP", recording, rig.output_interlaced)
-        live = cut(recording, live_at + SETTLE_S, 7, "rtmp_live.ts")
+        live = cut(recording, live_at + SETTLE_S, 7, f"rtmp_live.{rig.recording}")
         check_sync(report, "RTMP", live, rig.output_interlaced)
         check_channels(report, "RTMP mix", live, expected_mix())
 
@@ -473,6 +483,9 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
     available["contribution_input"] = (
         baseline, {"interlaced": True, "deinterlace": True, "is_contribution": True, "bframes": bframes})
+    if encoder == "nvenc":
+        available["av1_and_h265"] = (baseline, {"srt_codec": "h265", "rtmp_codec": "av1", "bframes": bframes})
+        available["av1_destination_loss"] = (destination_loss, {"rtmp_codec": "av1"})
     if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
     return available

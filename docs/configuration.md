@@ -56,7 +56,7 @@ Each profile is encoded **once**, however many destinations use it.
 
 | Field | Values | Meaning |
 |---|---|---|
-| `codec` | `h264`, `h265` | `h265` needs `nvenc` and an SRT destination |
+| `codec` | `h264`, `h265`, `av1` | `h265` and `av1` need `nvenc`. [Which goes where](outputs-srt-rtmp.md#which-codec-goes-where) |
 | `encoder` | `nvenc`, `openh264`, `x264` | GPU; CPU; CPU in the test image only (GPL) |
 | `resolution` | `1920x1080` | |
 | `fps` | `60000/1001` | In **frames**: 1080i59.94 is `30000/1001` |
@@ -74,7 +74,7 @@ Each profile is encoded **once**, however many destinations use it.
 | Field | Meaning |
 |---|---|
 | `id` | Used by the API and the metrics |
-| `protocol` | `srt` or `rtmp` |
+| `protocol` | `srt`, `rtmp`, or `ertmp` (Enhanced RTMP, for AV1) |
 | `url_env`, `key_env`, `passphrase_env` | Address, RTMP stream key, and SRT passphrase |
 | `video_profile` | One of the profiles above |
 | `tracks` | The audio mix: see [Audio matrix](audio-matrix.md). RTMP takes one track |

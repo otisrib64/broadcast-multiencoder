@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bme_core::{
     DestinationAction, DestinationProtocol, DestinationState, DestinationStatus, ReconnectPolicy,
+    VideoCodec,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -20,6 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::json;
 
+use crate::av1_flv;
 use crate::fanout::UnitConsumer;
 use crate::program::{describe_error, lock, AccessUnit, StreamKey};
 use crate::settings::Endpoint;
@@ -45,7 +47,7 @@ pub struct DestinationSpec {
     pub endpoint: Endpoint,
     pub video: StreamKey,
     pub audio: Vec<StreamKey>,
-    pub is_h265: bool,
+    pub codec: VideoCodec,
     pub transport_bitrate_kbps: Option<u32>,
     pub reconnect: ReconnectPolicy,
 }
@@ -56,6 +58,29 @@ struct Session {
     gate: Gate,
     /// First DTS of an RTMP session: each FLV connection starts near zero.
     origin_ns: Option<i64>,
+    /// How the muxer sees AV1 video, known from the first keyframe on.
+    av1_caps: Option<gst::Caps>,
+}
+
+impl Session {
+    /// The unit as this session's muxer takes it.
+    fn muxable(
+        &mut self,
+        unit: &AccessUnit,
+        codec: VideoCodec,
+    ) -> Result<(gst::Buffer, gst::Caps)> {
+        if codec != VideoCodec::Av1 || !matches!(unit.stream, StreamKey::Video(_)) {
+            return Ok((unit.buffer.copy(), unit.caps.clone()));
+        }
+        if unit.is_keyframe {
+            self.av1_caps = Some(av1_flv::muxer_caps(&unit.buffer)?);
+        }
+        let caps = self
+            .av1_caps
+            .clone()
+            .context("AV1 before its first keyframe")?;
+        Ok((av1_flv::muxer_buffer(&unit.buffer)?, caps))
+    }
 }
 
 /// Non-blocking entry point plus the observable state of one destination.
@@ -63,6 +88,7 @@ pub struct Inlet {
     id: String,
     video: StreamKey,
     audio: Vec<StreamKey>,
+    codec: VideoCodec,
     is_rebased: bool,
     session: Mutex<Option<Session>>,
     state: Mutex<DestinationState>,
@@ -135,15 +161,24 @@ impl UnitConsumer for Inlet {
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
             return;
         };
-        let mut buffer = unit.buffer.copy();
+        let (mut buffer, caps) = match session.muxable(unit, self.codec) {
+            Ok(muxable) => muxable,
+            Err(err) => {
+                self.dropped_units.fetch_add(1, Ordering::Relaxed);
+                let reason = format!("{err:#}");
+                log_event(
+                    Level::Error,
+                    "unit_refused",
+                    json!({ "destination": self.id, "reason": reason }),
+                );
+                return;
+            }
+        };
         if let Some(writable) = buffer.get_mut() {
             writable.set_pts(gst::ClockTime::from_nseconds(pts));
             writable.set_dts(gst::ClockTime::from_nseconds(dts));
         }
-        let sample = gst::Sample::builder()
-            .buffer(&buffer)
-            .caps(&unit.caps)
-            .build();
+        let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
         // Only fails while the session is being torn down; errors arrive on its bus.
         let _ = source.push_sample(&sample);
     }
@@ -193,6 +228,7 @@ pub fn spawn(
         id: spec.id.clone(),
         video: spec.video,
         audio: spec.audio.clone(),
+        codec: spec.codec,
         is_rebased: spec.protocol != DestinationProtocol::Srt,
         session: Mutex::new(None),
         state: Mutex::new(DestinationState::Stopped),
@@ -432,10 +468,11 @@ impl Destination {
         pipeline.add_many([&mux, &sink])?;
         mux.link(&sink)?;
         let is_ts = self.spec.protocol == DestinationProtocol::Srt;
-        let parser = if self.spec.is_h265 {
-            "h265parse"
-        } else {
-            "h264parse"
+        let parser = match self.spec.codec {
+            VideoCodec::H264 => "h264parse",
+            VideoCodec::H265 => "h265parse",
+            // Already in the form that `av1_flv` declares.
+            VideoCodec::Av1 => "identity",
         };
         let video_pad = if is_ts { "sink_256" } else { "video" };
         let video = add_source(&pipeline, parser, &mux, video_pad)?;
@@ -454,6 +491,7 @@ impl Destination {
             audio,
             gate: Gate::AwaitingKeyframe,
             origin_ns: None,
+            av1_caps: None,
         };
         Ok((pipeline, sink, session))
     }
@@ -484,6 +522,9 @@ impl Destination {
             .property("streamable", true)
             .build()
             .context("create flvmux")?;
+        if self.spec.codec == VideoCodec::Av1 {
+            av1_flv::announce_av1(&mux)?;
+        }
         let sink = gst::ElementFactory::make("rtmp2sink")
             .property("location", &self.spec.endpoint.uri)
             .property("sync", false)

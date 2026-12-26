@@ -176,6 +176,7 @@ pub enum ContingencyAudio {
 pub enum VideoCodec {
     H264,
     H265,
+    Av1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,7 +649,7 @@ impl ProgramConfig {
             if dest.protocol == DestinationProtocol::Rtmp && profile.codec != VideoCodec::H264 {
                 return Err(CoreError::invalid_field(
                     format!("destinations.{}.video_profile", dest.id),
-                    "classic RTMP carries H.264 only",
+                    "classic RTMP carries H.264 only; use the ertmp protocol",
                 ));
             }
             self.validate_transport_bitrate(dest, profile)?;

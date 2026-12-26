@@ -17,7 +17,7 @@ The engine runs end to end and has survived 27 h of injected failures on a GPU. 
 
 `v1.0.0` comes after step 3.
 
-Later, without a date: SDI input with Blackmagic DeckLink (no card to test with yet), several GPUs and network cards, NDI, OMT, ST 2110, Enhanced RTMP, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
+Later, without a date: SDI input with Blackmagic DeckLink (no card to test with yet), several GPUs and network cards, NDI, OMT, ST 2110, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
 
 ### Free audio mapping inside each program
 
@@ -57,8 +57,8 @@ This is about the **output**. The focus is H.264, which every receiver accepts, 
 | Output codec | Today | Missing |
 |---|---|---|
 | **H.264** | Works over SRT and RTMP | |
-| **AV1** | Not implemented | The encoder (RTX 40 cards have one in hardware) and Enhanced RTMP. Support over SRT has to be checked receiver by receiver |
-| **H.265** | Works on NVENC, over SRT only | Enhanced RTMP |
+| **AV1** | Works on NVENC over Enhanced RTMP, in the next version | A test with YouTube, a long test, and SRT once the mapping to MPEG-TS is final |
+| **H.265** | Works on NVENC, over SRT only | Enhanced RTMP: GStreamer 1.28.2 writes a header that servers refuse |
 
 **Patents, to check with a lawyer before selling or distributing a product.** All three have patent holders or pools that claim fees, AV1 included, although its creators offer it royalty-free. The license of this project covers its code, not those patents, and neither does using an NVIDIA card. Notes from December 2026, not legal advice.
 

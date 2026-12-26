@@ -45,7 +45,7 @@ São metas grandes, de propósito. Nada da coluna da direita existe ainda, e nad
 | **Entradas de vídeo** | Uma entrada SRT por programa, com 8 programas testados em um servidor | 8 a 16 entradas por servidor, misturando SDI, SRT, NDI, OMT e ST 2110 |
 | **Áudio** | Até 64 canais por programa no engine, 8 nos testes longos | 16 canais por programa, comprovados por dias em SDI de verdade |
 | **Processamento** | Uma GPU | Várias GPUs, com os programas distribuídos entre elas e transferidos quando uma falhar |
-| **Saídas** | SRT e RTMP | Também NDI, OMT, ST 2110 e Enhanced RTMP |
+| **Saídas** | SRT e RTMP | Também NDI, OMT e ST 2110 |
 | **Rede** | A que o sistema oferecer | Várias placas de rede: mídia separada do controle, e dois caminhos para o mesmo sinal |
 | **Operação** | API HTTP e métricas | Um dashboard organizado, com preview, medidores de áudio e alarmes de todos os programas |
 | **Imagem** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2 e 1080i nativo |

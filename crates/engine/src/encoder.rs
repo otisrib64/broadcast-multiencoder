@@ -21,7 +21,8 @@ fn candidates(encoder: VideoEncoder, codec: VideoCodec) -> &'static [&'static st
         (VideoEncoder::Nvenc, VideoCodec::H265) => &["nvcudah265enc", "nvh265enc"],
         (VideoEncoder::X264, VideoCodec::H264) => &["x264enc"],
         (VideoEncoder::Openh264, VideoCodec::H264) => &["openh264enc"],
-        (_, VideoCodec::H265) => &[],
+        (VideoEncoder::Nvenc, VideoCodec::Av1) => &["nvav1enc"],
+        (_, VideoCodec::H265 | VideoCodec::Av1) => &[],
     }
 }
 
