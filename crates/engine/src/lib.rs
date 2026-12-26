@@ -15,6 +15,7 @@ mod ingest;
 mod input_clock;
 mod mapping_store;
 mod mixer;
+mod output_meter;
 mod program;
 mod psi;
 mod servo;

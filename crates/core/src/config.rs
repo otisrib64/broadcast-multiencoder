@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
-use crate::delay::{validate_delays, DelayConfig};
+use crate::delay::{validate_delays, DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 use crate::media::{FrameRate, Resolution, VideoFormat};
 
@@ -32,6 +32,8 @@ pub struct ProgramConfig {
     pub channels: BTreeMap<u16, String>,
     #[serde(default)]
     pub delays: DelayConfig,
+    #[serde(default)]
+    pub output_buffer: OutputBufferConfig,
     pub contingency: ContingencyConfig,
     pub video_profiles: BTreeMap<String, VideoProfile>,
     pub destinations: Vec<DestinationConfig>,
@@ -71,7 +73,8 @@ pub struct InputConfig {
     pub passphrase_env: Option<String>,
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
-    /// How late a frame may arrive and still go on air. All of it is added to the latency.
+    /// How late a frame may arrive and still go on air. It adds latency only while something is
+    /// missing, or with the output buffer on.
     #[serde(default = "default_reserve_ms")]
     pub reserve_ms: u32,
     pub video: InputVideoConfig,
@@ -489,6 +492,7 @@ impl ProgramConfig {
             });
         }
         validate_delays(self.delays)?;
+        self.output_buffer.validate()?;
         self.validate_input()?;
         self.validate_contingency()?;
         for &ch in self.channels.keys() {

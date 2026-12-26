@@ -10,6 +10,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **A missing audio track no longer delays the program.** A track that was configured but never arrived added about 200 ms to everything. Now it is silent after one second, and comes back 0.2 s after it returns.
 - **One clock for sound and picture.** An uneven sender used to pull them apart by up to 93 ms; now they move together, at most 10 ms apart with the same signal.
 - `input_sync` in the state, the log, and Prometheus: distance between sound and picture, unevenness of the input, and frames skipped or repeated, with `attention` and `alert` levels ([meaning](docs/api.md#sound-and-picture)).
+- **Output buffer**, off by default: every frame leaves at a fixed time, so a late input or a slow encoder no longer shows as a peak of latency. It can change on air, and the state shows how much of it is in use ([details](docs/configuration.md#output_buffer)).
 - `input.reserve_ms`: how late a frame may arrive.
 - **AV1 output** on NVENC over Enhanced RTMP: `codec: av1` with `protocol: ertmp`. Destinations of one program may mix H.264, H.265, and AV1. Tested with MediaMTX, not with a platform yet ([which codec goes where](docs/outputs-srt-rtmp.md#which-codec-goes-where)).
 

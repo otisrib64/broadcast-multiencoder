@@ -61,7 +61,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-const PROGRAM_METRICS: [ProgramMetric; 19] = [
+const PROGRAM_METRICS: [ProgramMetric; 22] = [
     (
         "bme_engine_uptime_ms",
         "gauge",
@@ -85,6 +85,24 @@ const PROGRAM_METRICS: [ProgramMetric; 19] = [
         "gauge",
         "Applied audio delay.",
         |s| Some(u64::from(s.delays.audio_ms)),
+    ),
+    (
+        "bme_output_buffer_holding_ms",
+        "gauge",
+        "How long pictures wait in the output buffer right now; 0 while it is off.",
+        |s| Some(s.output_buffer.holding_ms.max(0.0).round() as u64),
+    ),
+    (
+        "bme_output_swing_ms",
+        "gauge",
+        "Difference between the fastest and the slowest picture of the last minute, before the output buffer.",
+        |s| Some(s.output_buffer.swing_ms.round() as u64),
+    ),
+    (
+        "bme_output_late_units_total",
+        "counter",
+        "Units that left late because the output buffer was too short.",
+        |s| Some(s.output_buffer.late_units_total),
     ),
     (
         "bme_input_last_frame_age_ms",

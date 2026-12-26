@@ -404,6 +404,34 @@ def long_delay(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
+def output_buffer(rig: Rig, report: Report) -> None:
+    """The buffer goes on and off on air without pulling sound and picture apart."""
+    capture = on_air(rig)
+    too_short = {"command": "set_output_buffer", "output_buffer": {"enabled": True, "ms": 10}}
+    code, body = rig.request("POST", "/v1/command", too_short)
+    report.check("API refuses a buffer that is too short", code == 422, body)
+    rig.start_sender(30)
+    rig.wait_live()
+    time.sleep(5)  # The engine does not measure its first 5 s.
+    before = rig.status()["output_buffer"]
+    report.check("off by default, but measured", not before["enabled"] and before["swing_ms"] > 0, before)
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(7)
+    held = rig.status()["output_buffer"]
+    report.check("on: every unit left on time", held["holding_ms"] > 0 and held["late_units_total"] == 0, held)
+    rig.command("set_output_buffer", output_buffer={"enabled": False})
+    time.sleep(7)
+    for name in ("srt", "rtmp"):
+        report.check(f"{name}: no reconnection", rig.destination(name)["failures_total"] == 0)
+    finish(report, rig)
+    live_at, live_end = live_spans(report, "SRT", capture)[0]
+    windows = {"on": (live_at + 7, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
+    for label, (start, window) in windows.items():
+        live = cut(capture, start, 4, window)
+        check_continuous(report, f"SRT with the buffer {label}", live)
+        check_sync(report, f"SRT with the buffer {label}", live)
+
+
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
     rig.start_rtmp_server()
@@ -476,6 +504,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "operator_commands": (operator_commands, {}),
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
+        "output_buffer": (output_buffer, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),

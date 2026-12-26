@@ -216,6 +216,7 @@ fn target_destinations(command: &EngineCommand) -> Vec<&str> {
         | EngineCommand::Stop
         | EngineCommand::SetContingency { .. }
         | EngineCommand::SetDelays { .. }
+        | EngineCommand::SetOutputBuffer { .. }
         | EngineCommand::ResetAudioMapping => vec![],
     }
 }

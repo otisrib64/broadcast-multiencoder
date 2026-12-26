@@ -47,6 +47,7 @@ fn engine_status(program_id: &str) -> EngineStatus {
         program_id: program_id.to_string(),
         uptime_ms: 10,
         delays: Default::default(),
+        output_buffer: Default::default(),
         contingency_mode: Default::default(),
         ingest_health: IngestHealth::Locked,
         input_sync: Default::default(),
@@ -83,6 +84,10 @@ async fn fake_command(
             return (StatusCode::UNPROCESSABLE_ENTITY, body).into_response();
         }
         EngineCommand::SetDelays { delays } => status.delays = *delays,
+        EngineCommand::SetOutputBuffer { output_buffer } => {
+            status.output_buffer.enabled = output_buffer.enabled;
+            status.output_buffer.ms = output_buffer.ms;
+        }
         EngineCommand::SetContingency { mode } => status.contingency_mode = *mode,
         EngineCommand::SetAudioMapping { update } => {
             status.audio_mapping.destinations = update.destinations.clone();
@@ -192,6 +197,11 @@ async fn forwards_commands_and_returns_the_confirmed_state() {
             Some(json!({"video_ms": 120, "audio_ms": 165})),
         ),
         (
+            Method::PATCH,
+            "/api/v1/programs/pgm1/output-buffer",
+            Some(json!({"enabled": true})),
+        ),
+        (
             Method::POST,
             "/api/v1/programs/pgm1/contingency",
             Some(json!({"mode": "force_slate"})),
@@ -216,9 +226,11 @@ async fn forwards_commands_and_returns_the_confirmed_state() {
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         last = body;
     }
-    assert_eq!(engine.commands.lock().unwrap().len(), 5);
+    assert_eq!(engine.commands.lock().unwrap().len(), 6);
     let live = &parse(&last)["engine"]["status"];
     assert_eq!(live["delays"]["audio_ms"], 165);
+    assert_eq!(live["output_buffer"]["enabled"], true);
+    assert_eq!(live["output_buffer"]["ms"], 100);
     assert_eq!(live["contingency_mode"], "force_slate");
     assert_eq!(live["destinations"][0]["state"]["state"], "connecting");
 }

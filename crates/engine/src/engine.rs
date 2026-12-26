@@ -24,8 +24,10 @@ use crate::destination::{self, DestinationCommand, DestinationHandle, Destinatio
 use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
 use crate::ingest::{Ingest, IngestMonitor};
 use crate::mapping_store::MappingStore;
+use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
+use crate::timeline::NS_PER_MS;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// The encoder is clock-driven: silence this long means it is wedged.
@@ -40,6 +42,7 @@ pub struct Engine {
     is_on_slate: AtomicBool,
     sync_alarm: Mutex<SyncAlarm>,
     delays: Mutex<DelayConfig>,
+    output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
@@ -101,9 +104,13 @@ impl Engine {
             .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
             .collect::<Result<Vec<_>>>()?;
         let last_video_ms = Arc::new(AtomicI64::new(-1));
+        let output_meter = Arc::new(OutputMeter::new(cfg.output_buffer));
         let fanout = Fanout {
             clock: clock.clone(),
             delays: cfg.delays,
+            buffer: cfg.output_buffer,
+            compose_ns: i64::from(cfg.input.reserve_ms) * NS_PER_MS,
+            meter: output_meter.clone(),
             consumers: destinations
                 .iter()
                 .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
@@ -135,6 +142,7 @@ impl Engine {
             is_on_slate: AtomicBool::new(true),
             sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
             delays: Mutex::new(cfg.delays),
+            output_meter,
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
             fanout: Mutex::new(sender),
@@ -219,6 +227,7 @@ impl Engine {
             program_id: self.program_id.clone(),
             uptime_ms: now,
             delays: *lock(&self.delays),
+            output_buffer: self.output_meter.status(),
             contingency_mode: lock(&self.contingency).mode(),
             ingest_health: self.ingest.health(),
             liveness: LivenessMetrics {
@@ -258,6 +267,12 @@ impl Engine {
                 validate_delays(delays)?;
                 *lock(&self.delays) = delays;
                 let _ = lock(&self.fanout).send(FanoutInput::SetDelays(delays));
+            }
+            EngineCommand::SetOutputBuffer { output_buffer } => {
+                output_buffer.validate()?;
+                // Here and not only in the fan-out, so that the answer already shows it.
+                self.output_meter.reconfigure(output_buffer);
+                let _ = lock(&self.fanout).send(FanoutInput::SetOutputBuffer(output_buffer));
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);

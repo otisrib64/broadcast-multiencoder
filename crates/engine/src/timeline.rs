@@ -8,7 +8,7 @@ use bme_core::FrameRate;
 
 pub const NS_PER_MS: i64 = 1_000_000;
 /// Added to every timestamp so B-frame DTS and AAC priming never go negative.
-const TIMELINE_ORIGIN_NS: i64 = 1_000 * NS_PER_MS;
+pub const TIMELINE_ORIGIN_NS: i64 = 1_000 * NS_PER_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {

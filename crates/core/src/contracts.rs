@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audio_mapping::{AudioMappingStatus, AudioMappingUpdate};
-use crate::delay::DelayConfig;
+use crate::delay::{DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 
 /// Canonical internal audio sample rate across all buses (Hz).
@@ -153,6 +153,24 @@ pub struct InputSyncStatus {
     pub frames_repeated_total: u64,
 }
 
+/// The output buffer, and how evenly the encoder delivers. The swing is measured even while it is off.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutputBufferStatus {
+    pub enabled: bool,
+    pub ms: u32,
+    /// How long pictures wait in the buffer right now. The latency grows by a little less, because
+    /// without the buffer they wait for their sound in the multiplexer.
+    pub holding_ms: f64,
+    /// Shortest wait since the buffer was set; negative: something left late.
+    pub lowest_margin_ms: Option<f64>,
+    /// Units that left late because the buffer was too short.
+    pub late_units_total: u64,
+    /// Difference between the fastest and the slowest picture of the last minute, before the buffer.
+    pub swing_ms: f64,
+    /// Highest swing since the start or since the buffer was set.
+    pub highest_swing_ms: f64,
+}
+
 /// Cumulative destination snapshot; counters never reset on reconnect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationStatus {
@@ -170,6 +188,7 @@ pub struct EngineStatus {
     pub program_id: String,
     pub uptime_ms: u64,
     pub delays: DelayConfig,
+    pub output_buffer: OutputBufferStatus,
     pub contingency_mode: ContingencyMode,
     pub ingest_health: IngestHealth,
     pub liveness: LivenessMetrics,
@@ -191,6 +210,9 @@ pub enum EngineCommand {
     },
     SetDelays {
         delays: DelayConfig,
+    },
+    SetOutputBuffer {
+        output_buffer: OutputBufferConfig,
     },
     SetGain {
         update: AudioGainMatrix,
