@@ -197,6 +197,8 @@ pub struct EngineStatus {
     pub liveness: LivenessMetrics,
     pub input_sync: InputSyncStatus,
     pub destinations: Vec<DestinationStatus>,
+    #[serde(default)]
+    pub audio_peak_dbfs: Vec<f32>,
     pub audio_mapping: AudioMappingStatus,
 }
 

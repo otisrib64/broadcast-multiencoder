@@ -21,7 +21,8 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 
 | Field | Values | Meaning |
 |---|---|---|
-| `type` | `srt` | The only input implemented today |
+| `type` | `srt`, `decklink` | DeckLink is an experimental SDI capture path |
+| `device_number` | zero-based integer | Required for DeckLink. Selects the same sub-device for video and embedded audio. [Routing and requirements](audio-matrix.md#embedded-sdi) |
 | `mode` | `listener` (default), `caller` | Wait for the sender, or call it |
 | `port_env` | variable name | UDP port, for `listener` |
 | `url_env` | variable name | `srt://` address, for `caller` |

@@ -147,6 +147,10 @@ impl ProgramFeed {
         }
     }
 
+    pub fn reset_recovery(&self) {
+        lock(&self.video_input).contingency.reset_recovery();
+    }
+
     pub fn contingency_mode(&self) -> bme_core::ContingencyMode {
         lock(&self.video_input).contingency.mode()
     }
@@ -259,6 +263,7 @@ pub struct ProgramPipeline {
     tracks: Arc<Vec<TrackChain>>,
     mixers: Mixers,
     clipped_samples: Arc<AtomicU64>,
+    peaks: Arc<Mutex<Vec<f32>>>,
     last_keyframe_request_ms: AtomicU64,
     clock: ProgramClock,
 }
@@ -424,12 +429,14 @@ impl ProgramPipeline {
         let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
         follow_switch(&[live_video_pad], Medium::Video, &air_switch);
         follow_switch(&live_audio_pads, Medium::Audio, &air_switch);
+        let peaks = Arc::new(Mutex::new(vec![0.0; usize::from(channels)]));
         mix_bus_into_tracks(
             &bus_sink,
             channels,
             tracks.clone(),
             mixers.clone(),
             clipped_samples.clone(),
+            peaks.clone(),
         );
 
         let feed = Arc::new(ProgramFeed {
@@ -451,6 +458,7 @@ impl ProgramPipeline {
             tracks,
             mixers,
             clipped_samples,
+            peaks,
             last_keyframe_request_ms: AtomicU64::new(0),
             clock,
         })
@@ -511,6 +519,14 @@ impl ProgramPipeline {
         for (mixer, track) in lock(&self.mixers).iter_mut().zip(mapping.tracks()) {
             mixer.remap(track, ramp_ms);
         }
+    }
+
+    pub fn audio_peak_dbfs(&self) -> Vec<f32> {
+        let peaks = lock(&self.peaks).clone();
+        peaks
+            .into_iter()
+            .map(|peak| 20.0 * peak.max(1e-6).log10())
+            .collect()
     }
 
     pub fn clipped_samples(&self) -> u64 {
@@ -751,12 +767,22 @@ fn build_audio_bus(
     Ok((sources, pads, sink))
 }
 
+fn measure_peaks(samples: &[f32], peaks: &mut [f32]) {
+    peaks.fill(0.0);
+    for frame in samples.chunks_exact(peaks.len()) {
+        for (peak, sample) in peaks.iter_mut().zip(frame) {
+            *peak = peak.max(sample.abs());
+        }
+    }
+}
+
 fn mix_bus_into_tracks(
     bus: &gst_app::AppSink,
     channels: u16,
     tracks: Arc<Vec<TrackChain>>,
     mixers: Mixers,
     clipped_total: Arc<AtomicU64>,
+    peaks: Arc<Mutex<Vec<f32>>>,
 ) {
     let channels = usize::from(channels);
     let callbacks = gst_app::AppSinkCallbacks::builder()
@@ -766,6 +792,7 @@ fn mix_bus_into_tracks(
             let samples = read_f32(buffer).ok_or(gst::FlowError::Error)?;
             let pts = buffer.pts().ok_or(gst::FlowError::Error)?;
             let running_time = running_time_ns(&sample, pts).ok_or(gst::FlowError::Error)?;
+            measure_peaks(&samples, &mut lock(&peaks));
             let mixed: Vec<(Vec<f32>, u64)> = lock(&mixers)
                 .iter_mut()
                 .map(|mixer| mixer.mix(&samples, channels))
@@ -830,7 +857,11 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         "flvmux",
         "rtmp2sink",
     ];
-    let missing: Vec<&str> = base
+    let mut required = base.to_vec();
+    if cfg.input.input_type == bme_core::config::InputType::Decklink {
+        required.extend(["decklinkvideosrc", "decklinkaudiosrc"]);
+    }
+    let missing: Vec<&str> = required
         .into_iter()
         .filter(|name| gst::ElementFactory::find(name).is_none())
         .collect();
@@ -847,6 +878,21 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
 mod tests {
     use super::*;
     use bme_core::config::FreezeConfig;
+
+    #[test]
+    fn measures_each_channel_and_resets_on_silence() {
+        let mut peaks = [0.0; 16];
+        let mut samples = [0.01; 32];
+        for channel in 0..16 {
+            samples[16 + channel] = -((channel + 1) as f32 / 16.0);
+        }
+        measure_peaks(&samples, &mut peaks);
+        for (channel, peak) in peaks.iter().enumerate() {
+            assert_eq!(*peak, (channel + 1) as f32 / 16.0);
+        }
+        measure_peaks(&[0.0; 16], &mut peaks);
+        assert_eq!(peaks, [0.0; 16]);
+    }
 
     #[test]
     fn selects_from_the_ten_latest_input_frames() {

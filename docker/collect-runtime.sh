@@ -12,7 +12,7 @@ DOC=/usr/share/doc/broadcast-multiencoder
 export LD_LIBRARY_PATH="$FFMPEG/lib"
 
 PLUGINS=(
-  app audioconvert audiomixer audioparsers audioresample compositor coreelements deinterlace
+  app audioconvert audiomixer audioparsers audioresample compositor coreelements decklink deinterlace
   flv libav mpegtsdemux mpegtsmux mpg123 nvcodec openh264 png rtmp2 srt videoconvertscale
   videofilter videoparsersbad videorate
 )

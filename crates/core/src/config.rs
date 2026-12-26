@@ -60,6 +60,8 @@ pub enum InputType {
 pub struct InputConfig {
     #[serde(rename = "type")]
     pub input_type: InputType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_number: Option<u16>,
     #[serde(default)]
     pub mode: SrtMode,
     /// UDP port for `mode: listener`.
@@ -529,6 +531,29 @@ impl ProgramConfig {
 
     fn validate_input(&self) -> Result<(), CoreError> {
         let input = &self.input;
+        if input.input_type == InputType::Decklink {
+            if input.device_number.is_none() {
+                return Err(CoreError::invalid_field(
+                    "input.device_number",
+                    "required for DeckLink",
+                ));
+            }
+            if input
+                .audio_map
+                .iter()
+                .any(|entry| entry.track != 0 || entry.channel >= 16)
+            {
+                return Err(CoreError::invalid_field(
+                    "input.audio_map",
+                    "DeckLink uses track 0 and channels 0..=15",
+                ));
+            }
+        } else if input.device_number.is_some() {
+            return Err(CoreError::invalid_field(
+                "input.device_number",
+                "requires DeckLink",
+            ));
+        }
         let env_refs = [
             ("input.port_env", &input.port_env),
             ("input.url_env", &input.url_env),
@@ -801,6 +826,25 @@ mod tests {
     const EXAMPLE_YAML: &str = include_str!("../../../config/examples/program-example.yaml");
     const BASELINE_8CH_YAML: &str =
         include_str!("../../../config/examples/program-4x-8ch-cbr.yaml");
+
+    #[test]
+    fn validates_decklink_embedded_audio_positions() {
+        let mut cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        cfg.input.input_type = InputType::Decklink;
+        cfg.input.audio_map = vec![AudioMapEntry {
+            track: 0,
+            channel: 15,
+            to: 1,
+        }];
+        assert!(cfg.validate_input().is_err());
+        cfg.input.device_number = Some(0);
+        assert!(cfg.validate_input().is_ok());
+        cfg.input.audio_map[0].channel = 16;
+        assert!(cfg.validate_input().is_err());
+        cfg.input.audio_map[0].channel = 0;
+        cfg.input.audio_map[0].track = 1;
+        assert!(cfg.validate_input().is_err());
+    }
 
     #[test]
     fn validates_freeze_json_and_defaults() {

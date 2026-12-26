@@ -119,7 +119,21 @@ fn passphrase(lookup: EnvLookup, name: Option<&String>) -> Result<Option<String>
     ))
 }
 
-pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<Endpoint, CoreError> {
+pub enum InputSource {
+    Srt(Endpoint),
+    Decklink(u16),
+}
+
+pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSource, CoreError> {
+    if cfg.input.input_type == InputType::Decklink {
+        return cfg
+            .input
+            .device_number
+            .map(InputSource::Decklink)
+            .ok_or_else(|| {
+                CoreError::invalid_field("input.device_number", "required for DeckLink")
+            });
+    }
     let input = &cfg.input;
     let uri = match input.mode {
         SrtMode::Listener => {
@@ -133,7 +147,7 @@ pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<Endpoint
     };
     validate_srt_uri(&uri)?;
     let passphrase = passphrase(lookup, input.passphrase_env.as_ref())?;
-    Ok(Endpoint::new(uri, None, passphrase))
+    Ok(InputSource::Srt(Endpoint::new(uri, None, passphrase)))
 }
 
 pub fn destination_endpoint(
@@ -165,8 +179,8 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
             format!("{what} is not implemented by this engine version"),
         ))
     };
-    if cfg.input.input_type != InputType::Srt {
-        return unsupported("input.type", "non-SRT ingest");
+    if !matches!(cfg.input.input_type, InputType::Srt | InputType::Decklink) {
+        return unsupported("input.type", "NDI or ST 2110 ingest");
     }
     if cfg.input.video.color.is_hdr() {
         return unsupported("input.video.color", "HDR");
@@ -214,10 +228,10 @@ mod tests {
     fn resolves_endpoints_and_redacts_their_secrets_verbatim() {
         let cfg = ProgramConfig::from_yaml_str(YAML).unwrap();
         ensure_supported(&cfg).unwrap();
-        assert_eq!(
-            input_endpoint(&cfg, &env).unwrap().uri,
-            "srt://0.0.0.0:9001?mode=listener"
-        );
+        let InputSource::Srt(input) = input_endpoint(&cfg, &env).unwrap() else {
+            panic!("expected SRT input");
+        };
+        assert_eq!(input.uri, "srt://0.0.0.0:9001?mode=listener");
         let rtmp = destination_endpoint(&cfg.destinations[0], &env).unwrap();
         assert_eq!(rtmp.uri, "rtmp://ingest.example/live/k3y-s3cret");
         assert_eq!(

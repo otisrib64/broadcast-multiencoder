@@ -41,12 +41,12 @@ class CheckFailed(AssertionError):
 
 
 def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int, calls_sender: bool,
-                 srt_codec: str = "h264", rtmp_codec: str = "h264") -> str:
+                 srt_codec: str = "h264", rtmp_codec: str = "h264", channels: int = 8) -> str:
     scan = "1080i5994" if interlaced else f"{PROGRESSIVE_HEIGHT}p5994"
     height = 1080 if interlaced and not deinterlace else PROGRESSIVE_HEIGHT
     fps, gop = ("30000/1001", 30) if interlaced and not deinterlace else ("60000/1001", 60)
     audio_map = "\n".join(
-        f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(8)
+        f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(channels)
     )
     def video_profile(codec: str) -> str:
         return f"""
@@ -81,7 +81,7 @@ contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, r
 video_profiles:{profiles}
 destinations:
   - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {srt_codec},
-      audio_format: aac-4x2, transport_bitrate_kbps: 8000,
+      audio_format: aac-{channels // 2}x2, transport_bitrate_kbps: {9000 if channels == 16 else 8000},
       reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }} }}
   - id: rtmp
     protocol: {"rtmp" if rtmp_codec == "h264" else "ertmp"}
@@ -184,7 +184,7 @@ class Rig:
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
                  network: Sequence[str] = (), has_rollover: bool = False, is_contribution: bool = False,
                  calls_sender: bool = False, is_output_listener: bool = False, keeps_state: bool = False,
-                 srt_codec: str = "h264", rtmp_codec: str = "h264") -> None:
+                 srt_codec: str = "h264", rtmp_codec: str = "h264", channels: int = 8) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in self.dir.rglob("*.*"):
@@ -204,7 +204,7 @@ class Rig:
         self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
         self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms, calls_sender,
-                                             srt_codec, rtmp_codec))
+                                             srt_codec, rtmp_codec, channels))
         # MPEG-TS has no final mapping for AV1.
         self.recording = "mp4" if rtmp_codec == "av1" else "ts"
         self.codecs = {"SRT": srt_codec, "RTMP": rtmp_codec}

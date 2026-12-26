@@ -46,6 +46,8 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 
 ## Sound and picture
 
+Each online program exposes `engine.status.audio_peak_dbfs` in `GET /api/v1/programs`. The engine exposes the same array directly in `GET /v1/status`. Index 0 is program channel 1. Each value is the sample peak in dBFS of the latest 48 kHz bus block after contingency muting and before destination gains. Silence has a floor of −120 dBFS. An older engine may provide an empty array. Polling can miss transients. These values are instantaneous telemetry, with no automatic corrective action.
+
 The state of each program has `input_sync`, which says how well the input keeps time:
 
 | Field | Meaning |

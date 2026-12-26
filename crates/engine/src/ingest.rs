@@ -24,7 +24,7 @@ use crate::mixer::{route_to_bus, Route};
 use crate::program::{describe_error, lock, read_f32, ProgramFeed};
 use crate::psi::ProgramMapReader;
 use crate::servo::ClockServo;
-use crate::settings::Endpoint;
+use crate::settings::{Endpoint, InputSource};
 
 const NEVER: i64 = -1;
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
@@ -103,7 +103,7 @@ impl IngestMonitor {
 }
 
 pub struct Ingest {
-    endpoint: Endpoint,
+    endpoint: InputSource,
     latency_ms: u32,
     reserve_ms: u32,
     interlaced: bool,
@@ -133,7 +133,7 @@ fn group_routes(map: &[AudioMapEntry]) -> Vec<Vec<Route>> {
 impl Ingest {
     pub fn new(
         cfg: &ProgramConfig,
-        endpoint: Endpoint,
+        endpoint: InputSource,
         clock: ProgramClock,
         feed: Arc<ProgramFeed>,
         monitor: Arc<IngestMonitor>,
@@ -166,13 +166,19 @@ impl Ingest {
             let started = Instant::now();
             let reason = match self.run_session(shutdown) {
                 Ok(()) => return,
-                Err(err) => self.endpoint.redactor.apply(&format!("{err:#}")),
+                Err(err) => match &self.endpoint {
+                    InputSource::Srt(peer) => peer.redactor.apply(&format!("{err:#}")),
+                    InputSource::Decklink(_) => format!("{err:#}"),
+                },
             };
             release_freed_memory();
             let had_video = started.elapsed() > Duration::from_secs(5)
                 && self.monitor.last_frame_ms().is_some();
             attempt = if had_video { 1 } else { attempt + 1 };
-            let wait = self.endpoint.retry_wait(CALLER_RETRY, attempt, 0.5);
+            let wait = match &self.endpoint {
+                InputSource::Srt(peer) => peer.retry_wait(CALLER_RETRY, attempt, 0.5),
+                InputSource::Decklink(_) => Duration::from_secs(2),
+            };
             log_event(
                 Level::Warn,
                 "ingest_session_ended",
@@ -190,13 +196,20 @@ impl Ingest {
         self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.client_since_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.set_degraded(None);
-        let pipeline = self.build_session()?;
+        let pipeline = match &self.endpoint {
+            InputSource::Srt(peer) => self.build_session(peer)?,
+            InputSource::Decklink(device) => self.build_decklink(*device)?,
+        };
         let _teardown = NullOnDrop(pipeline.clone());
         pipeline
             .set_state(gst::State::Playing)
             .context("ingest pipeline rejected PLAYING")?;
         let bus = pipeline.bus().context("ingest bus")?;
-        let kinds = [gst::MessageType::Error, gst::MessageType::Application];
+        let kinds = [
+            gst::MessageType::Error,
+            gst::MessageType::Application,
+            gst::MessageType::Eos,
+        ];
         let mut first_bytes_ms = None;
         loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -207,6 +220,9 @@ impl Ingest {
                     gst::MessageView::Error(err) => bail!("{}", describe_error(err)),
                     _ => bail!("sender disconnected"),
                 }
+            }
+            if matches!(self.endpoint, InputSource::Decklink(_)) {
+                continue;
             }
             let last_bytes = self.monitor.last_bytes_ms.load(Ordering::Relaxed);
             let now = self.clock.now_ms() as i64;
@@ -228,16 +244,38 @@ impl Ingest {
         }
     }
 
-    fn build_session(self: &Arc<Self>) -> Result<gst::Pipeline> {
+    fn build_decklink(self: &Arc<Self>, device: u16) -> Result<gst::Pipeline> {
+        let pipeline = gst::Pipeline::with_name("decklink");
+        self.clock.attach(&pipeline);
+        let canvas = self.feed.video_caps().context("program canvas caps")?;
+        let (video, audio) = decklink_sources(device, self.deinterlace)?;
+        video
+            .by_name("canvas")
+            .context("DeckLink canvas")?
+            .set_property("caps", &canvas);
+        let source = video.by_name("capture").context("DeckLink input")?;
+        let feed = self.feed.clone();
+        source.connect_notify(Some("signal"), move |source, _| {
+            if !source.property::<bool>("signal") {
+                feed.reset_recovery();
+            }
+        });
+        pipeline.add_many([&video, &audio])?;
+        self.receive_video(&video)?;
+        self.receive_audio(&audio, || Some(0))?;
+        Ok(pipeline)
+    }
+
+    fn build_session(self: &Arc<Self>, peer: &Endpoint) -> Result<gst::Pipeline> {
         let pipeline = gst::Pipeline::with_name("ingest");
         self.clock.attach(&pipeline);
         let source = gst::ElementFactory::make("srtsrc")
-            .property("uri", &self.endpoint.uri)
+            .property("uri", &peer.uri)
             .property("latency", self.latency_ms as i32)
             .property("auto-reconnect", false)
             .build()
             .context("create srtsrc")?;
-        if let Some(passphrase) = &self.endpoint.passphrase {
+        if let Some(passphrase) = &peer.passphrase {
             source.set_property("passphrase", passphrase);
         }
         let demux = gst::ElementFactory::make("tsdemux")
@@ -406,9 +444,13 @@ impl Ingest {
             .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
             .build();
         normalize_color(&branch, canvas)?;
+        self.receive_video(&branch)
+    }
+
+    fn receive_video(self: &Arc<Self>, branch: &gst::Bin) -> Result<()> {
         let ingest = self.clone();
         let mut checked_caps: Option<gst::Caps> = None;
-        on_sample(&branch, move |sample| {
+        on_sample(branch, move |sample| {
             if checked_caps.as_ref().map(|c| c.as_ref()) != sample.caps() {
                 checked_caps = sample.caps_owned();
                 ingest.check_scan_type(sample);
@@ -466,10 +508,21 @@ impl Ingest {
                  ! appsink name=out sync=false async=false"
             ),
         )?;
-        let ingest = self.clone();
         let audio_pids = audio_pids.clone();
+        // A PMT update can move a PID to another track during a session.
+        self.receive_audio(&branch, move || {
+            lock(&audio_pids).iter().position(|&known| known == pid)
+        })
+    }
+
+    fn receive_audio(
+        self: &Arc<Self>,
+        branch: &gst::Bin,
+        track_index: impl Fn() -> Option<usize> + Send + 'static,
+    ) -> Result<()> {
+        let ingest = self.clone();
         let mut playing: Option<(usize, ClockServo)> = None;
-        on_sample(&branch, move |sample| {
+        on_sample(branch, move |sample| {
             let channels = sample
                 .caps()
                 .and_then(|caps| caps.structure(0)?.get::<i32>("channels").ok())
@@ -477,8 +530,7 @@ impl Ingest {
             let (Some(buffer), Some(channels)) = (sample.buffer(), channels) else {
                 return;
             };
-            // Looked up every time: a new PID may move this one to another track.
-            let track = lock(&audio_pids).iter().position(|&known| known == pid);
+            let track = track_index();
             let Some((track, routes)) = track.and_then(|t| Some((t, ingest.routes.get(t)?))) else {
                 return;
             };
@@ -492,6 +544,24 @@ impl Ingest {
             }
         })
     }
+}
+
+fn decklink_sources(device: u16, deinterlace: bool) -> Result<(gst::Bin, gst::Bin)> {
+    let fields = if deinterlace {
+        "deinterlace fields=all !"
+    } else {
+        ""
+    };
+    let video = gst::parse::bin_from_description(&format!(
+        "decklinkvideosrc name=capture device-number={device} connection=sdi mode=auto drop-no-signal-frames=true \
+         ! queue ! {fields} videoconvert ! capsfilter name=canvas ! appsink name=out sync=false async=false"
+    ), false)?;
+    let audio = gst::parse::bin_from_description(&format!(
+        "decklinkaudiosrc device-number={device} connection=embedded channels=16 \
+         ! queue ! audioconvert ! audio/x-raw,channels=16,format=F32LE,rate=48000,layout=interleaved,channel-mask=(bitmask)0x0 \
+         ! appsink name=out sync=false async=false"
+    ), false)?;
+    Ok((video, audio))
 }
 
 /// glibc keeps the memory of a closed session's frames. Reconnections spread over a long event
@@ -662,6 +732,42 @@ fn on_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_sixteen_embedded_channels_from_one_interleaved_track() {
+        let map = (0..16)
+            .map(|channel| AudioMapEntry {
+                track: 0,
+                channel,
+                to: 16 - channel,
+            })
+            .collect::<Vec<_>>();
+        let routes = group_routes(&map);
+        let input = (0..32).map(|sample| sample as f32).collect::<Vec<_>>();
+        let bus = route_to_bus(&input, 16, &routes[0], 16);
+        assert_eq!(
+            bus[..16],
+            input[..16].iter().rev().copied().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bus[16..],
+            input[16..].iter().rev().copied().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the GStreamer DeckLink plugin"]
+    fn builds_decklink_capture_branches() {
+        gst::init().unwrap();
+        for deinterlace in [false, true] {
+            let (video, audio) = decklink_sources(2, deinterlace).unwrap();
+            let capture = video.by_name("capture").unwrap();
+            assert!(capture.property::<bool>("drop-no-signal-frames"));
+            assert_eq!(capture.property::<i32>("device-number"), 2);
+            assert!(capture.has_property("signal"));
+            assert!(audio.by_name("out").is_some());
+        }
+    }
 
     #[test]
     fn picks_the_first_decoder_that_takes_the_profile() {

@@ -4,6 +4,10 @@
 
 The engine runs end to end and has survived 27 h of injected failures on a GPU. **It has not been on air yet.** Try it in parallel with what you use today, not instead of it.
 
+## Engineering priorities
+
+The [audio plan](audio-matrix.md#qualification-and-priorities) prioritizes 16-channel transmission and reception, per-channel API peaks and embedded SDI routing. The [video plan](video-roadmap.md) prioritizes 1080p59.94 and deinterlacing first, with universal format conversion as the long-term goal. The release pilot still requires field evidence.
+
 ## Next
 
 | | Step | Done when |
@@ -11,13 +15,13 @@ The engine runs end to end and has survived 27 h of injected failures on a GPU. 
 | 1 | **27 h soak** on a GPU, with failures | **Done** on 25 December 2026 ([result](measurements.md#27-hours-with-failures)) |
 | 2 | **Free audio mapping inside each program** ([how](#free-audio-mapping-inside-each-program)) | **Done**, in the next version: any of the 8 channels goes to any position of any output, on air, in one command, proven by a test |
 | 3 | **Off-air pilot** with 8 audio channels, next to a production encoder, with a real SRT receiver | Several full events without intervention |
-| 4 | **Event API** ([sketch](#after-the-pilot-an-event-api)) | Another system can read what happened, where, when, how, and why |
+| 4 | **Audio telemetry and SDI routing** | Confirm 16 individual peaks and channel positions on a real DeckLink |
 | 5 | **16 audio channels** per program ([what is missing](#and-then-from-8-to-16-audio-channels)) | All 16 arrive in the right place in the long tests |
 | 6 | **AV1, H.264, and H.265 outputs** ([what is missing](#output-codecs-h264-and-av1-first)) | A program can use any of the three, tested from end to end |
 
 `v1.0.0` comes after step 3.
 
-Later, without a date: SDI input with Blackmagic DeckLink (no card to test with yet), several GPUs and network cards, NDI, OMT, ST 2110, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
+Later, without a date: physical qualification of DeckLink capture, several GPUs and network cards, NDI, OMT, ST 2110, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
 
 ### Free audio mapping inside each program
 
@@ -27,7 +31,7 @@ It works on air, in one command, through the [API](api.md#audio-mapping). The AP
 
 ### After the pilot: an event API
 
-The priority is not the alarm, it is the information. The encoder reports each event through the API, almost like a log, and any other system decides what to do with it: play a sound, light a lamp, send a message, or investigate later. The encoder itself does not need to sound anything.
+Event triggers remain under study. Prioritize reporting and operator control. The encoder reports each event through the API, almost like a log, and any other system decides what to do with it: play a sound, light a lamp, send a message, or investigate later. The encoder itself does not need to sound anything.
 
 A first sketch to discuss, on paper before any code:
 
@@ -48,11 +52,11 @@ Today the API gives the current state and metrics, but no list of events, and it
 
 ### And then: from 8 to 16 audio channels
 
-Each of the 4 programs goes from 8 to 16 channels, with the same free mapping and the same events. The engine already accepts 16 on input, and `aac-8x2` sends them over SRT as eight stereo tracks. Missing: the long tests with 16 channels, and a real SRT receiver that reads all of them.
+Each of the 4 programs goes from 8 to 16 channels, with the same free mapping and the same events. The engine already accepts 16 on input, and `aac-8x2` sends them over SRT as eight stereo tracks. The [CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) exposed losses. Long qualification and a physical SRT receiver remain pending.
 
-### Output codecs: H.264 and AV1 first
+### Output codecs: H.264, H.265 and AV1
 
-This is about the **output**. The focus is H.264, which every receiver accepts, and AV1, for more quality at the same bitrate. H.265 stays available as a third option.
+This is about the **output**. All three codecs have very high priority. Qualify each transport and receiver separately.
 
 | Output codec | Today | Missing |
 |---|---|---|
@@ -108,7 +112,7 @@ Everything an operator can set should be readable and controllable through the A
 | **Audio mapping** | Any channel to any position of each destination, with its gain, on air | Adding or removing tracks |
 | **Outputs** | Start, stop, and reconnect | Add, remove, and edit |
 | **Resolution, frame rate, and bitrate** | | All: they are in the program file, read at startup |
-| **Monitoring** | State, live updates, and metrics | Events, audio levels, and picture preview |
+| **Monitoring** | State, live updates, per-channel peaks and metrics | Events and picture preview |
 
 **Each destination has its own address, picture quality, and audio mix.** Changing one does not change the others. The delay belongs to the program and is the same for all of its destinations.
 
@@ -199,7 +203,7 @@ The focus is encoding. One day a separate project may receive the SRT outputs an
 
 ## Known limitations
 
-- SRT is the only input.
+- SRT is the qualified input path in the lab. Experimental DeckLink capture requires hardware qualification.
 - 1080i input leaves as 1080p59.94 ([why](hardware.md#1080i)).
 - An RTMP destination carries one stereo mix. Use SRT for more channels.
 - There is no pass-through: the input is always decoded and encoded again.

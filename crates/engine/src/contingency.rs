@@ -52,6 +52,11 @@ impl Contingency {
         self.mode = mode;
     }
 
+    pub fn reset_recovery(&mut self) {
+        self.last_return_ms = None;
+        self.healthy_since_ms = None;
+    }
+
     /// Count distinct input frames, never supervisor ticks or compositor repeats.
     pub fn accept_frame(&mut self, now_ms: u64) -> bool {
         let Some(freeze) = self.freeze else {

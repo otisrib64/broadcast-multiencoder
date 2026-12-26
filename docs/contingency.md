@@ -34,7 +34,7 @@ To freeze on confirmed loss, use this section in the program file and restart th
 
 With `"freeze": {}` the same defaults apply. The compositor holds the most recent picture during the confirmation window. Once loss is confirmed, the engine mutes audio and holds the selected picture. Frame 1 is the latest, 2 the previous one, and 10 the oldest in the ten-frame history. If the history is shorter, the oldest available frame is used.
 
-The initial slate still uses `recovery_confirm_ms`. After a freeze, automatic recovery displays the Nth new input frame (1–10). A gap of 250 ms or the loss timeout, whichever is shorter, restarts the count. Repeated output pictures do not count. Manual recovery waits for `force_live`, which overrides the frame count. The current input is SRT.
+The initial slate still uses `recovery_confirm_ms`. After a freeze, automatic recovery displays the Nth new input frame (1–10). A gap of 250 ms or the loss timeout, whichever is shorter, restarts the count. Repeated output pictures do not count. Manual recovery waits for `force_live`, which overrides the frame count. DeckLink drops frames marked as missing signal and resets the count on signal loss. Hardware validation is pending.
 
 ## What contingency does not cover
 

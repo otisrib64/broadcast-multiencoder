@@ -51,6 +51,7 @@ fn engine_status(program_id: &str) -> EngineStatus {
         contingency_mode: Default::default(),
         ingest_health: IngestHealth::Locked,
         input_sync: Default::default(),
+        audio_peak_dbfs: vec![-20.0; 16],
         liveness: Default::default(),
         destinations,
         audio_mapping: AudioMappingStatus {
@@ -178,6 +179,10 @@ async fn mirrors_live_engine_status_without_secrets() {
     assert_eq!(status, StatusCode::OK);
     let programs = parse(&body);
     assert_eq!(programs[0]["engine"]["link"], "online");
+    assert_eq!(
+        programs[0]["engine"]["status"]["audio_peak_dbfs"],
+        serde_json::json!(vec![-20.0; 16])
+    );
     assert_eq!(
         programs[0]["engine"]["status"]["ingest_health"]["status"],
         "locked"

@@ -4,6 +4,20 @@ December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Every n
 
 **Not measured:** a real SRT receiver, any other GPU, and DeckLink.
 
+## 16-channel SRT pilot on CPU, 26 December 2026
+
+Linux arm64 VM, x264, one program, eight stereo AAC tracks, software sender and receiver. These measurements are separate from the 4070 Ti runs.
+
+| Check | Live generation, 1080p59.94 | Recorded source replay, 720p59.94 |
+|---|---|---|
+| Duration and load | 301 s, synthetic source, encoder and receiver on the same VM, other build activity | Short 22 s capture, isolated replay |
+| Sender replacement to live | 4.15 s | 3.94 s |
+| Audio integrity | All three sampled content checks failed, including missing tones and A/V offsets in the hundreds of ms | All 16 tones and levels passed before and after replacement |
+| Timing | Five complete transport segments, 11,517 dropped input frames | All eight AAC timelines monotonic, max step 21.345 ms, zero late audio blocks, seven dropped input frames |
+| First pair A/V offset | Outside the 21 ms budget | −0.11 ms before, −7.76 ms after |
+
+The 16 API peaks were close to −20 dBFS in a live snapshot even though decoded output failed later. The two runs differ in load, source and raster. They do not isolate the cause. Repeat with a separate generator at 1080p59.94 before proceeding to the [27-hour qualification plan](audio-matrix.md#qualification-and-priorities).
+
 ## Density
 
 Production image on a server with 12 CPU threads, 1080p59.94, 6 Mbps CBR, 8 audio channels.
