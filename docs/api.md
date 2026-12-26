@@ -19,7 +19,7 @@ Every command answers with the new state of the program.
 | `POST /programs/{id}/start`, `/stop` | | All destinations on or off air. Input and encoder keep running |
 | `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto` |
 | `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | A missing field becomes 0 |
-| `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 100}` | Turns the [output buffer](#output-buffer) on or off. Without `ms` it is 100 |
+| `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 50}` | Turns the [output buffer](#output-buffer) on or off. Without `ms` it is 50 |
 | `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination |
 | `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
 | `GET /programs/{id}/audio/mapping` | | The mapping on air ([below](#audio-mapping)) |
@@ -65,11 +65,11 @@ The state of each program has `output_buffer` ([what it does](configuration.md#o
 | Field | Meaning |
 |---|---|
 | `enabled`, `ms` | The setting in use |
-| `holding_ms` | How long pictures wait in the buffer right now |
+| `holding_ms` | How long pictures wait in the buffer right now, without the configured delay |
 | `lowest_margin_ms` | Shortest wait since the buffer was set. Close to 0: make it longer. Negative: something left late |
 | `late_units_total` | Frames and sound blocks that left late because the buffer was too short. The log has an `output_late` line, at most one every 10 s |
-| `swing_ms` | Difference between the fastest and the slowest picture of the last minute, before the buffer. **Measured even while it is off**, to show whether you need it |
-| `highest_swing_ms` | The highest since the start or since the buffer was set. Losing the input counts too |
+| `swing_ms` | How uneven the encoder delivered in the last minute: slowest minus fastest unit of the worst stream, before the buffer. **Measured even while it is off**, to show whether you need it |
+| `highest_swing_ms` | The highest since the start or since the buffer or the delays were set. Losing the input counts too |
 
 Like the delays, it goes back to the program file after a restart.
 
@@ -119,7 +119,7 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 | `bme_program_ingest_locked` | 0: no healthy input |
 | `bme_contingency_slate_active` | 1: viewers see the slate |
 | `bme_destination_state` | the `streaming` state is 0 |
-| `bme_ingest_frames_dropped_total`, `bme_destination_dropped_units_total` | increasing |
+| `bme_ingest_frames_dropped_total`, `bme_ingest_audio_late_total`, `bme_destination_dropped_units_total` | increasing |
 | `bme_audio_clipped_samples_total` | increasing: the mix is too loud |
 | `bme_output_late_units_total` | increasing: the output buffer is too short |
 | `bme_input_sync_level` | 2: sound and picture are drifting apart |

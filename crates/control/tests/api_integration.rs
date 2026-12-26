@@ -230,7 +230,7 @@ async fn forwards_commands_and_returns_the_confirmed_state() {
     let live = &parse(&last)["engine"]["status"];
     assert_eq!(live["delays"]["audio_ms"], 165);
     assert_eq!(live["output_buffer"]["enabled"], true);
-    assert_eq!(live["output_buffer"]["ms"], 100);
+    assert_eq!(live["output_buffer"]["ms"], 50);
     assert_eq!(live["contingency_mode"], "force_slate");
     assert_eq!(live["destinations"][0]["state"]["state"], "connecting");
 }

@@ -61,7 +61,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-const PROGRAM_METRICS: [ProgramMetric; 22] = [
+const PROGRAM_METRICS: [ProgramMetric; 23] = [
     (
         "bme_engine_uptime_ms",
         "gauge",
@@ -95,7 +95,7 @@ const PROGRAM_METRICS: [ProgramMetric; 22] = [
     (
         "bme_output_swing_ms",
         "gauge",
-        "Difference between the fastest and the slowest picture of the last minute, before the output buffer.",
+        "How uneven the encoder delivered in the last minute, before the output buffer.",
         |s| Some(s.output_buffer.swing_ms.round() as u64),
     ),
     (
@@ -133,6 +133,12 @@ const PROGRAM_METRICS: [ProgramMetric; 22] = [
         "counter",
         "Ingest frames that arrived too late for the program.",
         |s| Some(s.liveness.ingest_frames_dropped_total),
+    ),
+    (
+        "bme_ingest_audio_late_total",
+        "counter",
+        "Blocks of input sound that arrived too late for the program.",
+        |s| Some(s.liveness.ingest_audio_late_total),
     ),
     (
         "bme_input_sync_level",

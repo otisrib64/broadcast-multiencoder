@@ -427,10 +427,15 @@ def output_buffer(rig: Rig, report: Report) -> None:
     finish(report, rig)
     live_at, live_end = live_spans(report, "SRT", capture)[0]
     windows = {"on": (live_at + 7, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
+    for name, received in (("SRT", capture), ("RTMP", rig.rtmp_recordings()[0])):
+        for selector in ("v:0", "a:0"):
+            line = analyze_timeline(received, selector)
+            report.check(f"{name}: {selector} in order while the buffer goes on and off", line.non_monotonic_dts == 0,
+                         f"{line.non_monotonic_dts} regressions, longest gap {line.max_gap_ms:.0f} ms")
     for label, (start, window) in windows.items():
         live = cut(capture, start, 4, window)
-        check_continuous(report, f"SRT with the buffer {label}", live)
-        check_sync(report, f"SRT with the buffer {label}", live)
+        check_continuous(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
+        check_sync(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
 
 
 def freeze_sender(rig: Rig) -> float:
@@ -541,7 +546,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "operator_commands": (operator_commands, {}),
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
-        "output_buffer": (output_buffer, {}),
+        "output_buffer": (output_buffer, {"bframes": bframes}),
         "uneven_sender": (uneven_sender, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
@@ -555,6 +560,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         available["av1_destination_loss"] = (destination_loss, {"rtmp_codec": "av1"})
     if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
+        available["output_buffer_interlaced"] = (output_buffer, {"interlaced": True, "bframes": bframes})
     return available
 
 

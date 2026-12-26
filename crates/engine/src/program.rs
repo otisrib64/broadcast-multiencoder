@@ -75,6 +75,7 @@ pub struct ProgramFeed {
     audio: Vec<gst_app::AppSrc>,
     latency_ns: i64,
     late_frames: AtomicU64,
+    late_audio_blocks: AtomicU64,
     frame_lock: Mutex<FrameLock>,
     pub sync: SyncMeter,
     absent_tracks: Mutex<AbsentTracks>,
@@ -85,10 +86,13 @@ impl ProgramFeed {
         self.video.caps()
     }
 
+    fn is_late(&self, running_time_ns: i64) -> bool {
+        running_time_ns + self.latency_ns < self.clock.now_ns()
+    }
+
     /// Queues a decoded frame for presentation at `running_time_ns`.
     pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) {
-        let is_late = running_time_ns + self.latency_ns < self.clock.now_ns();
-        if is_late {
+        if self.is_late(running_time_ns) {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
         }
         // A taken slot means the sender runs faster than the program: one frame slips.
@@ -113,6 +117,9 @@ impl ProgramFeed {
         if attendance.is_unconfirmed {
             return;
         }
+        if self.is_late(bus_block.at_ns) {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+        }
         let mut buffer = f32_buffer(&bus_block.samples);
         if let Some(writable) = buffer
             .get_mut()
@@ -122,6 +129,10 @@ impl ProgramFeed {
             writable.set_flags(gst::BufferFlags::RESYNC);
         }
         push_stamped(source, buffer, bus_block.at_ns);
+    }
+
+    pub fn late_audio_blocks(&self) -> u64 {
+        self.late_audio_blocks.load(Ordering::Relaxed)
     }
 
     /// Frames that missed their slot (late arrival) or overflowed the raw queue.
@@ -364,6 +375,7 @@ impl ProgramPipeline {
             audio: live_audio,
             latency_ns,
             late_frames: AtomicU64::new(0),
+            late_audio_blocks: AtomicU64::new(0),
             frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
             sync: SyncMeter::default(),
             absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.unwrap_or(0))),

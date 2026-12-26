@@ -48,9 +48,9 @@ Off by default. The encoder normally sends each frame as soon as it is ready, so
 | Field | Values | Meaning |
 |---|---|---|
 | `enabled` | `true`, `false` | |
-| `ms` | default 100, 50 to 2000 | Counted from the end of `input.reserve_ms`, so the longest wait for the input is already covered and this part is for the encoder. Frames held by `lookahead` need more |
+| `ms` | default 50, 20 to 2000 | How long the encoder may hang. The input reserve, B-frames, and `lookahead` are added by themselves, so a sender that hangs for less than `input.reserve_ms` is covered too |
 
-In a test with the default values, the total latency went from 0.48 s to 0.75 s. It can change on air through the [API](api.md#output-buffer), which also shows how much of it is in use. Turning it on or off interrupts the picture for a moment.
+A sender that hung for 150 ms made the pace of the output vary by 177 ms without the buffer and 25 ms with it. The price is about 0.25 s more latency with the default values; a shorter `reserve_ms` lowers it and protects less. It can change on air through the [API](api.md#output-buffer), which also shows how much of it is in use. Turning it on or off interrupts sound and picture for about 0.3 s.
 
 It does not cover the network after the encoder: that is the job of the SRT window.
 

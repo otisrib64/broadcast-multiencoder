@@ -28,8 +28,10 @@ impl Stamp {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Retimed {
     Emit(Stamp),
-    /// The unit cannot be sent without breaking DTS order or decodability.
-    Drop,
+    /// The timeline has not passed what was already sent.
+    TooEarly,
+    /// Not decodable without a keyframe.
+    NeedsKeyframe,
 }
 
 pub struct Retimer {
@@ -61,16 +63,8 @@ impl Retimer {
         }
     }
 
-    pub fn delay_ns(&self) -> i64 {
-        self.delay_ns
-    }
-
     pub fn set_delay_ms(&mut self, delay_ms: u32) {
         self.delay_ns = i64::from(delay_ms) * NS_PER_MS;
-    }
-
-    pub fn is_awaiting_keyframe(&self) -> bool {
-        self.awaiting_keyframe
     }
 
     /// A longer delay leaves a forward gap. A shorter one drops units until the
@@ -79,10 +73,10 @@ impl Retimer {
         let out = stamp.shifted(TIMELINE_ORIGIN_NS + self.correction_ns + self.delay_ns);
         if self.last_dts.is_some_and(|last| out.dts <= last) {
             self.awaiting_keyframe = self.needs_keyframe_to_resume;
-            return Retimed::Drop;
+            return Retimed::TooEarly;
         }
         if self.awaiting_keyframe && !is_keyframe {
-            return Retimed::Drop;
+            return Retimed::NeedsKeyframe;
         }
         self.awaiting_keyframe = false;
         self.last_dts = Some(out.dts);
@@ -205,7 +199,7 @@ mod tests {
                 };
                 match r.retime(stamp, key) {
                     Retimed::Emit(out) => Some((out.dts, key)),
-                    Retimed::Drop => None,
+                    Retimed::TooEarly | Retimed::NeedsKeyframe => None,
                 }
             })
             .collect()

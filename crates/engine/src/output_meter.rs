@@ -1,10 +1,11 @@
 //! How evenly encoded units come out of the encoder, and whether the output buffer covers it.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bme_core::{OutputBufferConfig, OutputBufferStatus};
 
-use crate::program::lock;
+use crate::program::{lock, StreamKey};
 use crate::timeline::NS_PER_MS;
 
 /// Starting an encoder takes longer than any later frame.
@@ -17,9 +18,10 @@ const HOLDING_SMOOTHING: f64 = 1.0 / 60.0;
 /// One unit as it leaves the encoder, in nanoseconds.
 pub struct Arrival {
     pub now_ns: i64,
-    pub is_video: bool,
+    pub stream: StreamKey,
     /// Time left until the fixed moment at which the buffer releases it.
     pub margin_ns: i64,
+    pub is_buffered: bool,
 }
 
 /// Least and most time left among some units.
@@ -42,64 +44,73 @@ impl Span {
     }
 }
 
+/// Streams take different times to encode, so each one is compared only with itself.
+#[derive(Default)]
+struct Windows {
+    started_ns: i64,
+    current: HashMap<StreamKey, Span>,
+    previous: HashMap<StreamKey, Span>,
+}
+
+impl Windows {
+    fn include(&mut self, arrival: &Arrival) {
+        if arrival.now_ns - self.started_ns >= HALF_WINDOW_NS {
+            self.previous = std::mem::take(&mut self.current);
+            self.started_ns = arrival.now_ns;
+        }
+        let unit = Span {
+            least_ns: arrival.margin_ns,
+            most_ns: arrival.margin_ns,
+        };
+        let known = self.current.get(&arrival.stream).copied();
+        self.current
+            .insert(arrival.stream, Span::including(known, unit));
+    }
+
+    fn swing_ns(&self) -> i64 {
+        let recent = self.current.iter().map(|(stream, span)| {
+            let previous = self.previous.get(stream).copied();
+            Span::including(previous, *span).width_ns()
+        });
+        let earlier = self.previous.values().map(|span| span.width_ns());
+        recent.chain(earlier).max().unwrap_or(0)
+    }
+}
+
+/// Everything that starts over with a new setting.
 #[derive(Default)]
 struct Measured {
-    config: OutputBufferConfig,
-    window_started_ns: i64,
-    window: Option<Span>,
-    previous_window: Option<Span>,
+    windows: Windows,
     highest_swing_ns: i64,
     holding_ns: Option<f64>,
     lowest_margin_ns: Option<i64>,
+}
+
+#[derive(Default)]
+struct State {
+    config: OutputBufferConfig,
+    measured: Measured,
     late_units: u64,
     last_log_ns: Option<i64>,
 }
 
-impl Measured {
-    fn swing_ns(&self) -> i64 {
-        let recent = self
-            .window
-            .map(|w| Span::including(self.previous_window, w));
-        recent.or(self.previous_window).map_or(0, Span::width_ns)
-    }
-
-    /// Sound comes out in blocks of another length, so only pictures are compared.
-    fn follow_video(&mut self, arrival: &Arrival) {
-        if arrival.now_ns - self.window_started_ns >= HALF_WINDOW_NS {
-            self.previous_window = self.window.take();
-            self.window_started_ns = arrival.now_ns;
-        }
-        let margin_ns = arrival.margin_ns;
-        let unit = Span {
-            least_ns: margin_ns,
-            most_ns: margin_ns,
-        };
-        self.window = Some(Span::including(self.window, unit));
-        self.highest_swing_ns = self.highest_swing_ns.max(self.swing_ns());
-        let holding_ns = self.holding_ns.unwrap_or(margin_ns as f64);
-        self.holding_ns = Some(holding_ns + (margin_ns as f64 - holding_ns) * HOLDING_SMOOTHING);
-    }
-}
-
-pub struct OutputMeter(Mutex<Measured>);
+pub struct OutputMeter(Mutex<State>);
 
 impl OutputMeter {
     pub fn new(config: OutputBufferConfig) -> Self {
-        Self(Mutex::new(Measured {
+        Self(Mutex::new(State {
             config,
-            ..Measured::default()
+            ..State::default()
         }))
     }
 
-    /// Starts over, because units released by another rule do not compare.
-    pub fn reconfigure(&self, config: OutputBufferConfig) {
-        let mut measured = lock(&self.0);
-        *measured = Measured {
-            config,
-            late_units: measured.late_units,
-            last_log_ns: measured.last_log_ns,
-            ..Measured::default()
-        };
+    pub fn show(&self, config: OutputBufferConfig) {
+        lock(&self.0).config = config;
+    }
+
+    /// Units released by another rule do not compare.
+    pub fn restart(&self) {
+        lock(&self.0).measured = Measured::default();
     }
 
     /// Returns whether a late unit is worth a line in the log.
@@ -107,38 +118,44 @@ impl OutputMeter {
         if arrival.now_ns < WARM_UP_NS {
             return false;
         }
-        let mut measured = lock(&self.0);
-        if arrival.is_video {
-            measured.follow_video(arrival);
-        }
-        if !measured.config.enabled {
+        let state = &mut *lock(&self.0);
+        let measured = &mut state.measured;
+        measured.windows.include(arrival);
+        let swing_ns = measured.windows.swing_ns();
+        measured.highest_swing_ns = measured.highest_swing_ns.max(swing_ns);
+        if !arrival.is_buffered {
             return false;
         }
         let margin_ns = arrival.margin_ns;
+        if arrival.stream == StreamKey::Video(0) {
+            let holding_ns = measured.holding_ns.unwrap_or(margin_ns as f64);
+            let step_ns = (margin_ns as f64 - holding_ns) * HOLDING_SMOOTHING;
+            measured.holding_ns = Some(holding_ns + step_ns);
+        }
         let lowest_ns = measured.lowest_margin_ns.unwrap_or(margin_ns);
         measured.lowest_margin_ns = Some(lowest_ns.min(margin_ns));
         if margin_ns >= 0 {
             return false;
         }
-        measured.late_units += 1;
+        state.late_units += 1;
         let was_logged = |last: i64| arrival.now_ns - last < LOG_INTERVAL_NS;
-        if measured.last_log_ns.is_some_and(was_logged) {
+        if state.last_log_ns.is_some_and(was_logged) {
             return false;
         }
-        measured.last_log_ns = Some(arrival.now_ns);
+        state.last_log_ns = Some(arrival.now_ns);
         true
     }
 
     pub fn status(&self) -> OutputBufferStatus {
-        let measured = lock(&self.0);
-        let holding_ns = measured.holding_ns.filter(|_| measured.config.enabled);
+        let state = lock(&self.0);
+        let measured = &state.measured;
         OutputBufferStatus {
-            enabled: measured.config.enabled,
-            ms: measured.config.ms,
-            holding_ms: to_ms(holding_ns.unwrap_or(0.0)),
+            enabled: state.config.enabled,
+            ms: state.config.ms,
+            holding_ms: to_ms(measured.holding_ns.unwrap_or(0.0)),
             lowest_margin_ms: measured.lowest_margin_ns.map(|ns| to_ms(ns as f64)),
-            late_units_total: measured.late_units,
-            swing_ms: to_ms(measured.swing_ns() as f64),
+            late_units_total: state.late_units,
+            swing_ms: to_ms(measured.windows.swing_ns() as f64),
             highest_swing_ms: to_ms(measured.highest_swing_ns as f64),
         }
     }
@@ -152,30 +169,37 @@ fn to_ms(ns: f64) -> f64 {
 mod tests {
     use super::*;
 
-    const ON: OutputBufferConfig = OutputBufferConfig {
-        enabled: true,
-        ms: 100,
-    };
-
-    fn picture(at_s: i64, margin_ms: i64) -> Arrival {
+    fn arrival(stream: StreamKey, at_s: i64, margin_ms: i64) -> Arrival {
         Arrival {
             now_ns: at_s * 1_000 * NS_PER_MS,
-            is_video: true,
+            stream,
             margin_ns: margin_ms * NS_PER_MS,
+            is_buffered: false,
+        }
+    }
+
+    fn held(at_s: i64, margin_ms: i64) -> Arrival {
+        Arrival {
+            is_buffered: true,
+            ..arrival(StreamKey::Video(0), at_s, margin_ms)
         }
     }
 
     #[test]
     fn forgets_a_swing_after_a_minute_but_keeps_the_highest() {
         let meter = OutputMeter::new(OutputBufferConfig::default());
-        meter.record(&picture(1, -900));
+        let sound = |at_s, margin_ms| arrival(StreamKey::Audio(0), at_s, margin_ms);
+        meter.record(&sound(1, -900));
         for second in 31..50 {
-            meter.record(&picture(second, 230));
+            meter.record(&sound(second, 230));
+            // Always this much later than the sound, which is not a swing.
+            meter.record(&arrival(StreamKey::Video(0), second, 90));
         }
-        meter.record(&picture(50, 40));
-        meter.record(&picture(62, 230));
+        assert_eq!(meter.status().swing_ms, 0.0);
+        meter.record(&sound(50, 40));
+        meter.record(&sound(62, 230));
         assert_eq!(meter.status().swing_ms, 190.0);
-        meter.record(&picture(93, 230));
+        meter.record(&sound(93, 230));
         assert_eq!(meter.status().swing_ms, 0.0);
         assert_eq!(meter.status().highest_swing_ms, 190.0);
         assert_eq!(meter.status().holding_ms, 0.0);
@@ -184,14 +208,14 @@ mod tests {
 
     #[test]
     fn counts_every_late_unit_and_logs_some() {
-        let meter = OutputMeter::new(ON);
-        assert!(!meter.record(&picture(10, 10)));
-        assert!(meter.record(&picture(11, -30)));
-        assert!(!meter.record(&picture(12, -20)));
-        assert!(meter.record(&picture(22, -20)));
+        let meter = OutputMeter::new(OutputBufferConfig::default());
+        assert!(!meter.record(&held(10, 10)));
+        assert!(meter.record(&held(11, -30)));
+        assert!(!meter.record(&held(12, -20)));
+        assert!(meter.record(&held(22, -20)));
         assert_eq!(meter.status().late_units_total, 3);
         assert_eq!(meter.status().lowest_margin_ms, Some(-30.0));
-        meter.reconfigure(ON);
+        meter.restart();
         assert_eq!(meter.status().lowest_margin_ms, None);
         assert_eq!(meter.status().late_units_total, 3);
     }

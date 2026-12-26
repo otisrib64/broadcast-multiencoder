@@ -125,6 +125,8 @@ pub struct LivenessMetrics {
     pub contingency_slate_active: bool,
     pub ingest_sessions_total: u64,
     pub ingest_frames_dropped_total: u64,
+    /// Blocks of sound that arrived too late and were heard as silence.
+    pub ingest_audio_late_total: u64,
     pub audio_clipped_samples_total: u64,
     pub process_open_fds: u64,
     pub process_rss_bytes: u64,
@@ -158,16 +160,17 @@ pub struct InputSyncStatus {
 pub struct OutputBufferStatus {
     pub enabled: bool,
     pub ms: u32,
-    /// How long pictures wait in the buffer right now. The latency grows by a little less, because
-    /// without the buffer they wait for their sound in the multiplexer.
+    /// How long pictures wait in the buffer right now, without the configured delay. The latency
+    /// grows by a little less: without the buffer they wait for their sound in the multiplexer.
     pub holding_ms: f64,
     /// Shortest wait since the buffer was set; negative: something left late.
     pub lowest_margin_ms: Option<f64>,
     /// Units that left late because the buffer was too short.
     pub late_units_total: u64,
-    /// Difference between the fastest and the slowest picture of the last minute, before the buffer.
+    /// How uneven the encoder delivered in the last minute: slowest minus fastest unit of the
+    /// worst stream, before the buffer.
     pub swing_ms: f64,
-    /// Highest swing since the start or since the buffer was set.
+    /// Highest swing since the start or since the buffer or the delays were set.
     pub highest_swing_ms: f64,
 }
 

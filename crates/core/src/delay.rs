@@ -25,9 +25,9 @@ impl DelayConfig {
     }
 }
 
-const DEFAULT_OUTPUT_BUFFER_MS: u32 = 100;
+const DEFAULT_OUTPUT_BUFFER_MS: u32 = 50;
 /// Less would not cover the usual encoding time; more is a delay, not a buffer.
-const OUTPUT_BUFFER_MS: std::ops::RangeInclusive<u32> = 50..=2_000;
+const OUTPUT_BUFFER_MS: std::ops::RangeInclusive<u32> = 20..=2_000;
 
 /// Holds encoded sound and picture until a fixed time after their timestamp, so that neither a
 /// late input nor a slow moment of the encoder changes the pace of the output.
@@ -35,7 +35,7 @@ const OUTPUT_BUFFER_MS: std::ops::RangeInclusive<u32> = 50..=2_000;
 #[serde(deny_unknown_fields)]
 pub struct OutputBufferConfig {
     pub enabled: bool,
-    /// Counted from the end of the input reserve, when even a late frame has been composed.
+    /// How long the encoder may hang. What the input and the encoder need anyway is added to it.
     #[serde(default = "default_output_buffer_ms")]
     pub ms: u32,
 }
@@ -54,14 +54,6 @@ impl Default for OutputBufferConfig {
 }
 
 impl OutputBufferConfig {
-    pub fn applied_ms(self) -> u32 {
-        if self.enabled {
-            self.ms
-        } else {
-            0
-        }
-    }
-
     pub fn validate(self) -> Result<(), CoreError> {
         if OUTPUT_BUFFER_MS.contains(&self.ms) {
             return Ok(());
@@ -110,11 +102,10 @@ mod tests {
 
     #[test]
     fn keeps_the_output_buffer_off_and_within_bounds() {
-        assert_eq!(OutputBufferConfig::default().applied_ms(), 0);
-        for (ms, is_valid) in [(49, false), (50, true), (2_000, true), (2_001, false)] {
+        assert!(!OutputBufferConfig::default().enabled);
+        for (ms, is_valid) in [(19, false), (20, true), (2_000, true), (2_001, false)] {
             let buffer = OutputBufferConfig { enabled: true, ms };
             assert_eq!(buffer.validate().is_ok(), is_valid, "{ms}");
-            assert_eq!(buffer.applied_ms(), ms);
         }
     }
 

@@ -11,7 +11,7 @@ use anyhow::{bail, Context, Result};
 use bme_core::{
     validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
     EngineCommand, EngineStatus, FrameRate, LivenessMetrics, ProgramConfig, SyncLevel,
-    VideoProfile, DEFAULT_RAMP_MS,
+    VideoProfile, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_RAMP_MS,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -27,7 +27,6 @@ use crate::mapping_store::MappingStore;
 use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
-use crate::timeline::NS_PER_MS;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// The encoder is clock-driven: silence this long means it is wedged.
@@ -57,6 +56,18 @@ pub struct Engine {
 
 fn frame_ns(rate: FrameRate) -> i64 {
     i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
+}
+
+/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
+fn readiness_ms(reserve_ms: u32, profiles: &[&VideoProfile]) -> u32 {
+    /// One block to mix, and the priming that the retimer takes off the timestamps.
+    const AUDIO_MS: u32 = 2 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
+    let video_ms = |profile: &&VideoProfile| {
+        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
+        let frames = 1 + 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
+        (frames * frame_ns(profile.fps)).div_euclid(1_000_000) as u32 + 1
+    };
+    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
 }
 
 /// Profiles actually referenced by a destination, in stable order.
@@ -109,7 +120,7 @@ impl Engine {
             clock: clock.clone(),
             delays: cfg.delays,
             buffer: cfg.output_buffer,
-            compose_ns: i64::from(cfg.input.reserve_ms) * NS_PER_MS,
+            readiness_ms: readiness_ms(cfg.input.reserve_ms, &raw_profiles),
             meter: output_meter.clone(),
             consumers: destinations
                 .iter()
@@ -239,6 +250,7 @@ impl Engine {
                 contingency_slate_active: self.is_on_slate.load(Ordering::Relaxed),
                 ingest_sessions_total: self.ingest.sessions(),
                 ingest_frames_dropped_total: self.program.feed.dropped_frames(),
+                ingest_audio_late_total: self.program.feed.late_audio_blocks(),
                 audio_clipped_samples_total: self.program.clipped_samples(),
                 process_open_fds: open_fds,
                 process_rss_bytes: rss_bytes,
@@ -270,8 +282,8 @@ impl Engine {
             }
             EngineCommand::SetOutputBuffer { output_buffer } => {
                 output_buffer.validate()?;
-                // Here and not only in the fan-out, so that the answer already shows it.
-                self.output_meter.reconfigure(output_buffer);
+                // Here and not in the fan-out, so that the answer already shows it.
+                self.output_meter.show(output_buffer);
                 let _ = lock(&self.fanout).send(FanoutInput::SetOutputBuffer(output_buffer));
             }
             EngineCommand::SetGain { update } => {
@@ -399,4 +411,30 @@ fn process_usage() -> (u64, u64) {
         .and_then(|raw| raw.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or(0);
     (fds, rss_pages * PAGE_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_reordered_frames_and_for_the_sound() {
+        let yaml = include_str!("../../../config/examples/program-example.yaml");
+        let cfg = ProgramConfig::from_yaml_str(yaml).expect("valid example");
+        let mut profile = cfg.video_profiles.values().next().expect("profile").clone();
+        let cases = [
+            (FrameRate::new(60_000, 1001), 0, 0, 193),
+            (FrameRate::new(25, 1), 0, 0, 193),
+            (FrameRate::new(60_000, 1001), 2, 0, 234),
+            (FrameRate::new(25, 1), 2, 10, 751),
+        ];
+        for (fps, bframes, lookahead, expected) in cases {
+            (profile.fps, profile.bframes, profile.lookahead) = (fps, bframes, lookahead);
+            assert_eq!(
+                readiness_ms(150, &[&profile]),
+                expected,
+                "{fps:?} {bframes}"
+            );
+        }
+    }
 }
