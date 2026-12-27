@@ -46,6 +46,8 @@ const CALLER_RETRY: ReconnectPolicy = ReconnectPolicy {
 /// Longest time from the timestamp to the decoded frame, measured at 1080i with three B-frames.
 const DECODING_MS: u32 = 70;
 const MIN_LATE_LIMIT_MS: u32 = 30;
+/// By then the sound that was still in the decoder when the clock settled has come out.
+const SETTLED_SOUND_MS: i64 = 500;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
 /// Two seconds of 128 Mbit/s: the bound for units without a time, which `max-size-time` ignores.
 const MAX_CODED_QUEUE_BYTES: u32 = 32 * 1024 * 1024;
@@ -58,6 +60,8 @@ pub struct IngestMonitor {
     last_frame_ms: AtomicI64,
     last_bytes_ms: AtomicI64,
     client_since_ms: AtomicI64,
+    /// When the clock of the sender last jumped freely.
+    clock_young_ms: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
     format_error: Mutex<Option<String>>,
@@ -70,6 +74,7 @@ impl IngestMonitor {
             last_frame_ms: AtomicI64::new(NEVER),
             last_bytes_ms: AtomicI64::new(NEVER),
             client_since_ms: AtomicI64::new(NEVER),
+            clock_young_ms: AtomicI64::new(NEVER),
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
             format_error: Mutex::new(None),
@@ -103,6 +108,11 @@ impl IngestMonitor {
 
     fn mark(&self, cell: &AtomicI64) {
         cell.store(self.clock.now_ms() as i64, Ordering::Relaxed);
+    }
+
+    fn is_clock_settling(&self) -> bool {
+        let young = self.clock_young_ms.load(Ordering::Relaxed);
+        young != NEVER && self.clock.now_ms() as i64 - young < SETTLED_SOUND_MS
     }
 
     fn set_degraded(&self, reason: Option<String>) {
@@ -147,6 +157,7 @@ impl AudioPlayback {
         key: (usize, usize),
         samples: &[f32],
         at: i64,
+        is_settling: bool,
     ) -> Option<crate::servo::ServoBlock> {
         let channels = key.1;
         if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
@@ -156,7 +167,7 @@ impl AudioPlayback {
         let (_, servo) = self
             .0
             .get_or_insert_with(|| (key, ClockServo::new(channels)));
-        Some(servo.push(samples, at))
+        Some(servo.push(samples, at, is_settling))
     }
 }
 
@@ -421,6 +432,9 @@ impl Ingest {
                 feed.sync
                     .clock_observed(clock.jitter_ns(), clock.jumps() - jumps);
             }
+            if clock.is_young() {
+                monitor.mark(&monitor.clock_young_ms);
+            }
             let smoothed = arrival.and_then(|_| clock.packet_time());
             if let Some(at) = smoothed.map(gst::ClockTime::from_nseconds) {
                 let buffer = buffer.make_mut();
@@ -638,7 +652,9 @@ impl Ingest {
             };
             let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
             if let (Some(at), Some(samples)) = (stamp, read_f32(buffer)) {
-                let Some(mut block) = playing.push((track, channels), &samples, at) else {
+                let is_settling = ingest.monitor.is_clock_settling();
+                let Some(mut block) = playing.push((track, channels), &samples, at, is_settling)
+                else {
                     gst::warning!(gst::CAT_DEFAULT, "Ignoring malformed PCM on track {track}");
                     return;
                 };
@@ -871,13 +887,13 @@ mod tests {
         for channels in [2, 1, 6, 2] {
             assert!(
                 source
-                    .push((0, channels), &vec![0.0; channels * 480], 0)
+                    .push((0, channels), &vec![0.0; channels * 480], 0, false)
                     .unwrap()
                     .is_restart
             );
         }
-        assert!(source.push((0, 2), &[1.0], 0).is_none());
-        assert!(source.push((0, 0), &[], 0).is_none());
+        assert!(source.push((0, 2), &[1.0], 0, false).is_none());
+        assert!(source.push((0, 0), &[], 0, false).is_none());
     }
     #[test]
     fn rejects_a_different_capture_rate_before_conversion() {

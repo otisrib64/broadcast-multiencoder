@@ -96,11 +96,13 @@ impl ClockServo {
         }
     }
 
-    pub fn push(&mut self, samples: &[f32], at_ns: i64) -> ServoBlock {
+    /// `is_settling`: the clock behind `at_ns` still jumps. Age alone does not tell after a stall,
+    /// because the sound held back meanwhile arrives all at once.
+    pub fn push(&mut self, samples: &[f32], at_ns: i64, is_settling: bool) -> ServoBlock {
         let error_ns = self
             .anchor_ns
             .map(|anchor| at_ns as f64 - self.next_input_ns(anchor));
-        let limit_ns = if self.age_samples < YOUNG_SAMPLES {
+        let limit_ns = if is_settling || self.age_samples < YOUNG_SAMPLES {
             YOUNG_ERROR_NS
         } else {
             RESTART_ERROR_NS
@@ -195,7 +197,7 @@ mod tests {
                 let tone: Vec<f32> = (0..BLOCK)
                     .map(|i| sine(hz, (n * BLOCK + i) as f64 / RATE))
                     .collect();
-                servo.push(&tone, stamp_ns(n * BLOCK).round() as i64)
+                servo.push(&tone, stamp_ns(n * BLOCK).round() as i64, false)
             })
             .collect()
     }
@@ -255,6 +257,21 @@ mod tests {
         let stamp = (last * BLOCK) as f64 * NS_PER_SAMPLE + 20e6;
         let residual_ns = stamp - blocks[last].at_ns as f64;
         assert!(residual_ns.abs() < 2e6, "{residual_ns} ns");
+    }
+
+    #[test]
+    fn follows_the_clock_at_once_while_it_settles_after_a_stall() {
+        for (is_settling, expected_shift_ns) in [(true, 0), (false, -40_000_000)] {
+            let mut servo = ClockServo::new(1);
+            let tone = vec![0.1; BLOCK];
+            let stamp = |n: usize| (n * BLOCK) as f64 * NS_PER_SAMPLE;
+            for n in 0..200 {
+                servo.push(&tone, stamp(n).round() as i64, false);
+            }
+            let settled = servo.push(&tone, (stamp(200) + 40e6).round() as i64, is_settling);
+            assert_eq!(settled.is_restart, is_settling);
+            assert!((settled.shift_ns - expected_shift_ns).abs() < 1_000);
+        }
     }
 
     #[test]

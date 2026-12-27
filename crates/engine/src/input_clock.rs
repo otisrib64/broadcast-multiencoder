@@ -65,6 +65,11 @@ impl InputClock {
         high.saturating_sub(low).max(0)
     }
 
+    /// While young, the correction jumps freely.
+    pub fn is_young(&self) -> bool {
+        self.stream.as_ref().is_none_or(Stream::is_young)
+    }
+
     pub fn reset(&mut self) {
         self.stream = None;
         self.jumps += 1;
@@ -107,6 +112,10 @@ impl Stream {
         }
     }
 
+    fn is_young(&self) -> bool {
+        self.arrived_ns - self.started_ns < YOUNG_NS
+    }
+
     /// Whether the correction jumped, or `None` if this reference does not continue the stream.
     fn advance(&mut self, pcr: u64, arrived_ns: i64, late_limit_ns: f64) -> Option<bool> {
         let ticks = (pcr + PCR_CYCLE - self.pcr) % PCR_CYCLE;
@@ -130,7 +139,7 @@ impl Stream {
     }
 
     fn correct(&mut self, elapsed_ns: i64, late_limit_ns: f64) -> bool {
-        let is_young = self.arrived_ns - self.started_ns < YOUNG_NS;
+        let is_young = self.is_young();
         let oldest_ns = self.window.front().map_or(self.arrived_ns, |&(at, _)| at);
         if !is_young && self.arrived_ns - oldest_ns < TRUSTED_WINDOW_NS {
             return false;

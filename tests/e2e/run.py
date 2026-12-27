@@ -34,6 +34,8 @@ BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter"
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
 STUCK_S: Final[float] = 20
+# Longer than the engine follows the clock through, shorter than it waits before it hangs up.
+LONG_STALL_S: Final[float] = 1.5
 # 5 s to notice, 2 s to release what still answers.
 MAX_STUCK_EXIT_S: Final[float] = 10
 MUXRATE_KBPS: Final[int] = 8000
@@ -294,6 +296,26 @@ def freeze_16ch(rig: Rig, report: Report) -> None:
         live = cut(capture, start, 6, f"{label}.ts")
         check_channels(report, label, live, expected_tracks(8))
         check_sync(report, label, live)
+
+
+def long_stall(rig: Rig, report: Report) -> None:
+    """The sender hangs and goes on in the same session: sound and picture must be together again at once."""
+    rig.config.write_text(rig.config.read_text().replace("freeze: null, ", "").replace(", audio: silence", ""))
+    capture = on_air(rig)
+    rig.start_sender(31)
+    rig.wait_live()
+    time.sleep(4)
+    rig.signal("sender", signal.SIGSTOP)
+    time.sleep(LONG_STALL_S)
+    rig.signal("sender", signal.SIGCONT)
+    time.sleep(8)
+    report.check("same session", rig.status()["liveness"]["ingest_sessions_total"] == 1)
+    finish(report, rig)
+    check_continuous(report, "SRT", capture)
+    duration = float(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(capture)], timeout=30))
+    # From about 2 s after the stall.
+    check_sync(report, "after the stall", cut(capture, duration - 6, 5.5, "after.ts"))
 
 
 def input_loss(rig: Rig, report: Report) -> None:
@@ -700,6 +722,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available: dict[str, Scenario] = {
         "baseline_progressive": (baseline, {"bframes": bframes}),
         "freeze_16ch": (freeze_16ch, {"channels": 16, "bframes": bframes}),
+        "long_stall": (long_stall, {}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "growing_input": (growing_input, {}),
         "clock_rollover": (baseline, {"has_rollover": True, "bframes": bframes}),
