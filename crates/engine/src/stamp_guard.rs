@@ -25,7 +25,8 @@ impl StampGuard {
     pub fn is_plausible(&mut self, lead_ns: i64) -> bool {
         let limit_ns = self
             .usual_lead_ns
-            .map_or(MAX_LEAD_NS, |usual| usual + MAX_JUMP_NS);
+            .map_or(MAX_LEAD_NS, |usual| usual.max(0) + MAX_JUMP_NS)
+            .min(MAX_LEAD_NS);
         if lead_ns <= limit_ns {
             self.strays = 0;
             self.usual_lead_ns = Some(self.usual_lead_ns.map_or(lead_ns, |u| u.max(lead_ns)));
@@ -82,5 +83,13 @@ mod tests {
             assert_eq!(accepted.count() > 0, is_followed, "{lead_ms} ms");
         }
         assert!(!StampGuard::default().is_plausible(10_000 * MS));
+    }
+
+    #[test]
+    fn never_climbs_above_the_longest_lead_in_small_steps() {
+        let mut guard = StampGuard::default();
+        for lead_ns in (0..20).map(|n| n * MAX_JUMP_NS / 2) {
+            assert_eq!(guard.is_plausible(lead_ns), lead_ns <= MAX_LEAD_NS);
+        }
     }
 }

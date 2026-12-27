@@ -47,6 +47,8 @@ const CALLER_RETRY: ReconnectPolicy = ReconnectPolicy {
 const DECODING_MS: u32 = 70;
 const MIN_LATE_LIMIT_MS: u32 = 30;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
+/// Two seconds of 128 Mbit/s: the bound for units without a time, which `max-size-time` ignores.
+const MAX_CODED_QUEUE_BYTES: u32 = 32 * 1024 * 1024;
 const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
 const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 
@@ -522,7 +524,7 @@ impl Ingest {
             pipeline,
             pad,
             &format!(
-                "queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 \
+                "queue max-size-buffers=0 max-size-bytes={MAX_CODED_QUEUE_BYTES} max-size-time=2000000000 \
                  ! {parser} ! capsfilter name=coded"
             ),
         )?;
@@ -602,7 +604,7 @@ impl Ingest {
             pipeline,
             pad,
             &format!(
-                "queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 \
+                "queue max-size-buffers=0 max-size-bytes={MAX_CODED_QUEUE_BYTES} max-size-time=2000000000 \
                  ! {decode} ! audioconvert ! audioresample \
                  ! audio/x-raw,format=F32LE,layout=interleaved,rate=48000 \
                  ! appsink name=out sync=false async=false"

@@ -189,6 +189,10 @@ impl ProgramFeed {
         if attendance.is_unconfirmed {
             return;
         }
+        if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.sync.audio_shifted(bus_block.shift_ns);
         if self.is_late(bus_block.at_ns) {
             self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
