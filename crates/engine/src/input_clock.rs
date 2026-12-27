@@ -40,7 +40,6 @@ pub struct InputClock {
     late_limit_ns: f64,
     stream: Option<Stream>,
     jumps: u64,
-    last_packet: Option<i64>,
 }
 
 impl InputClock {
@@ -49,7 +48,6 @@ impl InputClock {
             late_limit_ns: late_limit_ns as f64,
             stream: None,
             jumps: 0,
-            last_packet: None,
         }
     }
 
@@ -69,18 +67,13 @@ impl InputClock {
 
     pub fn reset(&mut self) {
         self.stream = None;
-        self.last_packet = None;
         self.jumps += 1;
     }
 
-    pub fn packet_time(&mut self, arrival: i64) -> Option<u64> {
-        let elapsed = arrival
-            .saturating_sub(self.stream.as_ref()?.arrived_ns)
-            .max(0);
-        let candidate = self.current_ns()?.saturating_add(elapsed).max(0);
-        let at = candidate.max(self.last_packet.unwrap_or(0));
-        self.last_packet = Some(at);
-        Some(at as u64)
+    /// Packets between two references take the time of the last one: their own arrival is uneven,
+    /// and would bring back the jitter that was taken out.
+    pub fn packet_time(&self) -> Option<u64> {
+        u64::try_from(self.current_ns()?).ok()
     }
 
     pub fn current_ns(&self) -> Option<i64> {
@@ -231,14 +224,15 @@ mod tests {
     }
 
     #[test]
-    fn advances_between_references_and_resets_on_discontinuity() {
-        let mut clock = InputClock::new(50000000);
+    fn has_no_time_after_a_discontinuity() {
+        let mut clock = InputClock::new(LATE_LIMIT_NS);
         clock.observe(0, 1000);
-        assert_eq!(clock.packet_time(2000), Some(2000));
-        assert_eq!(clock.packet_time(1500), Some(2000));
+        assert_eq!(clock.packet_time(), Some(1000));
         clock.reset();
-        assert_eq!(clock.packet_time(5000), None);
+        assert_eq!(clock.packet_time(), None);
+        assert_eq!(clock.jumps(), 1);
     }
+
     #[test]
     fn jumps_once_when_the_stream_is_too_late_to_wait() {
         let route_change = |at: i64| if at < 10_000_000_000 { 0 } else { 120_000_000 };
