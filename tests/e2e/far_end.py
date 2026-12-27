@@ -458,7 +458,9 @@ def take_sample(programs: list[Program], log: Log, minutes: float) -> dict[str, 
             **liveness, "input_sync": status["input_sync"], "output_buffer": status["output_buffer"],
             "late_units_total": status["output_buffer"]["late_units_total"],
             "failures": {d["id"]: d["failures_total"] for d in status["destinations"]}}
-        if status["input_sync"]["level"] == "alert":
+        # Right after a fault of its own, an alert is the correct answer.
+        has_fault = time.time() < program.last_fault + RECOVERY_S
+        if status["input_sync"]["level"] == "alert" and not has_fault:
             log.problem(f"{program.name}: sync alert {status['input_sync']}")
     log.write("samples", minutes=round(minutes, 1), load=os.getloadavg()[0], **sample)
     return sample
