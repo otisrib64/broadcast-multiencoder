@@ -78,12 +78,32 @@ A read-only critic went through the integrated branch, and each finding was then
 | Pair alignment check | Failed on rounding by the tool that cuts the recording | Compares within 1 ms; one lost AAC frame is 21 ms |
 | Demux branches retired while a session closes | GStreamer critical warnings | None |
 
-Findings left open:
+## Two hours on the RTX 4070 Ti, 27 December 2026
 
-- **Default policy.** A file from 0.2.0 with a `slate` and no `freeze` now holds the last picture on input loss, and `contingency_slate_active` stays 0. Alarms must also watch `contingency_freeze_active`.
-- **First seconds after a freeze.** Live returns after five frames, while the input clock may still jump during its first 1.5 s and the sound during its first 2 s. Four returns with an even sender showed no jump. An uneven one still has to be measured.
-- **Streams with several programs.** The map reader and the demuxer may choose different ones.
-- `hanging_encoder` fails in the VM with this branch, before this review, and with the code that passed eight hours on NVENC. Judge it on the GPU.
+NVENC and NVDEC, 1080p and 1080i, sender and receivers on another container. All 12 encoder sessions in use during the second part.
+
+| Test | Result |
+|---|---|
+| Every scenario of `run.py` | 27 of 27 passed, `hanging_encoder` included: its failures in the VM came from the VM |
+| Freeze on frame 1, 2, 5, and 10 | The picture held was the right one each time, never black |
+| First 3 s after a freeze, with an even, an uneven, and a hesitating sender, and over a bad network | 24 returns: sound within 11.5 ms of the picture, no gap |
+| 50 losses and returns | On air again in 3.4 s (median), no exit, memory +30 MB after the tenth |
+| Sound delay of 3 and 9 s, at the start and on air, SRT caller and listener, and RTMP | No reconnection, bytes every second |
+| Another raster and another number of tracks from the replacement sender | On air again in 3.4 s |
+| Two programs in one stream | Only the first was used, picture and sound |
+| 399 existing program files | All accepted without a change |
+| Five programs for 95 min, a fault in the first every 3 min | 816 recorded minutes without a failed check. No lost frame and no reconnection in the other four |
+| Median latency, buffer off and on | 487.5 and 773.5 ms, nothing late |
+
+Two defects appeared, both older than this branch, and both are fixed:
+
+- **An encoder that never returns kept the engine from ending.** The watchdog saw it after 5 s, and then the shutdown waited for the same encoder. Now the process ends after 7 s and the container is on air again after about 8.4 s (`stuck_encoder`).
+- **After a sender hung for one to two seconds in the same session, the sound came back up to 90 ms away from the picture** and took up to 30 s to settle. Now it is within 12 ms from the first second (`long_stall`).
+
+Notes:
+
+- A program file with a `slate` and no `freeze` holds the last picture on input loss, by decision. `freeze: null` selects the slate, and `force_slate` shows it at any time. Alarms must also watch `contingency_freeze_active`.
+- Over a bad network with a 120 ms SRT window, 2 of 24 recordings lost packets that SRT could not recover. Use a longer window on such links.
 
 ## Benchmark plan for one RTX 4070 Ti
 
