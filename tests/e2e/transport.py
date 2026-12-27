@@ -13,6 +13,8 @@ PCR_HZ: Final[int] = 27_000_000
 PCR_CYCLE: Final[int] = (2**33) * 300
 PTS_CYCLE: Final[int] = 2**33
 TICKS_PER_MS: Final[float] = 90.0
+# Cutting a window rounds every track on its own; one lost AAC frame would be 21 ms.
+REMUX_ROUNDING_S: Final[float] = 0.001
 
 
 @dataclass(frozen=True)
@@ -175,8 +177,8 @@ class TimelineReport:
 
 def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> bool:
     """A live capture can stop partway through multiplexing the last group of AAC packets."""
-    common = min(len(reference), len(track))
-    return common > 0 and abs(len(reference) - len(track)) <= 1 and reference[:common] == track[:common]
+    return (min(len(reference), len(track)) > 0 and abs(len(reference) - len(track)) <= 1
+            and all(abs(a - b) <= REMUX_ROUNDING_S for a, b in zip(reference, track)))
 
 
 def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:

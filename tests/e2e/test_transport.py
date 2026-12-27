@@ -77,6 +77,8 @@ def test_checks_every_shared_timestamp_and_only_permits_an_incomplete_final_grou
     assert not aligned_audio(reference, (1.0, 3.0))
     assert not aligned_audio(reference, (1.0,))
     assert not aligned_audio((), ())
+    assert aligned_audio(reference, (1.00001, 2.0, 2.99999))
+    assert not aligned_audio(reference, (1.0, 2.0213, 3.0213))
 
 
 def test_shift_keeps_the_marker_bits_of_a_pts() -> None:

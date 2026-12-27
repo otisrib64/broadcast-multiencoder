@@ -159,8 +159,21 @@ def _luma(capture: Path) -> list[tuple[float, float]]:
     return _levels(capture, "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "YAVG")
 
 
-def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0) -> list[tuple[float, float]]:
+def _bridged(spans: list[tuple[float, float]], pause_s: float) -> list[tuple[float, float]]:
+    joined: list[tuple[float, float]] = []
+    for start, end in spans:
+        if joined and start - joined[-1][1] <= pause_s:
+            joined[-1] = (joined[-1][0], end)
+        else:
+            joined.append((start, end))
+    return joined
+
+
+def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0,
+               pause_s: float = 0) -> list[tuple[float, float]]:
     """Spans of live picture, read from the content itself.
+
+    A longer delay or a buffer going on puts silence of that length, `pause_s`, into the sound.
 
     Sound must come up with the picture. On a loss it falls silent first, by design:
     the last frame is held until the failover is confirmed.
@@ -171,6 +184,7 @@ def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 
     origin = min(luma[0][0], volume[0][0])
     video, audio = ([(start - origin, end - origin) for start, end in _live_spans(levels, threshold)]
                     for levels, threshold in ((luma, BLACK_LUMA), (volume, SILENCE_DB)))
+    audio = _bridged(audio, pause_s)
     together = len(video) == len(audio) and all(
         abs(v[0] - a[0]) < MAX_SWITCH_SKEW_S and a[1] < v[1] + audio_delay_s + MAX_SWITCH_SKEW_S for v, a in zip(video, audio))
     shown, heard = (", ".join(f"{start:.2f}-{end:.2f}" for start, end in spans) for spans in (video, audio))
@@ -368,11 +382,11 @@ def operator_commands(rig: Rig, report: Report) -> None:
     time.sleep(5)
     finish(report, rig)
 
-    _, slate_at = live_spans(report, "SRT", capture, audio_delay_s=0.2)[0]
+    _, slate_at = live_spans(report, "SRT", capture, audio_delay_s=0.2, pause_s=0.25)[0]
     delayed = cut(capture, slate_at - 4.5, 4.2, "delayed.ts")
     check_sync(report, "SRT with 200 ms audio delay", delayed, added_ms=200)
     recording = rig.rtmp_recordings()[0]
-    recovered_at, _ = live_spans(report, "RTMP", recording, audio_delay_s=0.2)[-1]
+    recovered_at, _ = live_spans(report, "RTMP", recording, audio_delay_s=0.2, pause_s=0.25)[-1]
     muted = cut(recording, recovered_at + SETTLE_S, 3.5, "muted.ts")
     check_channels(report, "RTMP mix after muting channel 5", muted, expected_tracks(1))
 
@@ -449,6 +463,33 @@ def long_delay(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
+def long_sound_delay(rig: Rig, report: Report) -> None:
+    """Only the sound is held back: the picture goes on, over silence, until the sound arrives."""
+    capture = on_air(rig)
+    rig.start_sender(34)
+    rig.wait_live()
+    time.sleep(4)
+    dropped = {name: rig.destination(name)["dropped_units_total"] for name in ("srt", "rtmp")}
+    for delay_ms in (3000, 8000):
+        rig.command("set_delays", delays={"video_ms": 0, "audio_ms": delay_ms})
+        sent = []
+        for _ in range(9):
+            sent.append({name: rig.destination(name)["bytes_sent_total"] for name in ("srt", "rtmp")})
+            time.sleep(1)
+        for name in ("srt", "rtmp"):
+            slowest = min(after[name] - before[name] for before, after in zip(sent, sent[1:]))
+            report.check(f"{name}: sending through a sound delay of {delay_ms} ms", slowest > 0, f"slowest second {slowest} bytes")
+    for name in ("srt", "rtmp"):
+        destination = rig.destination(name)
+        report.check(f"{name}: no reconnection and nothing dropped",
+                     destination["failures_total"] == 0 and destination["dropped_units_total"] == dropped[name], destination)
+    finish(report, rig)
+    check_continuous(report, "SRT across both changes", capture, rig.output_interlaced)
+    line = analyze_timeline(rig.rtmp_recordings()[0], "a:0")
+    report.check("RTMP: uninterrupted sound across both changes", line.max_gap_ms <= AAC_FRAME_MS + FLV_ROUNDING_MS,
+                 f"{line.max_gap_ms:.1f} ms")
+
+
 def output_buffer(rig: Rig, report: Report) -> None:
     """The buffer goes on and off on air without pulling sound and picture apart."""
     capture = on_air(rig)
@@ -477,7 +518,7 @@ def output_buffer(rig: Rig, report: Report) -> None:
     for name in ("srt", "rtmp"):
         report.check(f"{name}: no reconnection", rig.destination(name)["failures_total"] == 0)
     finish(report, rig)
-    live_at, live_end = live_spans(report, "SRT", capture)[0]
+    live_at, live_end = live_spans(report, "SRT", capture, pause_s=0.4)[0]
     windows = {"on": (live_at + 4, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
     for name, received in (("SRT", capture), ("RTMP", rig.rtmp_recordings()[0])):
         for selector in ("v:0", "a:0"):
@@ -616,6 +657,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "operator_commands": (operator_commands, {}),
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
+        "long_sound_delay": (long_sound_delay, {}),
         "output_buffer": (output_buffer, {"bframes": bframes}),
         "uneven_sender": (functools.partial(steady_pace, disturb=freeze_sender), {}),
         "uneven_track": (functools.partial(steady_pace, disturb=leave_alone, signal_feed=stalled_track_feed), {}),

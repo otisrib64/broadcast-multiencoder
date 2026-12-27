@@ -67,6 +67,10 @@ impl Retimer {
         self.delay_ns = i64::from(delay_ms) * NS_PER_MS;
     }
 
+    pub fn last_dts(&self) -> Option<i64> {
+        self.last_dts
+    }
+
     /// A longer delay leaves a forward gap. A shorter one drops units until the
     /// new timeline passes the last DTS already sent, then resumes on a keyframe.
     pub fn retime(&mut self, stamp: Stamp, is_keyframe: bool) -> Retimed {

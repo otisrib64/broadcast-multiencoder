@@ -12,8 +12,10 @@ use std::time::Duration;
 
 use bme_core::{
     DelayConfig, OutputBufferConfig, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+    MAX_DELAY_MS,
 };
 use bme_service::{log_event, Level};
+use gstreamer as gst;
 use serde_json::json;
 
 use crate::clock::ProgramClock;
@@ -21,9 +23,13 @@ use crate::output_meter::{Arrival, OutputMeter};
 use crate::program::{AccessUnit, StreamKey};
 use crate::timeline::{Retimed, Retimer, NS_PER_MS, TIMELINE_ORIGIN_NS};
 
-const AAC_PRIMING_NS: i64 =
+const AAC_FRAME_NS: i64 =
     AAC_FRAME_SAMPLES as i64 * 1_000_000_000 / CANONICAL_AUDIO_SAMPLE_RATE_HZ as i64;
+/// The encoder puts one frame ahead of the sound.
+const AAC_PRIMING_NS: i64 = AAC_FRAME_NS;
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// One AAC-LC frame of stereo silence, without a header, as every track is encoded.
+const SILENT_AAC_FRAME: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
 
 pub enum FanoutInput {
     Shutdown,
@@ -98,7 +104,7 @@ impl Fanout {
                     if let Some(last) = self.progress.get(&unit.stream) {
                         last.store(self.clock.now_ms() as i64, Ordering::Relaxed);
                     }
-                    if let Some((unit, release_ns)) = self.schedule(&mut streams, unit) {
+                    for (unit, release_ns) in self.schedule(&mut streams, unit) {
                         sequence += 1;
                         pending.push(Reverse(Pending {
                             release_ns,
@@ -189,29 +195,67 @@ impl Fanout {
         }
     }
 
-    /// The unit with its new timestamps and the time to release it, unless it must be dropped.
+    /// The unit with its new timestamps and the time to release it, after the silence that leads
+    /// up to it. Nothing when the unit must be dropped.
     fn schedule(
         &self,
         streams: &mut HashMap<StreamKey, Stream>,
         mut unit: AccessUnit,
-    ) -> Option<(AccessUnit, i64)> {
+    ) -> Vec<(AccessUnit, i64)> {
         let stream = streams
             .entry(unit.stream)
             .or_insert_with(|| self.open_stream(unit.stream));
+        // The first sound counts from where it would be without any delay.
+        let undelayed_ns = unit.stamp.dts + TIMELINE_ORIGIN_NS - AAC_PRIMING_NS;
+        let last_dts = stream.retimer.last_dts();
+        let sent_until_ns = last_dts.unwrap_or(undelayed_ns - AAC_FRAME_NS);
+        let released_until_ns = stream.last_release_ns;
         match stream.retimer.retime(unit.stamp, unit.is_keyframe) {
             Retimed::Emit(stamp) => {
                 unit.stamp = stamp;
                 let release_ns = self.release_at(&unit, stream);
-                Some((unit, release_ns))
+                let mut units = match unit.stream {
+                    StreamKey::Video(_) => Vec::new(),
+                    StreamKey::Audio(_) => silence_before(&unit, sent_until_ns),
+                }
+                .into_iter()
+                .map(|silent| {
+                    let ahead_ns = unit.stamp.dts - silent.stamp.dts;
+                    (silent, (release_ns - ahead_ns).max(released_until_ns))
+                })
+                .collect::<Vec<_>>();
+                units.push((unit, release_ns));
+                units
             }
             // A keyframe asked for now would be dropped as well.
-            Retimed::TooEarly => None,
+            Retimed::TooEarly => Vec::new(),
             Retimed::NeedsKeyframe => {
                 (self.request_keyframe)();
-                None
+                Vec::new()
             }
         }
     }
+}
+
+/// Fills the hole that a longer delay leaves in the sound. The muxer waits for every track, so
+/// without it the picture would stop until the delayed sound arrives.
+fn silence_before(unit: &AccessUnit, sent_until_ns: i64) -> Vec<AccessUnit> {
+    let longest_ns = 2 * i64::from(MAX_DELAY_MS) * NS_PER_MS;
+    let hole_ns = (unit.stamp.dts - sent_until_ns).min(longest_ns);
+    let steps = (hole_ns + AAC_FRAME_NS / 2) / AAC_FRAME_NS;
+    if steps <= 1 {
+        return Vec::new();
+    }
+    // Spread evenly: a delay is rarely a whole number of frames.
+    let step_ns = hole_ns / steps;
+    (1..steps)
+        .rev()
+        .map(|frames| AccessUnit {
+            buffer: gst::Buffer::from_slice(SILENT_AAC_FRAME),
+            stamp: unit.stamp.shifted(-frames * step_ns),
+            ..unit.clone()
+        })
+        .collect()
 }
 
 fn delay_for(delays: DelayConfig, key: StreamKey) -> u32 {
@@ -226,8 +270,6 @@ mod tests {
     use std::sync::mpsc::{channel, Sender};
     use std::sync::Mutex;
     use std::thread;
-
-    use gstreamer as gst;
 
     use super::*;
     use crate::program::lock;
@@ -244,6 +286,7 @@ mod tests {
         stream: StreamKey,
         dts: i64,
         latency_ms: i64,
+        is_filler: bool,
     }
 
     struct Receiver {
@@ -258,8 +301,14 @@ mod tests {
                 stream: unit.stream,
                 dts: unit.stamp.dts,
                 latency_ms: latency_ns / NS_PER_MS,
+                is_filler: is_filler(unit),
             });
         }
+    }
+
+    /// The units of these tests are empty; only the silence that the fan-out adds has content.
+    fn is_filler(unit: &AccessUnit) -> bool {
+        unit.buffer.size() > 0
     }
 
     fn unit(stream: StreamKey, due_ns: i64) -> AccessUnit {
@@ -324,7 +373,8 @@ mod tests {
                     thread::sleep(Duration::from_millis(STALL_MS));
                 }
             };
-            let sent = deliver(OutputBufferConfig { enabled, ms: 50 }, 50, stall);
+            let mut sent = deliver(OutputBufferConfig { enabled, ms: 50 }, 50, stall);
+            sent.retain(|d| !d.is_filler);
             assert_eq!(sent.len(), 100);
             let latencies = sent.iter().map(|d| d.latency_ms);
             let slowest = latencies.clone().max().expect("deliveries");
@@ -347,14 +397,74 @@ mod tests {
         };
         let sent = deliver(OutputBufferConfig::default(), 100, toggle);
         for stream in [StreamKey::Video(0), StreamKey::Audio(0)] {
-            let stamps: Vec<i64> = sent
-                .iter()
-                .filter(|d| d.stream == stream)
-                .map(|d| d.dts)
-                .collect();
-            assert!(stamps.windows(2).all(|w| w[0] < w[1]), "{stream:?}");
+            let units: Vec<_> = sent.iter().filter(|d| d.stream == stream).collect();
+            assert!(units.windows(2).all(|w| w[0].dts < w[1].dts), "{stream:?}");
             // The hold is skipped once, when it ends.
-            assert!((80..100).contains(&stamps.len()), "{}", stamps.len());
+            let encoded = units.iter().filter(|d| !d.is_filler).count();
+            assert!((80..100).contains(&encoded), "{encoded}");
         }
+    }
+
+    fn sound(due_ns: i64) -> AccessUnit {
+        unit(StreamKey::Audio(0), due_ns)
+    }
+
+    fn fanout(audio_ms: u32) -> Fanout {
+        gst::init().expect("GStreamer");
+        let buffer = OutputBufferConfig::default();
+        Fanout {
+            clock: ProgramClock::start(),
+            delays: DelayConfig {
+                video_ms: 0,
+                audio_ms,
+            },
+            buffer,
+            readiness_ms: READINESS_MS,
+            meter: Arc::new(OutputMeter::new(buffer)),
+            consumers: Vec::new(),
+            request_keyframe: Box::new(|| {}),
+            progress: Arc::default(),
+            shutdown: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn fills_a_longer_sound_delay_with_silence_released_in_real_time() {
+        for (before_ms, after_ms) in [(0, 3_000), (0, 10_000), (3_000, 0), (0, 0)] {
+            let mut fanout = fanout(before_ms);
+            let mut streams = HashMap::new();
+            let mut sent = Vec::new();
+            for n in 0..1_000 {
+                if n == 100 {
+                    fanout.delays.audio_ms = after_ms;
+                    fanout.hold_longer_or_shorter(&mut streams);
+                }
+                let due_ns = n * AAC_FRAME_NS;
+                sent.extend(fanout.schedule(&mut streams, sound(due_ns)));
+            }
+            let steps: Vec<_> = sent
+                .windows(2)
+                .map(|w| w[1].0.stamp.dts - w[0].0.stamp.dts)
+                .collect();
+            let limits = 1..=AAC_FRAME_NS + NS_PER_MS;
+            assert!(
+                steps.iter().all(|step| limits.contains(step)),
+                "{before_ms}->{after_ms}"
+            );
+            assert!(sent.windows(2).all(|w| w[0].1 <= w[1].1));
+            let silent = sent.iter().filter(|(unit, _)| is_filler(unit));
+            let expected = i64::from(before_ms.max(after_ms)) * NS_PER_MS / AAC_FRAME_NS;
+            let filled = silent.count() as i64;
+            assert!((filled - expected).abs() <= 1, "{filled} {expected}");
+        }
+    }
+
+    #[test]
+    fn starts_the_sound_at_once_under_a_delay() {
+        let units = fanout(3_000).schedule(&mut HashMap::new(), sound(0));
+        let (first, release_ns) = &units[0];
+        let lead_ns = units.last().expect("the sound itself").1 - release_ns;
+        assert!(first.stamp.dts < TIMELINE_ORIGIN_NS + AAC_FRAME_NS);
+        assert!((lead_ns - 3_000 * NS_PER_MS).abs() <= AAC_FRAME_NS);
     }
 }
