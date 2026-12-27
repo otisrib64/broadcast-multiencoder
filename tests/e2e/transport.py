@@ -133,6 +133,24 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
     return bytes(out)
 
 
+def stray_picture(data: bytes, after_pictures: int, lead_s: float) -> bytes:
+    """Dates one picture `lead_s` too far ahead, as a faulty encoder or a bit error does."""
+    out = bytearray(data)
+    seen = 0
+    for start in range(0, len(out) - PACKET + 1, PACKET):
+        payload = start + 4 + (1 + out[start + 4] if out[start + 3] & 0x20 else 0)
+        if not out[start + 1] & 0x40 or out[payload:payload + 4] != b"\0\0\1\xe0":
+            continue
+        seen += 1
+        if seen <= after_pictures:
+            continue
+        for index in range({2: 1, 3: 2}.get(out[payload + 7] >> 6, 0)):
+            at = payload + 9 + 5 * index
+            out[at:at + 5] = _shift_stamp(bytes(out[at:at + 5]), round(lead_s * 90_000))
+        return bytes(out)
+    raise ValueError("no picture to change")
+
+
 def _is_sound(packet: bytes) -> bool:
     header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
     return bool(packet[1] & 0x40) and packet[header:header + 3] == b"\0\0\1" and 0xC0 <= packet[header + 3] < 0xE0

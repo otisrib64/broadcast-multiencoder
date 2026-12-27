@@ -29,7 +29,7 @@ ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme
 
 sys.path.insert(0, str(ROOT / "tests" / "media"))
 from channels import create_channel  # noqa: E402
-from transport import PTS_CYCLE, shift_timestamps, stall_sound_track  # noqa: E402
+from transport import stray_picture, PTS_CYCLE, shift_timestamps, stall_sound_track  # noqa: E402
 
 
 # The 33-bit MPEG clock wraps every 26.5 h; this feed wraps 6 s after it starts.
@@ -125,6 +125,16 @@ def rollover_feed() -> Path:
             capture_output=True, text=True, check=True, timeout=60).stdout)["packets"] if "pts_time" in p)
         partial = path.with_suffix(".partial")
         partial.write_bytes(shift_timestamps(source.read_bytes(), PTS_CYCLE - round((first + ROLLOVER_AFTER_S) * 90_000)))
+        partial.rename(path)
+    return path
+
+
+def stray_picture_feed() -> Path:
+    source = feed(interlaced=False)
+    path = source.with_name(f"{source.stem}-stray-picture.ts")
+    if not path.exists():
+        partial = path.with_suffix(".partial")
+        partial.write_bytes(stray_picture(source.read_bytes(), after_pictures=480, lead_s=10))
         partial.rename(path)
     return path
 
@@ -385,9 +395,11 @@ paths:
                           timeout, f"{name} streaming")
 
     def wait_live(self, timeout: float = 15) -> float:
-        return self.wait_for(
-            lambda: not (self.status() or {}).get("liveness", {}).get("contingency_slate_active", True),
-            timeout, "live on air")
+        def is_live() -> bool:
+            liveness = (self.status() or {}).get("liveness", {})
+            return not (liveness.get("contingency_slate_active", True) or liveness.get("contingency_freeze_active"))
+
+        return self.wait_for(is_live, timeout, "live on air")
 
     def stop_engine(self) -> int:
         self.signal("engine", signal.SIGTERM)

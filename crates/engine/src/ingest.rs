@@ -25,6 +25,7 @@ use crate::program::{describe_error, lock, read_f32, ProgramFeed};
 use crate::psi::ProgramMapReader;
 use crate::servo::ClockServo;
 use crate::settings::{Endpoint, InputSource};
+use crate::stamp_guard::StampGuard;
 
 const NEVER: i64 = -1;
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
@@ -418,7 +419,7 @@ impl Ingest {
                 feed.sync
                     .clock_observed(clock.jitter_ns(), clock.jumps() - jumps);
             }
-            let smoothed = arrival.and_then(|ns| clock.packet_time(ns));
+            let smoothed = arrival.and_then(|_| clock.packet_time());
             if let Some(at) = smoothed.map(gst::ClockTime::from_nseconds) {
                 let buffer = buffer.make_mut();
                 buffer.set_pts(at);
@@ -445,6 +446,7 @@ impl Ingest {
             .next()
             .and_then(|hex| u16::from_str_radix(hex, 16).ok())
             .with_context(|| format!("no PID in pad name {}", pad.name()))?;
+        self.remove_stray_stamps(pad, pid);
         match (kind, mpeg_version) {
             ("video/x-h264", _) => self.attach_video(pipeline, pad, "h264parse", &VIDEO_DECODERS),
             ("video/x-h265", _) => self.attach_video(pipeline, pad, "h265parse", &HEVC_DECODERS),
@@ -464,6 +466,42 @@ impl Ingest {
                 link_branch(pipeline, pad, "fakesink sync=false async=false").map(drop)
             }
         }
+    }
+
+    /// The unit stays in the stream without its time, which the decoder then counts on its own.
+    fn remove_stray_stamps(&self, pad: &gst::Pad, pid: u16) {
+        let clock = self.clock.clone();
+        let guard = Mutex::new(StampGuard::default());
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let segment = pad
+                .sticky_event::<gst::event::Segment>(0)
+                .and_then(|event| event.segment().downcast_ref::<gst::ClockTime>().cloned());
+            let (Some(segment), Some(buffer)) = (segment, info.buffer_mut()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let running_time = buffer
+                .pts()
+                .and_then(|pts| segment.to_running_time(pts))
+                .and_then(|at| i64::try_from(at.nseconds()).ok());
+            let Some(lead_ns) = running_time.map(|at| at - clock.now_ns()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let mut guard = lock(&guard);
+            if guard.is_plausible(lead_ns) {
+                return gst::PadProbeReturn::Ok;
+            }
+            if guard.has_just_strayed() {
+                log_event(
+                    Level::Warn,
+                    "stray_timestamp",
+                    json!({ "pid": pid, "ahead_ms": lead_ns / 1_000_000 }),
+                );
+            }
+            let buffer = buffer.make_mut();
+            buffer.set_pts(gst::ClockTime::NONE);
+            buffer.set_dts(gst::ClockTime::NONE);
+            gst::PadProbeReturn::Ok
+        });
     }
 
     fn attach_video(
@@ -522,8 +560,9 @@ impl Ingest {
                 return;
             };
             if let Some(at) = running_time_ns(sample, pts) {
-                ingest.feed.push_video(buffer, at);
-                ingest.monitor.mark(&ingest.monitor.last_frame_ms);
+                if ingest.feed.push_video(buffer, at) {
+                    ingest.monitor.mark(&ingest.monitor.last_frame_ms);
+                }
             }
         })
     }
@@ -702,6 +741,8 @@ fn remove_branch(pipeline: &gst::Pipeline, pad: &gst::Pad) {
         // The demuxer may still own a stream lock. Keep the pad identity reserved until teardown.
         let retired = pad.clone();
         pipeline.call_async(move |pipeline| {
+            // Otherwise a pipeline that is closing meanwhile sets it back to its own state.
+            branch.set_locked_state(true);
             if branch.set_state(gst::State::Null).is_err() || pipeline.remove(&branch).is_err() {
                 gst::warning!(gst::CAT_DEFAULT, "Cannot retire {}", retired.name());
             }

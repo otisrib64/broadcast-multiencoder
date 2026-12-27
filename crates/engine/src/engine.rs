@@ -33,6 +33,8 @@ const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// The encoder is clock-driven: silence this long means it is wedged.
 const ENCODER_STALL_MS: u64 = 5_000;
 const ENCODER_START_GRACE_MS: u64 = 15_000;
+/// Encoded units waiting for the fan-out: about 10 s of four outputs with 16 channels each.
+const DISTRIBUTION_UNITS: usize = 16_384;
 
 fn stalled(now: u64, last: i64) -> bool {
     u64::try_from(last).map_or(now > ENCODER_START_GRACE_MS, |at| {
@@ -106,7 +108,7 @@ impl Engine {
         let (mapping_store, audio_mapping) =
             MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
 
-        let (sender, receiver) = sync_channel(4096);
+        let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
         let failed = overflow.clone();
         let progress = Arc::new(

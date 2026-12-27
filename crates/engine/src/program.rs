@@ -26,6 +26,7 @@ use crate::contingency::{AirSwitch, Contingency, Medium, OnAir};
 use crate::encoder;
 use crate::mixer::TrackMixer;
 use crate::servo::ServoBlock;
+use crate::stamp_guard::MAX_LEAD_NS;
 use crate::timeline::{FrameLock, Stamp};
 
 /// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
@@ -126,8 +127,13 @@ impl ProgramFeed {
         running_time_ns + self.latency_ns < self.clock.now_ns()
     }
 
-    /// Queues a decoded frame for presentation at `running_time_ns`.
-    pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) {
+    /// Queues a decoded frame for presentation at `running_time_ns`. Returns whether its time makes
+    /// sense: one frame from the far future would take the place of all that come before it.
+    pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) -> bool {
+        if running_time_ns - self.clock.now_ns() > MAX_LEAD_NS {
+            self.late_frames.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if self.is_late(running_time_ns) {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
         }
@@ -135,7 +141,7 @@ impl ProgramFeed {
         let mut input = lock(&self.video_input);
         let Some(locked) = input.slots.lock(running_time_ns) else {
             self.sync.video_skipped();
-            return;
+            return true;
         };
         self.sync
             .video_shifted(locked.shift_ns, locked.follows_repeat);
@@ -145,6 +151,7 @@ impl ProgramFeed {
         if input.contingency.accept_frame(now) {
             push_stamped(&self.video, frame.copy(), locked.at_ns);
         }
+        true
     }
 
     pub fn reset_recovery(&self) {
@@ -201,7 +208,7 @@ impl ProgramFeed {
         self.late_audio_blocks.load(Ordering::Relaxed)
     }
 
-    /// Frames that missed their slot (late arrival) or overflowed the raw queue.
+    /// Frames that missed their slot, came from the far future, or overflowed the raw queue.
     pub fn dropped_frames(&self) -> u64 {
         self.late_frames.load(Ordering::Relaxed) + self.video.property::<u64>("dropped")
     }

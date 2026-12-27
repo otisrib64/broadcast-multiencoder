@@ -22,7 +22,7 @@ from typing import Final
 
 from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_positions,
                  expected_tracks, feed,
-                 full_range_feed, run_tool, stalled_track_feed)
+                 full_range_feed, run_tool, stalled_track_feed, stray_picture_feed)
 from stall_thread import stall, threads
 from transport import aligned_audio, analyze_timeline, analyze_transport
 
@@ -463,6 +463,34 @@ def long_delay(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
+def start_under_delay(rig: Rig, report: Report) -> None:
+    """The delay is there from the start: a destination waits for its first picture for longer than a stall may last."""
+    rig.config.write_text(rig.config.read_text() + "delays: { video_ms: 7000, audio_ms: 0 }\n")
+    rig.start_rtmp_server()
+    rig.start_srt_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp", timeout=20)
+    time.sleep(3)
+    for name in ("srt", "rtmp"):
+        destination = rig.destination(name)
+        report.check(f"{name}: on air at the first attempt", destination["failures_total"] == 0, destination)
+    finish(report, rig)
+
+
+def stray_timestamp(rig: Rig, report: Report) -> None:
+    """One picture dated 10 s ahead must not take the place of all that come before it."""
+    capture = on_air(rig)
+    rig.start_sender(22, stray_picture_feed())
+    rig.wait_live()
+    rig.wait_exit("sender", 35)
+    finish(report, rig)
+    luma = _luma(capture)
+    spans = _live_spans(luma, BLACK_LUMA)
+    report.check("the picture stays on air", len(spans) == 1 and spans[0][1] - spans[0][0] > 15,
+                 ", ".join(f"{start - luma[0][0]:.2f}-{end - luma[0][0]:.2f}" for start, end in spans))
+
+
 def long_sound_delay(rig: Rig, report: Report) -> None:
     """Only the sound is held back: the picture goes on, over silence, until the sound arrives."""
     capture = on_air(rig)
@@ -658,6 +686,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
         "long_sound_delay": (long_sound_delay, {}),
+        "start_under_delay": (start_under_delay, {}),
+        "stray_timestamp": (stray_timestamp, {}),
         "output_buffer": (output_buffer, {"bframes": bframes}),
         "uneven_sender": (functools.partial(steady_pace, disturb=freeze_sender), {}),
         "uneven_track": (functools.partial(steady_pace, disturb=leave_alone, signal_feed=stalled_track_feed), {}),
