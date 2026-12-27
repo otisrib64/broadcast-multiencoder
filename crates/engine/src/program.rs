@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bme_core::config::{FieldOrder, FREEZE_HISTORY};
+use bme_core::config::FieldOrder;
 use bme_core::{
     AudioGainMatrix, AudioMapping, ProgramConfig, VideoCodec, VideoProfile, AAC_FRAME_SAMPLES,
     CANONICAL_AUDIO_SAMPLE_RATE_HZ,
@@ -74,6 +74,7 @@ struct VideoInput {
     contingency: Contingency,
     last_frame_ms: Option<u64>,
     freeze_frame: Option<usize>,
+    /// Decoded frames, the oldest of them being the one to freeze on.
     history: VecDeque<gst::Buffer>,
 }
 
@@ -89,18 +90,17 @@ impl VideoInput {
     }
 
     fn remember(&mut self, frame: &gst::BufferRef) {
-        if self.freeze_frame.is_none() {
+        let Some(needed) = self.freeze_frame else {
             return;
-        }
-        if self.history.len() == FREEZE_HISTORY {
+        };
+        if self.history.len() == needed {
             self.history.pop_front();
         }
         self.history.push_back(frame.copy());
     }
 
     fn selected(&self) -> Option<gst::Buffer> {
-        let index = self.history.len().saturating_sub(self.freeze_frame?);
-        self.history.get(index).map(|frame| frame.copy())
+        self.history.front().map(|frame| frame.copy())
     }
 }
 
@@ -898,7 +898,7 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bme_core::config::FreezeConfig;
+    use bme_core::config::{FreezeConfig, FREEZE_HISTORY};
 
     #[test]
     fn enqueues_missing_audio_with_a_full_block_duration() {
@@ -943,31 +943,26 @@ mod tests {
     }
 
     #[test]
-    fn selects_from_the_ten_latest_input_frames() {
+    fn freezes_on_the_configured_frame_and_keeps_no_more_than_it_needs() {
         gst::init().unwrap();
         let mut config = ProgramConfig::from_yaml_str(include_str!(
             "../../../config/examples/program-example.yaml"
         ))
         .unwrap();
-        config.contingency.freeze = Some(FreezeConfig::default());
-        let mut input = VideoInput::new(&config);
-        assert!(input.selected().is_none());
-        input.remember(&gst::Buffer::from_slice([1u8]));
-        assert_eq!(
-            input.selected().unwrap().map_readable().unwrap().as_slice(),
-            &[1]
-        );
-        for value in 2u8..=15 {
-            input.remember(&gst::Buffer::from_slice([value]));
-        }
-        assert_eq!(input.history.len(), 10);
-        for position in 1..=10 {
-            input.freeze_frame = Some(position);
-            let selected = input.selected().unwrap();
-            assert_eq!(
-                selected.map_readable().unwrap().as_slice(),
-                &[16 - position as u8]
-            );
+        for frame in 1..=FREEZE_HISTORY {
+            config.contingency.freeze = Some(FreezeConfig {
+                frame,
+                ..FreezeConfig::default()
+            });
+            let mut input = VideoInput::new(&config);
+            assert!(input.selected().is_none());
+            for value in 1u8..=15 {
+                input.remember(&gst::Buffer::from_slice([value]));
+                let expected = value.saturating_sub(frame as u8 - 1).max(1);
+                let selected = input.selected().unwrap();
+                assert_eq!(selected.map_readable().unwrap().as_slice(), &[expected]);
+            }
+            assert_eq!(input.history.len(), frame);
         }
     }
 }
