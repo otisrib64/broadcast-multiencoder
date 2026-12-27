@@ -67,6 +67,7 @@ class Case:
     bframes: int
     output: str
     buffer: str = "off"
+    on_loss: str = "slate"
 
     @property
     def name(self) -> str:
@@ -219,7 +220,7 @@ input:
   audio_map:{audio_map}
 delays: {{ video_ms: {video_ms}, audio_ms: {audio_ms} }}
 output_buffer: {{ enabled: {"true" if case.buffer == "on" else "false"} }}
-contingency: {{ freeze: null, failover_confirm_ms: 1000, recovery_confirm_ms: 500, recovery: automatic, audio: silence }}
+contingency: {{ {"freeze: null, " if case.on_loss == "slate" else ""}failover_confirm_ms: 1000, recovery_confirm_ms: 500, recovery: automatic, audio: {"silence" if case.on_loss == "slate" else "preserve"} }}
 video_profiles:{profiles}
 destinations:
   - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {case.codecs[0]},
@@ -248,11 +249,12 @@ def check_picture(report: Report, name: str, capture: Path, case: Case, codec: s
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms")
 
 
-def check_delay(report: Report, name: str, capture: Path, case: Case) -> None:
+def check_delay(report: Report, name: str, capture: Path, case: Case, marker_ms: float = 1000) -> None:
     """A picture can only move by whole frames, of the input and of the output."""
     video_ms, audio_ms = case.delays
-    # The meter pairs each flash with the nearest beep: requests must stay within half a second.
-    offsets = [offset - (audio_ms - video_ms) for offset in measure_offsets(capture)]
+    # The meter pairs each flash with the nearest beep, so a longer delay shows less whole periods.
+    errors = (offset - (audio_ms - video_ms) for offset in measure_offsets(capture))
+    offsets = [(error + marker_ms / 2) % marker_ms - marker_ms / 2 for error in errors]
     allowed = 1000 / float(min(case.output_rate, FORMATS[case.format]))
     worst = max((abs(offset) for offset in offsets), default=float("inf"))
     report.check(f"{name}: sound {audio_ms - video_ms:+d} ms from the picture", len(offsets) >= 3 and worst < allowed,

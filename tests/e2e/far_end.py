@@ -8,7 +8,7 @@ Usage, first on the machine with the GPU, then on this one:
 Every `write` makes new secrets. Copy secrets.json to this machine: both ends listen on the network.
 
 Every minute of each output is checked for gaps, codec, and raster; every second one also for sync and
-the place of each channel. Meanwhile program 1 loses its sender or its receiver every ten minutes, and
+the place of each channel. Meanwhile program 1 loses its sender or its receiver, or gets a stalled sender, every ten minutes, and
 program 5 gets an uneven sender. The others must not notice.
 DIR gets events.jsonl, samples.jsonl, summary.json (rewritten as it goes), and any bad minute.
 """
@@ -28,6 +28,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Final
 
@@ -43,11 +44,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "media"))
 from channels import CHANNEL_FREQUENCIES_HZ, TONE_VOLUME_LINEAR  # noqa: E402
 
 PROGRAMS: Final[tuple[Case, ...]] = (
-    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native"),
+    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native", "off", "freeze"),
     Case("match", "1080i5994", 16, "shuffled", (0, 200), ("h265", "av1"), 2, "native", "on"),
     Case("bunny", "1080i50", 16, "straight", (300, 0), ("h264", "av1"), 0, "to720"),
-    Case("match", "720p5994", 8, "shuffled", (1000, 1200), ("h265", "h264"), 2, "native", "on"),
-    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h265"), 2, "native", "on"),
+    Case("match", "720p5994", 8, "shuffled", (0, 3000), ("h265", "h264"), 2, "native", "on"),
+    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h265"), 2, "native", "on", "freeze"),
 )
 FAULTY: Final[str] = "program1"
 UNEVEN: Final[str] = "program5"
@@ -55,7 +56,7 @@ FAULT_EVERY_S: Final[float] = 600
 RECOVERY_S: Final[float] = 30
 REROUTE_EVERY_S: Final[float] = 150
 # From the command to the last sound in the old order: latency plus the longest delay.
-REROUTE_MARGIN_S: Final[float] = 5
+REROUTE_MARGIN_S: Final[float] = 7
 DEEP_EVERY: Final[int] = 2
 # Worth keeping the recording, although it is within the tolerance.
 UNSTEADY_MS: Final[float] = 5
@@ -129,13 +130,22 @@ class Log:
         self.write("events", problem=text)
 
 
+def is_on_air(liveness: dict) -> bool:
+    return not (liveness["contingency_slate_active"] or liveness.get("contingency_freeze_active"))
+
+
+def marker_period(case: Case) -> Fraction:
+    """One flash and one beep per whole number of pictures: exact however long the test."""
+    pictures = FORMATS[case.format] / (2 if case.interlaced else 1)
+    return round(pictures) / pictures
+
+
 def signal_command(case: Case, sources: Path) -> list[str]:
     picture, video = picture_input(case.picture, sources)
     if picture == "pattern":
         raise SystemExit(f"no {case.picture} footage in {sources}")
     rate = FORMATS[case.format]
     pictures = rate / 2 if case.interlaced else rate
-    # One flash and one beep per whole number of pictures: exact however long the test.
     every = round(pictures)
     graph = picture_filter(picture, case)
     flash = f"drawbox=color=white:t=fill:enable='eq(mod(n,{every}),0)'"
@@ -146,7 +156,7 @@ def signal_command(case: Case, sources: Path) -> list[str]:
     # The camera's file is 1080i29.97 with no exact clock of its own.
     if picture == "match" and case.format == "1080i5994":
         steps = ["fps=30000/1001", *steps]
-    period = every / pictures
+    period = marker_period(case)
     beep = f"0.1*sin(2*PI*3000*t)*lt(mod(t+0.000001,{period.numerator}/{period.denominator}),0.04)"
     tones = [f"{TONE_VOLUME_LINEAR}*sin(2*PI*{hz}*t)" for hz in CHANNEL_FREQUENCIES_HZ[:case.channels]]
     tones = [f"{tone}+{beep}" for tone in tones]
@@ -244,6 +254,13 @@ class Program:
         time.sleep(5)
         self.start_sender()
 
+    def stall_sender(self) -> None:
+        """Shorter than the engine waits before it hangs up: the same session goes on, with a rush."""
+        for signum in (signal.SIGSTOP, signal.SIGCONT):
+            for process in self.senders:
+                process.send_signal(signum)
+            time.sleep(1.5 if signum == signal.SIGSTOP else 0)
+
     def lose_receiver(self) -> None:
         self._kill([self.receiver])
         time.sleep(5)
@@ -251,7 +268,7 @@ class Program:
 
     def is_healthy(self) -> bool:
         status = self.status()
-        return status is not None and not status["liveness"]["contingency_slate_active"] and all(
+        return status is not None and is_on_air(status["liveness"]) and all(
             destination["state"]["state"] == "streaming" for destination in status["destinations"])
 
     def is_sending(self) -> bool:
@@ -336,7 +353,7 @@ class Program:
                 self.log.write("unsteady", program=self.name, output=output, file=path.name, offsets_ms=[round(o, 1) for o in offsets])
                 if self.log.count("unsteady") <= MAX_EVIDENCE:
                     shutil.copy(path, self.args.out / f"unsteady-{self.name}-{path.name}")
-            check_delay(report, output, window, self.case)
+            check_delay(report, output, window, self.case, float(marker_period(self.case)) * 1000)
             if self.name == UNEVEN:
                 self._check_tones(output, window, report)
                 return
@@ -375,7 +392,7 @@ class Faults:
         self.program, self.log, self.done = program, log, 0
 
     def next(self) -> None:
-        action = (self.program.lose_sender, self.program.lose_receiver)[self.done % 2]
+        action = (self.program.lose_sender, self.program.lose_receiver, self.program.stall_sender)[self.done % 3]
         self.done += 1
         self.program.last_fault = time.time()
         action()
@@ -451,14 +468,15 @@ def judge(first: dict[str, dict], last: dict[str, dict], log: Log, minutes: floa
     problems = list(log.problems)
     for name, before in first.items():
         after = last.get(name, before)
-        counters = () if name == FAULTY else ("ingest_frames_dropped_total", "ingest_audio_late_total", "ingest_sessions_total", "failures", "late_units_total")
+        counters = () if name == FAULTY else ("ingest_frames_dropped_total", "ingest_audio_late_total", "ingest_sessions_total", "failures", "late_units_total",
+                                                "audio_encoder_drops_total")
         changed = [key for key in counters if after[key] != before[key]]
         problems += [f"{name}: {key} went from {before[key]} to {after[key]}" for key in changed]
         growth = after["process_rss_bytes"] - before["process_rss_bytes"]
         if growth > MAX_MEMORY_GROWTH_BYTES:
             problems.append(f"{name}: memory grew by {growth / 1e6:.0f} MB")
-        if after["contingency_slate_active"]:
-            problems.append(f"{name}: slate on air")
+        if not is_on_air(after):
+            problems.append(f"{name}: input not on air")
     if len(first) != len(PROGRAMS):
         problems.append("a program never answered")
     return {"passed": not problems, "minutes": round(minutes, 1), "problems": problems, "counts": log.counts, "first": first, "last": last}
