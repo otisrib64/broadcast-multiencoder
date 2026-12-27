@@ -180,7 +180,11 @@ fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
 }
 
 fn rewritten(buffer: &gst::Buffer, codec: FourCc) -> Option<gst::Buffer> {
-    let mut tag = buffer.map_readable().ok()?.to_vec();
+    let mapped = buffer.map_readable().ok()?;
+    if !matches!(mapped.first(), Some(&TAG_VIDEO | &TAG_SCRIPT)) {
+        return Some(buffer.clone());
+    }
+    let mut tag = mapped.to_vec();
     rewrite_tag(&mut tag, codec);
     let mut changed = gst::Buffer::from_mut_slice(tag);
     let kept = gst::BufferCopyFlags::FLAGS | gst::BufferCopyFlags::TIMESTAMPS;
@@ -256,6 +260,13 @@ mod tests {
     ];
     const DELTA: [u8; 6] = [0x12, 0x00, 0x32, 0x02, 0x30, 0x01];
 
+    #[test]
+    fn shares_untouched_audio_tags() {
+        gst::init().unwrap();
+        let input = gst::Buffer::from_slice([8u8; 16]);
+        let passed = rewritten(&input, HEVC).unwrap();
+        assert_eq!(input.as_ptr(), passed.as_ptr());
+    }
     #[test]
     fn describes_the_stream_from_its_sequence_header() {
         let record = configuration_record(&KEYFRAME).unwrap();

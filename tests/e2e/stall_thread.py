@@ -22,8 +22,14 @@ def _ptrace(request: int, thread: int) -> None:
 
 
 def threads(process: int, name: str) -> list[int]:
-    return [int(task.name) for task in Path(f"/proc/{process}/task").iterdir()
-            if (task / "comm").read_text().strip() == name]
+    found = []
+    for task in Path(f"/proc/{process}/task").iterdir():
+        try:
+            if (task / "comm").read_text().strip() == name:
+                found.append(int(task.name))
+        except FileNotFoundError:
+            continue  # A sibling thread can end during enumeration.
+    return found
 
 
 def stall(thread: int, seconds: float) -> None:

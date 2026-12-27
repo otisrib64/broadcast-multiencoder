@@ -36,7 +36,7 @@ contingency:
   failover_confirm_ms: 1000
   recovery_confirm_ms: 3000
   recovery: automatic   # automatic | manual
-  audio: silence
+  audio: preserve
 
 video_profiles:
   hd-6m:

@@ -5,7 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +26,7 @@ const AAC_PRIMING_NS: i64 =
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 
 pub enum FanoutInput {
+    Shutdown,
     Unit(AccessUnit),
     SetDelays(DelayConfig),
     SetOutputBuffer(OutputBufferConfig),
@@ -79,22 +80,23 @@ pub struct Fanout {
     pub meter: Arc<OutputMeter>,
     pub consumers: Vec<Arc<dyn UnitConsumer>>,
     pub request_keyframe: Box<dyn Fn() + Send>,
-    /// Running time (ms) of the last encoded video unit; feeds the encoder watchdog.
-    pub last_video_ms: Arc<AtomicI64>,
+    pub shutdown: Arc<AtomicBool>,
+    /// Last encoded unit per video profile and AAC track.
+    pub progress: Arc<HashMap<StreamKey, AtomicI64>>,
 }
 
 impl Fanout {
-    /// Runs until every sender is gone.
+    /// Stops on shutdown even while the program retains callbacks.
     pub fn run(mut self, input: Receiver<FanoutInput>) {
         let mut streams: HashMap<StreamKey, Stream> = HashMap::new();
         let mut pending: BinaryHeap<Reverse<Pending>> = BinaryHeap::new();
         let mut sequence = 0;
-        loop {
+        while !self.shutdown.load(Ordering::Relaxed) {
             match input.recv_timeout(self.release_due(&mut pending)) {
+                Ok(FanoutInput::Shutdown) => return,
                 Ok(FanoutInput::Unit(unit)) => {
-                    if let StreamKey::Video(_) = unit.stream {
-                        self.last_video_ms
-                            .store(self.clock.now_ms() as i64, Ordering::Relaxed);
+                    if let Some(last) = self.progress.get(&unit.stream) {
+                        last.store(self.clock.now_ms() as i64, Ordering::Relaxed);
                     }
                     if let Some((unit, release_ns)) = self.schedule(&mut streams, unit) {
                         sequence += 1;
@@ -293,7 +295,8 @@ mod tests {
             meter: Arc::new(OutputMeter::new(buffer)),
             consumers: vec![receiver.clone()],
             request_keyframe: Box::new(|| {}),
-            last_video_ms: Arc::new(AtomicI64::new(-1)),
+            progress: Arc::default(),
+            shutdown: Arc::default(),
         };
         let (sender, input) = channel();
         let worker = thread::spawn(move || fanout.run(input));

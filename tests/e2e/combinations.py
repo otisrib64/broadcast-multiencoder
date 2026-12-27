@@ -219,7 +219,7 @@ input:
   audio_map:{audio_map}
 delays: {{ video_ms: {video_ms}, audio_ms: {audio_ms} }}
 output_buffer: {{ enabled: {"true" if case.buffer == "on" else "false"} }}
-contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: 500, recovery: automatic, audio: silence }}
+contingency: {{ freeze: null, failover_confirm_ms: 1000, recovery_confirm_ms: 500, recovery: automatic, audio: silence }}
 video_profiles:{profiles}
 destinations:
   - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {case.codecs[0]},

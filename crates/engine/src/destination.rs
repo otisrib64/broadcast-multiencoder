@@ -155,7 +155,11 @@ impl UnitConsumer for Inlet {
         } else {
             return;
         };
-        let queued_ns = session.video.current_level_time().nseconds() as i64;
+        let queued_bytes = std::iter::once(&session.video)
+            .chain(&session.audio)
+            .map(|s| s.current_level_bytes())
+            .sum::<u64>();
+        let queued_ns = queue_pressure(session.video.current_level_time().nseconds(), queued_bytes);
         if !session.gate.admit(&kind, queued_ns) {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
@@ -168,6 +172,7 @@ impl UnitConsumer for Inlet {
         let stamp = unit.stamp.shifted(-origin);
         // Audio that precedes the first keyframe of a rebased session.
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
+            self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
         };
         let (mut buffer, caps) = match session.muxable(unit, self.enhanced) {
@@ -193,6 +198,22 @@ impl UnitConsumer for Inlet {
     }
 }
 
+fn queue_pressure(ns: u64, bytes: u64) -> i64 {
+    if bytes >= 64 * 1024 * 1024 {
+        return crate::timeline::CONGESTED_LEVEL_NS;
+    }
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+#[test]
+fn closes_a_congested_gate_even_without_video_duration() {
+    let mut gate = Gate::Open;
+    assert!(!gate.admit(&UnitKind::Audio, queue_pressure(0, 64 * 1024 * 1024)));
+    assert_ne!(gate, Gate::Open);
+    assert!(!gate.admit(&UnitKind::Audio, 0));
+    assert!(gate.admit(&UnitKind::Keyframe, 0));
+}
+
 /// What the supervisor thread watches while a session runs.
 struct Monitored<'a> {
     pipeline: &'a gst::Pipeline,
@@ -206,8 +227,11 @@ struct Monitored<'a> {
 impl Monitored<'_> {
     /// The muxer waits for the emptiest stream, so with one of them dry nothing can be sent. That
     /// is our own delay line filling up, not a peer that stopped reading.
-    fn is_starved(&self) -> bool {
-        self.sources.iter().any(|s| s.current_level_buffers() == 0)
+    fn is_starved(&self, inlet: &Inlet) -> bool {
+        lock(&inlet.session)
+            .as_ref()
+            .is_some_and(|s| s.gate == Gate::Open)
+            && self.sources.iter().any(|s| s.current_level_buffers() == 0)
     }
 }
 
@@ -443,7 +467,7 @@ impl Destination {
             self.inlet
                 .bytes_this_session
                 .store(progress.bytes_sent, Ordering::Relaxed);
-            if progress.bytes_sent > last_bytes || session.is_starved() {
+            if progress.bytes_sent > last_bytes || session.is_starved(&self.inlet) {
                 last_bytes = progress.bytes_sent;
                 last_progress = Instant::now();
             }
@@ -509,6 +533,11 @@ impl Destination {
         let transport_bps = u64::from(self.spec.transport_bitrate_kbps.unwrap_or(0)) * 1000;
         let mux = gst::ElementFactory::make("mpegtsmux")
             .property("alignment", 7i32)
+            // Variable-rate output rounds the interval up to a whole picture.
+            .property(
+                "pcr-interval",
+                if transport_bps == 0 { 1800u32 } else { 3600u32 },
+            )
             .property("bitrate", transport_bps)
             .build()
             .context("create mpegtsmux")?;
@@ -595,7 +624,7 @@ fn sink_progress(sink: &gst::Element, protocol: DestinationProtocol) -> Progress
     };
     if protocol != DestinationProtocol::Srt {
         return Progress {
-            is_connected: read(&stats, "in-bytes-total") > 0,
+            is_connected: read(&stats, "out-bytes-total") > 0,
             bytes_sent: read(&stats, "out-bytes-total"),
         };
     }

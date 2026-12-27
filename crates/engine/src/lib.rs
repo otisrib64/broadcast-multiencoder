@@ -21,4 +21,5 @@ mod program;
 mod psi;
 mod servo;
 mod settings;
+pub use settings::ensure_supported;
 mod timeline;

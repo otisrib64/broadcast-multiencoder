@@ -148,6 +148,8 @@ class Station:
     def _transport_failures(self, path: Path) -> list[str]:
         ts = analyze_transport(path)
         failures = [] if ts.continuity_errors == 0 else [f"{ts.continuity_errors} continuity errors"]
+        if not ts.timed_pes or ts.late_pes:
+            failures.append(f"{ts.late_pes}/{ts.timed_pes} PES behind PCR")
         if ts.max_pcr_gap_ms > 40.5 or ts.pcr_regressions:
             failures.append(f"PCR gap {ts.max_pcr_gap_ms:.1f} ms, {ts.pcr_regressions} regressions")
         periods = {f"a:{track}": AAC_FRAME_MS for track in range(self.pairs)}

@@ -123,10 +123,14 @@ pub struct LivenessMetrics {
     pub input_last_frame_age_ms: Option<u64>,
     pub encoded_last_packet_age_ms: Option<u64>,
     pub contingency_slate_active: bool,
+    #[serde(default)]
+    pub contingency_freeze_active: bool,
     pub ingest_sessions_total: u64,
     pub ingest_frames_dropped_total: u64,
     /// Blocks of sound that arrived too late and were heard as silence.
     pub ingest_audio_late_total: u64,
+    #[serde(default)]
+    pub audio_encoder_drops_total: u64,
     pub audio_clipped_samples_total: u64,
     pub process_open_fds: u64,
     pub process_rss_bytes: u64,

@@ -112,8 +112,8 @@ fn clock_reference(packet: &[u8]) -> Option<u64> {
 pub struct Found {
     /// Latest declared audio PIDs, ascending.
     pub audio_pids: Option<Vec<u16>>,
-    /// First clock reference of the program.
-    pub clock_reference: Option<u64>,
+    pub references: Vec<u64>,
+    pub discontinuity: bool,
 }
 
 /// Streaming reader: feed raw TS bytes, get the audio PID list whenever a PMT completes.
@@ -137,9 +137,12 @@ impl ProgramMapReader {
                 continue;
             }
             let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
-            if found.clock_reference.is_none() && self.clock_pid == Some(be16(&packet, 1) & 0x1FFF)
-            {
-                found.clock_reference = clock_reference(&packet);
+            if self.clock_pid == Some(be16(&packet, 1) & 0x1FFF) {
+                if packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x80 != 0 {
+                    found.discontinuity = true;
+                    found.references.clear();
+                }
+                found.references.extend(clock_reference(&packet));
             }
             found.audio_pids = self.read_packet(&packet).or(found.audio_pids);
             at += PACKET_LEN;
@@ -267,9 +270,18 @@ mod tests {
             packet.resize(PACKET_LEN, 0xFF);
             packet
         };
-        assert_eq!(reader.push(&reference(0x101)).clock_reference, None);
+        assert!(reader.push(&reference(0x101)).references.is_empty());
         let last = (1u64 << 33) * 300 - 1;
-        assert_eq!(reader.push(&reference(0x100)).clock_reference, Some(last));
+        let p = reference(0x100);
+        assert_eq!(
+            reader.push(&[p.clone(), p].concat()).references,
+            vec![last, last]
+        );
+        let mut restart = reference(0x100);
+        restart[5] |= 0x80;
+        let found = reader.push(&[reference(0x100), restart].concat());
+        assert!(found.discontinuity);
+        assert_eq!(found.references, vec![last]);
     }
 
     #[test]

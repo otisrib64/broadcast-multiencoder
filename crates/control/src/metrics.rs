@@ -61,7 +61,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-const PROGRAM_METRICS: [ProgramMetric; 23] = [
+const PROGRAM_METRICS: [ProgramMetric; 25] = [
     (
         "bme_engine_uptime_ms",
         "gauge",
@@ -175,6 +175,18 @@ const PROGRAM_METRICS: [ProgramMetric; 23] = [
         "counter",
         "Frames shown twice to follow the clock of the sender.",
         |s| Some(s.input_sync.frames_repeated_total),
+    ),
+    (
+        "bme_audio_encoder_drops_total",
+        "counter",
+        "Audio blocks dropped before AAC encoding.",
+        |s| Some(s.liveness.audio_encoder_drops_total),
+    ),
+    (
+        "bme_contingency_freeze_active",
+        "gauge",
+        "Holding a picture after input loss.",
+        |s| Some(u64::from(s.liveness.contingency_freeze_active)),
     ),
     (
         "bme_audio_clipped_samples_total",

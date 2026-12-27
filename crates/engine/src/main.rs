@@ -168,6 +168,7 @@ fn dispatch(args: &[String]) -> Result<()> {
     let cfg = ProgramConfig::from_file(path)?;
     match (command.as_str(), options) {
         ("validate", []) => {
+            bme_engine::ensure_supported(&cfg)?;
             let summary = json!({
                 "operation": "config_validate",
                 "status": "ok",

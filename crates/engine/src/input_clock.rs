@@ -40,6 +40,7 @@ pub struct InputClock {
     late_limit_ns: f64,
     stream: Option<Stream>,
     jumps: u64,
+    last_packet: Option<i64>,
 }
 
 impl InputClock {
@@ -48,6 +49,7 @@ impl InputClock {
             late_limit_ns: late_limit_ns as f64,
             stream: None,
             jumps: 0,
+            last_packet: None,
         }
     }
 
@@ -65,7 +67,22 @@ impl InputClock {
         high.saturating_sub(low).max(0)
     }
 
-    /// The smoothed arrival time of a packet that carries no reference.
+    pub fn reset(&mut self) {
+        self.stream = None;
+        self.last_packet = None;
+        self.jumps += 1;
+    }
+
+    pub fn packet_time(&mut self, arrival: i64) -> Option<u64> {
+        let elapsed = arrival
+            .saturating_sub(self.stream.as_ref()?.arrived_ns)
+            .max(0);
+        let candidate = self.current_ns()?.saturating_add(elapsed).max(0);
+        let at = candidate.max(self.last_packet.unwrap_or(0));
+        self.last_packet = Some(at);
+        Some(at as u64)
+    }
+
     pub fn current_ns(&self) -> Option<i64> {
         let stream = self.stream.as_ref()?;
         Some(stream.sent_ns + stream.delay_ns.round() as i64)
@@ -213,6 +230,15 @@ mod tests {
         assert_eq!(clock.jumps(), 0);
     }
 
+    #[test]
+    fn advances_between_references_and_resets_on_discontinuity() {
+        let mut clock = InputClock::new(50000000);
+        clock.observe(0, 1000);
+        assert_eq!(clock.packet_time(2000), Some(2000));
+        assert_eq!(clock.packet_time(1500), Some(2000));
+        clock.reset();
+        assert_eq!(clock.packet_time(5000), None);
+    }
     #[test]
     fn jumps_once_when_the_stream_is_too_late_to_wait() {
         let route_change = |at: i64| if at < 10_000_000_000 { 0 } else { 120_000_000 };

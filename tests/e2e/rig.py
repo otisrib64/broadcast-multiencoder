@@ -63,6 +63,8 @@ def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int
     tune: hq
     bframes: {bframes}"""
 
+    muxrate = 9000 if channels == 16 else 8000
+    fixed = f"transport_bitrate_kbps: {muxrate}," if os.getenv("BME_TEST_FIXED_RATE") == "1" else ""
     # One encode serves both destinations when they take the same codec.
     profiles = "".join(f"\n  {codec}:{video_profile(codec)}" for codec in dict.fromkeys((srt_codec, rtmp_codec)))
     return f"""
@@ -77,11 +79,11 @@ input:
   video: {{ format: {scan}, field_order: tff, color: bt709-limited }}
   audio_map:
 {audio_map}
-contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, recovery: automatic, audio: silence }}
+contingency: {{ freeze: null, failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, recovery: automatic, audio: silence }}
 video_profiles:{profiles}
 destinations:
   - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {srt_codec},
-      audio_format: aac-{channels // 2}x2, transport_bitrate_kbps: {9000 if channels == 16 else 8000},
+      audio_format: aac-{channels // 2}x2, {fixed}
       reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }} }}
   - id: rtmp
     protocol: {"rtmp" if rtmp_codec == "h264" else "ertmp"}
@@ -338,11 +340,11 @@ paths:
     def wait_exit(self, name: str, timeout: float) -> int:
         return self.processes[name].wait(timeout=timeout)
 
-    def request(self, method: str, path: str, body: object = None, token: str = TOKEN) -> tuple[int, dict]:
+    def request(self, method: str, path: str, body: object = None, token: str = TOKEN, program: str = "pgm1") -> tuple[int, dict]:
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.api_port}{path}", method=method,
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            headers={"X-BME-Program-Id": program, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         )
         try:
             with urllib.request.urlopen(request, timeout=3) as response:

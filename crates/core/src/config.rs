@@ -169,7 +169,7 @@ pub enum RecoveryMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_freeze")]
     pub freeze: Option<FreezeConfig>,
     /// PNG shown while the input is lost; black when absent.
     #[serde(default)]
@@ -177,7 +177,12 @@ pub struct ContingencyConfig {
     pub failover_confirm_ms: u64,
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
+    #[serde(default)]
     pub audio: ContingencyAudio,
+}
+
+fn default_freeze() -> Option<FreezeConfig> {
+    Some(FreezeConfig::default())
 }
 
 pub const FREEZE_HISTORY: usize = 10;
@@ -192,7 +197,7 @@ pub struct FreezeConfig {
 impl Default for FreezeConfig {
     fn default() -> Self {
         Self {
-            frame: 2,
+            frame: 1,
             recovery_frames: 5,
         }
     }
@@ -202,6 +207,7 @@ impl Default for FreezeConfig {
 #[serde(rename_all = "snake_case")]
 pub enum ContingencyAudio {
     #[default]
+    Preserve,
     Silence,
 }
 
@@ -506,6 +512,18 @@ impl ProgramConfig {
     }
 
     fn validate(&self) -> Result<(), CoreError> {
+        for id in std::iter::once(&self.program.id).chain(self.destinations.iter().map(|d| &d.id)) {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return Err(CoreError::invalid_field(
+                    "id",
+                    "expected letters, digits, hyphens or underscores",
+                ));
+            }
+        }
         if self.config_version != SUPPORTED_CONFIG_VERSION {
             return Err(CoreError::UnsupportedConfigVersion(self.config_version));
         }
@@ -790,6 +808,12 @@ impl ProgramConfig {
 
     fn validate_destination_audio(&self, dest: &DestinationConfig) -> Result<(), CoreError> {
         let field = format!("destinations.{}.tracks", dest.id);
+        if dest.audio_format.is_some() && !dest.tracks.is_empty() {
+            return Err(CoreError::invalid_field(
+                field,
+                "choose either tracks or audio_format",
+            ));
+        }
         let tracks = self.destination_tracks(dest);
         if dest.protocol != DestinationProtocol::Srt && tracks.len() > 1 {
             return Err(CoreError::invalid_field(
@@ -847,16 +871,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ambiguous_audio_and_invalid_ids() {
+        let mut cfg = ProgramConfig::from_yaml_str(BASELINE_8CH_YAML).unwrap();
+        cfg.destinations[1].tracks = cfg.destination_tracks(&cfg.destinations[1]);
+        assert!(cfg.validate().is_err());
+        cfg.destinations[1].tracks.clear();
+        cfg.destinations[0].id = "a/b".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn validates_freeze_json_and_defaults() {
         let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
-        assert_eq!(cfg.contingency.freeze, None);
+        assert_eq!(cfg.contingency.freeze, default_freeze());
         let mut json = serde_json::to_value(cfg).unwrap();
         json["contingency"]["freeze"] = serde_json::json!({});
         let parsed = ProgramConfig::from_yaml_str(&json.to_string()).unwrap();
         assert_eq!(
             parsed.contingency.freeze,
             Some(FreezeConfig {
-                frame: 2,
+                frame: 1,
                 recovery_frames: 5
             })
         );

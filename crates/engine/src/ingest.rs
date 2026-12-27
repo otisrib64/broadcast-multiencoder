@@ -57,6 +57,7 @@ pub struct IngestMonitor {
     client_since_ms: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
+    format_error: Mutex<Option<String>>,
 }
 
 impl IngestMonitor {
@@ -68,6 +69,7 @@ impl IngestMonitor {
             client_since_ms: AtomicI64::new(NEVER),
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
+            format_error: Mutex::new(None),
         }
     }
 
@@ -80,6 +82,9 @@ impl IngestMonitor {
     }
 
     pub fn health(&self) -> IngestHealth {
+        if let Some(reason) = lock(&self.format_error).clone() {
+            return IngestHealth::Degraded { reason };
+        }
         let now = self.clock.now_ms();
         let age = self
             .last_frame_ms()
@@ -106,6 +111,7 @@ pub struct Ingest {
     endpoint: InputSource,
     latency_ms: u32,
     reserve_ms: u32,
+    expected: bme_core::VideoFormat,
     interlaced: bool,
     deinterlace: bool,
     routes: Vec<Vec<Route>>,
@@ -130,6 +136,27 @@ fn group_routes(map: &[AudioMapEntry]) -> Vec<Vec<Route>> {
     routes
 }
 
+#[derive(Default)]
+struct AudioPlayback(Option<((usize, usize), ClockServo)>);
+impl AudioPlayback {
+    fn push(
+        &mut self,
+        key: (usize, usize),
+        samples: &[f32],
+        at: i64,
+    ) -> Option<crate::servo::ServoBlock> {
+        let channels = key.1;
+        if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
+            return None;
+        }
+        self.0 = self.0.take().filter(|(current, _)| *current == key);
+        let (_, servo) = self
+            .0
+            .get_or_insert_with(|| (key, ClockServo::new(channels)));
+        Some(servo.push(samples, at))
+    }
+}
+
 impl Ingest {
     pub fn new(
         cfg: &ProgramConfig,
@@ -142,6 +169,7 @@ impl Ingest {
             endpoint,
             latency_ms: cfg.input.latency_ms,
             reserve_ms: cfg.input.reserve_ms,
+            expected: cfg.input.video.format.clone(),
             interlaced: cfg.input.video.is_interlaced(),
             deinterlace: cfg.input.video.is_interlaced() && !cfg.output_interlaced(),
             routes: group_routes(&cfg.input.audio_map),
@@ -255,6 +283,31 @@ impl Ingest {
             .set_property("caps", &canvas);
         let source = video.by_name("capture").context("DeckLink input")?;
         let feed = self.feed.clone();
+        let expected = self.expected.clone();
+        let monitor = self.monitor.clone();
+        let recovery = feed.clone();
+        let compatible = AtomicBool::new(false);
+        source
+            .static_pad("src")
+            .context("DeckLink video output")?
+            .add_probe(
+                gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER,
+                move |_, info| {
+                    if let Some(gst::EventView::Caps(event)) = info.event().map(|e| e.view()) {
+                        let matches = matches_format(event.caps(), &expected);
+                        compatible.store(matches, Ordering::Relaxed);
+                        *lock(&monitor.format_error) = (!matches)
+                            .then(|| format!("expected {expected}, received {}", event.caps()));
+                        if !matches {
+                            recovery.reset_recovery();
+                        }
+                    }
+                    if !compatible.load(Ordering::Relaxed) && info.buffer().is_some() {
+                        return gst::PadProbeReturn::Drop;
+                    }
+                    gst::PadProbeReturn::Ok
+                },
+            );
         source.connect_notify(Some("signal"), move |source, _| {
             if !source.property::<bool>("signal") {
                 feed.reset_recovery();
@@ -351,13 +404,21 @@ impl Ingest {
             if let Some(pids) = found.audio_pids {
                 *lock(&audio_pids) = pids;
             }
-            if let (Some(pcr), Some(arrived)) = (found.clock_reference, buffer.dts_or_pts()) {
-                let jumps = clock.jumps();
-                clock.observe(pcr, arrived.nseconds() as i64);
+            let arrival = buffer
+                .dts_or_pts()
+                .and_then(|t| i64::try_from(t.nseconds()).ok());
+            let jumps = clock.jumps();
+            if found.discontinuity {
+                clock.reset();
+            }
+            if let Some(arrived) = arrival {
+                for pcr in found.references {
+                    clock.observe(pcr, arrived);
+                }
                 feed.sync
                     .clock_observed(clock.jitter_ns(), clock.jumps() - jumps);
             }
-            let smoothed = clock.current_ns().and_then(|ns| u64::try_from(ns).ok());
+            let smoothed = arrival.and_then(|ns| clock.packet_time(ns));
             if let Some(at) = smoothed.map(gst::ClockTime::from_nseconds) {
                 let buffer = buffer.make_mut();
                 buffer.set_pts(at);
@@ -521,7 +582,7 @@ impl Ingest {
         track_index: impl Fn() -> Option<usize> + Send + 'static,
     ) -> Result<()> {
         let ingest = self.clone();
-        let mut playing: Option<(usize, ClockServo)> = None;
+        let mut playing = AudioPlayback::default();
         on_sample(branch, move |sample| {
             let channels = sample
                 .caps()
@@ -536,14 +597,26 @@ impl Ingest {
             };
             let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
             if let (Some(at), Some(samples)) = (stamp, read_f32(buffer)) {
-                playing = playing.take().filter(|(current, _)| *current == track);
-                let (_, servo) = playing.get_or_insert_with(|| (track, ClockServo::new(channels)));
-                let mut block = servo.push(&samples, at);
+                let Some(mut block) = playing.push((track, channels), &samples, at) else {
+                    gst::warning!(gst::CAT_DEFAULT, "Ignoring malformed PCM on track {track}");
+                    return;
+                };
                 block.samples = route_to_bus(&block.samples, channels, routes, ingest.bus_channels);
                 ingest.feed.push_audio(track, block);
             }
         })
     }
+}
+
+fn matches_format(caps: &gst::CapsRef, expected: &bme_core::VideoFormat) -> bool {
+    let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
+        return false;
+    };
+    let rate = expected.frame_rate;
+    info.width() == expected.resolution.width
+        && info.height() == expected.resolution.height
+        && info.is_interlaced() == expected.interlaced
+        && info.fps() == gst::Fraction::new(rate.num as i32, rate.den as i32)
 }
 
 fn decklink_sources(device: u16, deinterlace: bool) -> Result<(gst::Bin, gst::Bin)> {
@@ -621,13 +694,18 @@ impl Drop for NullOnDrop {
 }
 
 fn branch_name(pad: &gst::Pad) -> String {
-    format!("branch_{}", pad.name())
+    format!("branch_{}_{:p}", pad.name(), pad.as_ptr())
 }
 
 fn remove_branch(pipeline: &gst::Pipeline, pad: &gst::Pad) {
     if let Some(branch) = pipeline.by_name(&branch_name(pad)) {
-        let _ = branch.set_state(gst::State::Null);
-        let _ = pipeline.remove(&branch);
+        // The demuxer may still own a stream lock. Keep the pad identity reserved until teardown.
+        let retired = pad.clone();
+        pipeline.call_async(move |pipeline| {
+            if branch.set_state(gst::State::Null).is_err() || pipeline.remove(&branch).is_err() {
+                gst::warning!(gst::CAT_DEFAULT, "Cannot retire {}", retired.name());
+            }
+        });
     }
 }
 
@@ -666,7 +744,7 @@ fn decode_when_known(
         if let Err(err) = plug_decoder(&coded, output, &decoded, decoders, &caps) {
             gst::element_error!(coded, gst::StreamError::Decode, ["decode {caps}: {err:#}"]);
         }
-        gst::PadProbeReturn::Ok
+        gst::PadProbeReturn::Remove
     });
     Ok(())
 }
@@ -683,10 +761,21 @@ fn plug_decoder(
         .create()
         .build()?;
     coded.add(&decoder)?;
-    decoder.link(decoded)?;
-    decoder.sync_state_with_parent()?;
-    output.link(&decoder.static_pad("sink").context("decoder sink pad")?)?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        decoder.link(decoded)?;
+        output.link(&decoder.static_pad("sink").context("decoder sink pad")?)?;
+        decoder.sync_state_with_parent()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        coded.remove(&decoder)?;
+        decoder.call_async(|element| {
+            if element.set_state(gst::State::Null).is_err() {
+                gst::warning!(gst::CAT_DEFAULT, "Decoder cleanup failed");
+            }
+        });
+    }
+    result
 }
 
 fn link_branch(pipeline: &gst::Pipeline, pad: &gst::Pad, description: &str) -> Result<gst::Bin> {
@@ -733,6 +822,61 @@ fn on_sample(
 mod tests {
     use super::*;
 
+    #[test]
+    fn restarts_audio_on_layout_changes_and_rejects_partial_frames() {
+        let mut source = AudioPlayback::default();
+        for channels in [2, 1, 6, 2] {
+            assert!(
+                source
+                    .push((0, channels), &vec![0.0; channels * 480], 0)
+                    .unwrap()
+                    .is_restart
+            );
+        }
+        assert!(source.push((0, 2), &[1.0], 0).is_none());
+        assert!(source.push((0, 0), &[], 0).is_none());
+    }
+    #[test]
+    fn rejects_a_different_capture_rate_before_conversion() {
+        gst::init().unwrap();
+        let cfg = ProgramConfig::from_yaml_str(include_str!(
+            "../../../config/examples/program-4x-8ch-cbr.yaml"
+        ))
+        .unwrap();
+        for (num, den, ok) in [(60000, 1001, true), (60, 1, false)] {
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", "UYVY")
+                .field("width", 1920i32)
+                .field("height", 1080i32)
+                .field("framerate", gst::Fraction::new(num, den))
+                .build();
+            assert_eq!(matches_format(&caps, &cfg.input.video.format), ok);
+        }
+    }
+    #[test]
+    fn retires_a_demux_branch_without_reusing_its_name() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let make_pad = || {
+            gst::Pad::builder(gst::PadDirection::Src)
+                .name("audio_0101")
+                .build()
+        };
+        let pad = make_pad();
+        let old = link_branch(&pipeline, &pad, "fakesink").unwrap();
+        remove_branch(&pipeline, &pad);
+        let replacement = make_pad();
+        let new = link_branch(&pipeline, &replacement, "fakesink").unwrap();
+        assert_ne!(old.name(), new.name());
+        for _ in 0..100 {
+            if old.parent().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(old.parent().is_none());
+        assert!(new.parent().is_some());
+    }
     #[test]
     fn routes_sixteen_embedded_channels_from_one_interleaved_track() {
         let map = (0..16)

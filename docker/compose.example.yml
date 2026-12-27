@@ -79,6 +79,7 @@ services:
     environment:
       <<: *engine-env
       PGM1_SRT_IN_PORT: "9001"
+      PGM1_SRT_IN_PASSPHRASE: ${PGM1_SRT_IN_PASSPHRASE:?set a distinct input passphrase}
       PGM1_RTMP_A_URL: ${PGM1_RTMP_A_URL}
       PGM1_RTMP_A_KEY: ${PGM1_RTMP_A_KEY}
       PGM1_SRT_OUT_URL: ${PGM1_SRT_OUT_URL}
@@ -93,6 +94,7 @@ services:
     environment:
       <<: *engine-env
       PGM2_SRT_IN_PORT: "9001"
+      PGM2_SRT_IN_PASSPHRASE: ${PGM2_SRT_IN_PASSPHRASE:?set a distinct input passphrase}
       PGM2_RTMP_A_URL: ${PGM2_RTMP_A_URL}
       PGM2_RTMP_A_KEY: ${PGM2_RTMP_A_KEY}
       PGM2_SRT_OUT_URL: ${PGM2_SRT_OUT_URL}
@@ -107,6 +109,7 @@ services:
     environment:
       <<: *engine-env
       PGM3_SRT_IN_PORT: "9001"
+      PGM3_SRT_IN_PASSPHRASE: ${PGM3_SRT_IN_PASSPHRASE:?set a distinct input passphrase}
       PGM3_RTMP_A_URL: ${PGM3_RTMP_A_URL}
       PGM3_RTMP_A_KEY: ${PGM3_RTMP_A_KEY}
       PGM3_SRT_OUT_URL: ${PGM3_SRT_OUT_URL}
@@ -121,6 +124,7 @@ services:
     environment:
       <<: *engine-env
       PGM4_SRT_IN_PORT: "9001"
+      PGM4_SRT_IN_PASSPHRASE: ${PGM4_SRT_IN_PASSPHRASE:?set a distinct input passphrase}
       PGM4_RTMP_A_URL: ${PGM4_RTMP_A_URL}
       PGM4_RTMP_A_KEY: ${PGM4_RTMP_A_KEY}
       PGM4_SRT_OUT_URL: ${PGM4_SRT_OUT_URL}

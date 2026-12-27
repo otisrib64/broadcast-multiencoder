@@ -22,6 +22,10 @@ pub struct Redactor(Vec<String>);
 
 impl Redactor {
     pub fn apply(&self, text: &str) -> String {
+        // A one-letter key could destroy the surrounding diagnostic. Fail closed instead.
+        if self.0.iter().any(|s| s.len() < 6 && text.contains(s)) {
+            return "[REDACTED]".to_owned();
+        }
         let without_known = self.0.iter().fold(text.to_string(), |t, secret| {
             t.replace(secret, "[REDACTED]")
         });
@@ -71,7 +75,9 @@ impl Endpoint {
 fn query_value<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
     let (_, query) = uri.split_once('?')?;
     let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
-    pairs.find(|(name, _)| *name == key).map(|(_, value)| value)
+    pairs
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
 }
 
 /// Secrets an operator wrote into the URL. A server may quote them alone in an error, where no
@@ -88,7 +94,7 @@ fn embedded_secrets(uri: &str) -> Vec<String> {
         values.into_iter().flatten().collect()
     } else {
         let path = address[authority.len()..].trim_start_matches('/');
-        let key = path.split_once(['/', '?']).map(|(_app, key)| key);
+        let key = Some(path.split_once(['/', '?']).map_or(path, |(_, key)| key));
         let last_segment = key.and_then(|key| key.rsplit('/').next());
         key.into_iter().chain(last_segment).collect::<Vec<_>>()
     };
@@ -186,6 +192,14 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
         return unsupported("input.video.color", "HDR");
     }
     for profile in cfg.video_profiles.values() {
+        if profile.encoder == VideoEncoder::Openh264 && profile.bframes > 0 {
+            return unsupported("video_profiles.bframes", "OpenH264 with B-frames");
+        }
+        if profile.encoder == VideoEncoder::X264
+            && profile.rate_control != bme_core::RateControlMode::Cbr
+        {
+            return unsupported("video_profiles.rate_control", "x264 outside CBR");
+        }
         if profile.chroma != ChromaSubsampling::Yuv420 {
             return unsupported("video_profiles.chroma", "4:2:2/4:4:4 encoding");
         }
@@ -197,6 +211,13 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
         }
     }
     for dest in &cfg.destinations {
+        if dest.transport_bitrate_kbps.is_some() {
+            bme_service::log_event(
+                bme_service::Level::Warn,
+                "unsafe_fixed_muxrate",
+                serde_json::json!({"destination":dest.id,"risk":"PCR may lead decode timestamps"}),
+            );
+        }
         let codec = cfg.video_profiles.get(&dest.video_profile).map(|p| p.codec);
         // The mapping of AV1 to MPEG-TS is still a draft.
         if dest.protocol == DestinationProtocol::Srt && codec == Some(VideoCodec::Av1) {
@@ -215,6 +236,7 @@ mod tests {
     fn env(name: &str) -> Option<String> {
         let value = match name {
             "PGM1_SRT_IN_PORT" => "9001",
+            "PGM1_SRT_IN_PASSPHRASE" => "input-secret",
             "PGM1_RTMP_A_URL" => "rtmp://ingest.example/live/",
             "PGM1_RTMP_A_KEY" => "k3y-s3cret",
             "PGM1_SRT_OUT_URL" => "srt://receiver.example:9000?mode=caller",
@@ -224,6 +246,17 @@ mod tests {
         Some(value.to_string())
     }
 
+    #[test]
+    fn protects_secrets_quoted_without_the_uri() {
+        assert_eq!(Redactor(vec!["x".into()]).apply("exit x"), "[REDACTED]");
+        for uri in [
+            "srt://example:9000?Passphrase=hidden-key",
+            "rtmps://example/hidden-key",
+        ] {
+            let endpoint = Endpoint::new(uri.into(), None, None);
+            assert_eq!(endpoint.redactor.apply("bad hidden-key"), "bad [REDACTED]");
+        }
+    }
     #[test]
     fn resolves_endpoints_and_redacts_their_secrets_verbatim() {
         let cfg = ProgramConfig::from_yaml_str(YAML).unwrap();
@@ -246,6 +279,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rejects_incompatible_cpu_encoder_options() {
+        let mut cfg = ProgramConfig::from_yaml_str(YAML).unwrap();
+        for encoder in [VideoEncoder::X264, VideoEncoder::Openh264] {
+            let p = cfg.video_profiles.values_mut().next().unwrap();
+            p.encoder = encoder;
+            p.bframes = 1;
+            p.rate_control = bme_core::RateControlMode::Vbr;
+            assert!(ensure_supported(&cfg).is_err());
+        }
+    }
     #[test]
     fn accepts_a_codec_only_where_it_can_be_sent() {
         let cases = [

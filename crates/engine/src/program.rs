@@ -175,7 +175,6 @@ impl ProgramFeed {
         let Some(source) = self.audio.get(track) else {
             return;
         };
-        self.sync.audio_shifted(bus_block.shift_ns);
         let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
         for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
             push_silence(silent, &bus_block);
@@ -183,6 +182,7 @@ impl ProgramFeed {
         if attendance.is_unconfirmed {
             return;
         }
+        self.sync.audio_shifted(bus_block.shift_ns);
         if self.is_late(bus_block.at_ns) {
             self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
         }
@@ -237,11 +237,12 @@ fn push_silence(source: &gst_app::AppSrc, block: &ServoBlock) {
         return;
     };
     let duration_ns = frames as u64 * 1_000_000_000 / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
-    let gap = gst::event::Gap::builder(gst::ClockTime::from_nseconds(at_ns))
-        .duration(gst::ClockTime::from_nseconds(duration_ns))
-        .build();
-    // Only fails while shutting down.
-    let _ = source.send_event(gap);
+    let mut gap = gst::Buffer::from_mut_slice(vec![0u8; block.samples.len() * 4]);
+    let writable = gap.make_mut();
+    writable.set_pts(gst::ClockTime::from_nseconds(at_ns));
+    writable.set_duration(gst::ClockTime::from_nseconds(duration_ns));
+    writable.set_flags(gst::BufferFlags::GAP);
+    let _ = source.push_buffer(gap);
 }
 
 fn f32_buffer(samples: &[f32]) -> gst::Buffer {
@@ -251,7 +252,10 @@ fn f32_buffer(samples: &[f32]) -> gst::Buffer {
 
 pub fn read_f32(buffer: &gst::BufferRef) -> Option<Vec<f32>> {
     let map = buffer.map_readable().ok()?;
-    let (samples, _) = map.as_slice().as_chunks::<4>();
+    let (samples, remainder) = map.as_slice().as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
     Some(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
@@ -427,8 +431,13 @@ impl ProgramPipeline {
         let (live_audio, live_audio_pads, bus_sink) =
             build_audio_bus(&pipeline, channels, input_tracks.unwrap_or(0), latency_ns)?;
         let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
-        follow_switch(&[live_video_pad], Medium::Video, &air_switch);
-        follow_switch(&live_audio_pads, Medium::Audio, &air_switch);
+        follow_switch(&[live_video_pad], Medium::Video, &air_switch, false);
+        follow_switch(
+            &live_audio_pads,
+            Medium::Audio,
+            &air_switch,
+            cfg.contingency.audio == bme_core::config::ContingencyAudio::Silence,
+        );
         let peaks = Arc::new(Mutex::new(vec![0.0; usize::from(channels)]));
         mix_bus_into_tracks(
             &bus_sink,
@@ -527,6 +536,13 @@ impl ProgramPipeline {
             .into_iter()
             .map(|peak| 20.0 * peak.max(1e-6).log10())
             .collect()
+    }
+
+    pub fn dropped_audio(&self) -> u64 {
+        self.tracks
+            .iter()
+            .map(|t| t.source.property::<u64>("dropped"))
+            .sum()
     }
 
     pub fn clipped_samples(&self) -> u64 {
@@ -694,7 +710,12 @@ fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
 }
 
 /// Applies the switch to a mixer's live pads right before each output block is mixed.
-fn follow_switch(live_pads: &[gst::Pad], medium: Medium, air_switch: &Arc<Mutex<AirSwitch>>) {
+fn follow_switch(
+    live_pads: &[gst::Pad],
+    medium: Medium,
+    air_switch: &Arc<Mutex<AirSwitch>>,
+    mute: bool,
+) {
     let show = move |pads: &[gst::Pad], on_air: OnAir| {
         let is_live = on_air == OnAir::Live;
         for pad in pads {
@@ -702,7 +723,7 @@ fn follow_switch(live_pads: &[gst::Pad], medium: Medium, air_switch: &Arc<Mutex<
                 Medium::Video => {
                     pad.set_property("alpha", if on_air != OnAir::Slate { 1.0f64 } else { 0.0 })
                 }
-                Medium::Audio => pad.set_property("mute", !is_live),
+                Medium::Audio => pad.set_property("mute", mute && !is_live),
             }
         }
     };
@@ -785,6 +806,7 @@ fn mix_bus_into_tracks(
     peaks: Arc<Mutex<Vec<f32>>>,
 ) {
     let channels = usize::from(channels);
+    let mut mixed = vec![(Vec::<f32>::new(), 0u64); tracks.len()];
     let callbacks = gst_app::AppSinkCallbacks::builder()
         .new_sample(move |sink| {
             let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
@@ -793,13 +815,12 @@ fn mix_bus_into_tracks(
             let pts = buffer.pts().ok_or(gst::FlowError::Error)?;
             let running_time = running_time_ns(&sample, pts).ok_or(gst::FlowError::Error)?;
             measure_peaks(&samples, &mut lock(&peaks));
-            let mixed: Vec<(Vec<f32>, u64)> = lock(&mixers)
-                .iter_mut()
-                .map(|mixer| mixer.mix(&samples, channels))
-                .collect();
-            for (track, (stereo, clipped)) in tracks.iter().zip(mixed) {
-                clipped_total.fetch_add(clipped, Ordering::Relaxed);
-                push_stamped(&track.source, f32_buffer(&stereo), running_time);
+            for (mixer, (stereo, clipped)) in lock(&mixers).iter_mut().zip(&mut mixed) {
+                *clipped = mixer.mix_into(&samples, channels, stereo);
+            }
+            for (track, (stereo, clipped)) in tracks.iter().zip(&mixed) {
+                clipped_total.fetch_add(*clipped, Ordering::Relaxed);
+                push_stamped(&track.source, f32_buffer(stereo), running_time);
             }
             Ok(gst::FlowSuccess::Ok)
         })
@@ -879,6 +900,33 @@ mod tests {
     use super::*;
     use bme_core::config::FreezeConfig;
 
+    #[test]
+    fn enqueues_missing_audio_with_a_full_block_duration() {
+        gst::init().unwrap();
+        let source = live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
+        let block = ServoBlock {
+            samples: vec![1.; 960],
+            at_ns: 0,
+            shift_ns: 0,
+            is_restart: false,
+        };
+        push_silence(&source, &block);
+        assert_eq!(source.current_level_buffers(), 1);
+        assert_eq!(source.current_level_bytes(), 3840);
+        let pipeline = gst::Pipeline::new();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline.add(&source).unwrap();
+        pipeline.add(&sink).unwrap();
+        source.link(&sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
+        pipeline.set_state(gst::State::Null).unwrap();
+        let sample = sample.unwrap();
+        let buffer = sample.buffer().unwrap();
+        assert_eq!(buffer.duration(), Some(gst::ClockTime::from_mseconds(10)));
+        assert!(buffer.flags().contains(gst::BufferFlags::GAP));
+        assert!(buffer.map_readable().unwrap().iter().all(|&byte| byte == 0));
+    }
     #[test]
     fn measures_each_channel_and_resets_on_silence() {
         let mut peaks = [0.0; 16];

@@ -10,6 +10,7 @@ input:
   type: srt
   mode: listener
   port_env: PGM1_SRT_IN_PORT
+  passphrase_env: PGM1_SRT_IN_PASSPHRASE
   latency_ms: 200
   video: { format: 1080p5994, color: bt709-limited }
   audio_map:
@@ -41,7 +42,7 @@ contingency:
   failover_confirm_ms: 1000
   recovery_confirm_ms: 3000
   recovery: automatic
-  audio: silence
+  audio: preserve
 
 video_profiles:
   hd-cbr-6m:

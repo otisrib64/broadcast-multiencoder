@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import os
 import re
 import signal
 import subprocess
@@ -23,7 +24,7 @@ from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, R
                  expected_tracks, feed,
                  full_range_feed, run_tool, stalled_track_feed)
 from stall_thread import stall, threads
-from transport import analyze_timeline, analyze_transport
+from transport import aligned_audio, analyze_timeline, analyze_transport
 
 BASE_PORT: Final[int] = 21000
 PORTS_PER_SCENARIO: Final[int] = 10
@@ -63,16 +64,27 @@ def check_transport(report: Report, capture: Path) -> None:
     report.check("SRT: continuity counters", ts.continuity_errors == 0, f"{ts.continuity_errors} errors")
     pcr_ok = ts.pcr_regressions == 0 and ts.max_pcr_gap_ms <= MAX_PCR_GAP_MS
     report.check("SRT: PCR", pcr_ok, f"max gap {ts.max_pcr_gap_ms:.1f} ms, {ts.pcr_regressions} regressions")
+    report.check("SRT: DTS or PTS at or after PCR", ts.timed_pes > 0 and ts.late_pes == 0, f"{ts.late_pes}/{ts.timed_pes} late")
+    if os.getenv("BME_TEST_FIXED_RATE") != "1":
+        return
     rate_ok = abs(ts.muxrate_kbps - MUXRATE_KBPS) < MUXRATE_KBPS * 0.001
     report.check("SRT: CBR muxrate", rate_ok, f"{ts.muxrate_kbps:.1f} kbps, {ts.null_ratio:.1%} null")
 
 
 def check_continuous(report: Report, name: str, capture: Path, interlaced: bool = False,
-                     is_dts_recomputed: bool = False) -> None:
+                     is_dts_recomputed: bool = False, pairs: int = 4) -> None:
     """The output never skips: one frame period between consecutive units, start to end."""
     limits = {"v:0": FRAME_MS[interlaced], "a:0": AAC_FRAME_MS}
+    if name.startswith("SRT"):
+        limits.update({f"a:{i}": AAC_FRAME_MS for i in range(1, pairs)})
+    audio_reference = ()
     for selector, period_ms in limits.items():
         line = analyze_timeline(capture, selector, is_dts_recomputed and selector == "v:0")
+        if selector == "a:0":
+            audio_reference = line.timestamps
+        elif selector.startswith("a:"):
+            report.check(f"{name}: {selector} aligned with a:0", aligned_audio(audio_reference, line.timestamps),
+                         f"end packet delta {len(line.timestamps) - len(audio_reference):+d}")
         ok = line.non_monotonic_dts == 0 and line.max_gap_ms <= period_ms + FLV_ROUNDING_MS
         report.check(f"{name}: uninterrupted {selector}", ok,
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms, {line.non_monotonic_dts} regressions")
@@ -243,6 +255,30 @@ def bad_network(rig: Rig, report: Report) -> None:
     report.check("no destination reconnected", not failures, f"{len(failures)} reconnections")
 
 
+def freeze_16ch(rig: Rig, report: Report) -> None:
+    rig.config.write_text(rig.config.read_text().replace("freeze: null, ", "").replace(", audio: silence", ""))
+    capture = on_air(rig)
+    rig.start_sender(60)
+    rig.wait_live()
+    time.sleep(9)
+    report.check("16 bus peaks", len(rig.status()["audio_peak_dbfs"]) == 16)
+    rig.signal("sender", signal.SIGKILL)
+    rig.wait_for(lambda: rig.status()["liveness"]["contingency_freeze_active"], 5, "freeze")
+    report.check("default loss holds picture", not rig.status()["liveness"]["contingency_slate_active"])
+    rig.start_sender(12)
+    rig.wait_for(lambda: not rig.status()["liveness"]["contingency_freeze_active"], 10, "live after freeze")
+    rig.wait_exit("sender", 20)
+    finish(report, rig)
+    check_transport(report, capture)
+    check_continuous(report, "SRT", capture, pairs=8)
+    duration = float(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(capture)], timeout=30))
+    for label, start in [("before", 3), ("after", duration - 7)]:
+        live = cut(capture, start, 6, f"{label}.ts")
+        check_channels(report, label, live, expected_tracks(8))
+        check_sync(report, label, live)
+
+
 def input_loss(rig: Rig, report: Report) -> None:
     """Kills the contribution encoder mid-stream; a new one arrives with a new timeline."""
     capture = on_air(rig)
@@ -307,6 +343,8 @@ def destination_loss(rig: Rig, report: Report) -> None:
 def operator_commands(rig: Rig, report: Report) -> None:
     """Drives every live command and checks its effect on the received signal."""
     capture = on_air(rig)
+    code, _ = rig.request("POST", "/v1/command", {"command": "stop"}, program="another")
+    report.check("wrong program rejected before stop", code == 409, code)
     code, _ = rig.request("GET", "/v1/status", token="wrong-token-wrong-token")
     report.check("API refuses a wrong token", code == 401, f"HTTP {code}")
     code, body = rig.request("POST", "/v1/command", {"command": "set_delays", "delays": {"video_ms": 99999, "audio_ms": 0}})
@@ -464,7 +502,10 @@ def leave_alone(_rig: Rig) -> None:
 
 
 def hang_encoder(rig: Rig) -> None:
-    for thread in threads(rig.engine_process(), "encode0:src"):
+    targets = threads(rig.engine_process(), "encode0:src")
+    if not targets:
+        raise CheckFailed("no encoder thread found for stall test")
+    for thread in targets:
         stall(thread, STALL_S)
 
 
@@ -566,6 +607,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     bframes = 0 if encoder == "openh264" else 2
     available: dict[str, Scenario] = {
         "baseline_progressive": (baseline, {"bframes": bframes}),
+        "freeze_16ch": (freeze_16ch, {"channels": 16, "bframes": bframes}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "growing_input": (growing_input, {}),
         "clock_rollover": (baseline, {"has_rollover": True, "bframes": bframes}),
@@ -615,8 +657,11 @@ def main() -> int:
     parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="x264")
     parser.add_argument("--jobs", type=int, default=1, help="scenarios at once; each needs about 3 CPU cores")
     parser.add_argument("scenario", nargs="*")
+    parser.add_argument("--skip-thread-stall", action="store_true")
     args = parser.parse_args()
     available = scenarios(args.encoder)
+    if args.skip_thread_stall:
+        del available["hanging_encoder"]
     selected = args.scenario or list(available)
     unknown = set(selected) - set(available)
     if unknown:

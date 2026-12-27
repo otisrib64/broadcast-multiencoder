@@ -59,7 +59,7 @@ impl MappingStore {
             return Ok((store, configured));
         };
         let path = dir.join(file_name(program_id));
-        let current = restore(&path, &configured);
+        let (current, can_save) = restore(&path, &configured);
         let storage = Arc::new(Mutex::new(MappingStorage::Saving));
         let (snapshots, receiver) = channel();
         let outcome = storage.clone();
@@ -73,7 +73,11 @@ impl MappingStore {
             writer: Mutex::new(Some(Writer { snapshots, thread })),
         };
         // Shows at once, and not at the first change, that the directory cannot be written.
-        store.save(&current);
+        if can_save {
+            store.save(&current);
+        } else {
+            *lock(&store.storage) = MappingStorage::Failed;
+        }
         Ok((store, current))
     }
 
@@ -155,7 +159,13 @@ fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     file.sync_all()?;
     fs::rename(&partial, path)?;
     let parent = path.parent().unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()
+    match File::open(parent)?.sync_all() {
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            warn("directory_sync_unsupported", path, &err.to_string());
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn read(path: &Path) -> Result<Option<SavedMapping>> {
@@ -173,16 +183,17 @@ fn read(path: &Path) -> Result<Option<SavedMapping>> {
     Ok(Some(saved))
 }
 
-fn restore(path: &Path, configured: &AudioMapping) -> AudioMapping {
+fn restore(path: &Path, configured: &AudioMapping) -> (AudioMapping, bool) {
     let mut mapping = configured.clone();
     let saved = match read(path) {
         Ok(Some(saved)) => saved.destinations,
-        Ok(None) => return mapping,
+        Ok(None) => return (mapping, true),
         Err(err) => {
             warn("audio_mapping_ignored", path, &format!("{err:#}"));
-            return mapping;
+            return (mapping, false);
         }
     };
+    let mut complete = true;
     for destination in saved {
         let id = destination.id.clone();
         match restore_destination(&mut mapping, destination) {
@@ -191,10 +202,13 @@ fn restore(path: &Path, configured: &AudioMapping) -> AudioMapping {
                 "audio_mapping_restored",
                 json!({ "destination": id }),
             ),
-            Err(reason) => warn("audio_mapping_ignored", path, &format!("'{id}': {reason}")),
+            Err(reason) => {
+                complete = false;
+                warn("audio_mapping_ignored", path, &format!("'{id}': {reason}"));
+            }
         }
     }
-    mapping
+    (mapping, complete)
 }
 
 fn restore_destination(mapping: &mut AudioMapping, saved: SavedDestination) -> Result<(), String> {
@@ -301,6 +315,10 @@ mod tests {
             let (store, mapping) = open(&dir, configured(YAML));
             assert_eq!(mapping, configured(YAML), "{content}");
             finish(&store);
+            assert_eq!(
+                fs::read_to_string(dir.join("pgm1.audio-mapping.json")).unwrap(),
+                content
+            );
         }
     }
 

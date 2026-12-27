@@ -19,8 +19,19 @@ async fn status(State(engine): State<Arc<Engine>>) -> Json<EngineStatus> {
 
 async fn command(
     State(engine): State<Arc<Engine>>,
+    headers: axum::http::HeaderMap,
     Json(command): Json<EngineCommand>,
 ) -> Response {
+    if headers
+        .get("x-bme-program-id")
+        .is_some_and(|id| id.as_bytes() != engine.program_id().as_bytes())
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"program mismatch"})),
+        )
+            .into_response();
+    }
     match engine.execute(command) {
         Ok(()) => Json(engine.status()).into_response(),
         Err(err) => {

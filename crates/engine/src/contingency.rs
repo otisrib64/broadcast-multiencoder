@@ -102,6 +102,12 @@ impl Contingency {
             OnAir::Slate if self.is_recovered(now_ms) => OnAir::Live,
             unchanged => unchanged,
         };
+        if self.recovery == RecoveryMode::Manual && self.mode == ContingencyMode::ForceLive {
+            if self.automatic == OnAir::Live && is_continuous {
+                self.mode = ContingencyMode::Auto;
+            }
+            return self.automatic;
+        }
         match self.mode {
             ContingencyMode::Auto => self.automatic,
             ContingencyMode::ForceSlate => OnAir::Slate,
@@ -153,7 +159,9 @@ impl AirSwitch {
         if on_air == self.after {
             return;
         }
-        self.before = self.after;
+        if self.video_ns.max(self.audio_ns) >= self.at_ns {
+            self.before = self.after;
+        }
         self.after = on_air;
         self.at_ns = self.video_ns.max(self.audio_ns) + 1;
     }
@@ -250,8 +258,8 @@ mod tests {
         assert_eq!(run(&mut m, 0, 60_000, None), OnAir::Slate);
         m.set_mode(ContingencyMode::ForceLive);
         assert_eq!(m.tick(60_000, Some(60_000)), OnAir::Live);
-        m.set_mode(ContingencyMode::Auto);
-        assert_eq!(m.tick(60_020, Some(60_020)), OnAir::Live);
+        assert_eq!(m.mode(), ContingencyMode::Auto);
+        assert_eq!(m.tick(62_000, Some(60_000)), OnAir::Slate);
     }
 
     #[test]
@@ -264,6 +272,14 @@ mod tests {
         assert_eq!(m.tick(4020, Some(4020)), OnAir::Live);
     }
 
+    #[test]
+    fn cancels_a_pending_cut() {
+        let mut switch = AirSwitch::new(OnAir::Live);
+        switch.advance(Medium::Video, 100);
+        switch.request(OnAir::Slate);
+        switch.request(OnAir::Live);
+        assert_eq!(switch.advance(Medium::Audio, 90), OnAir::Live);
+    }
     #[test]
     fn switches_picture_and_sound_at_the_same_media_time() {
         let mut switch = AirSwitch::new(OnAir::Slate);

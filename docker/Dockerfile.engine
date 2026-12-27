@@ -8,7 +8,7 @@
 # Proprietary SDKs (NVIDIA driver, Blackmagic DeckLink, NDI) NEVER enter this image: they are
 # injected from the host via NVIDIA Container Toolkit or :ro runtime mounts.
 
-FROM ubuntu:26.04 AS base
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 RUN dpkg-query -W -f='${Package}\n' | sort > /base-packages.txt
 
 FROM base AS ffmpeg-lgpl
@@ -17,7 +17,8 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.s
     && apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates dpkg-dev nasm pkg-config
 WORKDIR /src
-RUN apt-get source ffmpeg \
+ARG FFMPEG_VERSION=7:8.0.1-3ubuntu2
+RUN apt-get source "ffmpeg=$FFMPEG_VERSION" \
     && mv ffmpeg-*/ ffmpeg
 WORKDIR /src/ffmpeg
 RUN ./configure --prefix=/opt/ffmpeg \

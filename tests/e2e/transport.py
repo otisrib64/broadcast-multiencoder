@@ -20,6 +20,8 @@ class TransportReport:
     packets: int
     continuity_errors: int
     max_pcr_gap_ms: float
+    late_pes: int
+    timed_pes: int
     pcr_regressions: int
     muxrate_kbps: float
     null_ratio: float
@@ -33,10 +35,26 @@ def _pcr(packet: bytes) -> int | None:
     return base * 300 + ((packet[10] & 1) << 8 | packet[11])
 
 
+def decode_time(packet: bytes) -> int | None:
+    if not packet[1] & 0x40 or not packet[3] & 0x10:
+        return None
+    start = 5 + packet[4] if packet[3] & 0x20 else 4
+    pes = packet[start:]
+    if len(pes) < 14 or pes[:3] != b"\x00\x00\x01" or not pes[7] & 0x80:
+        return None
+    pos = 14 if pes[7] & 0x40 else 9
+    field = pes[pos:pos + 5]
+    if len(field) < 5:
+        return None
+    return ((field[0] >> 1 & 7) << 30 | field[1] << 22 | (field[2] >> 1) << 15
+            | field[3] << 7 | field[4] >> 1)
+
+
 def analyze_transport(path: Path) -> TransportReport:
     data = path.read_bytes()
     start = next(i for i in range(PACKET) if data[i] == 0x47 and data[i + PACKET] == 0x47)
     last_packets: dict[int, bytes] = {}
+    late = timed = 0
     errors = nulls = regressions = count = 0
     pcrs: list[tuple[int, int]] = []
     for offset in range(start, len(data) - PACKET + 1, PACKET):
@@ -56,6 +74,10 @@ def analyze_transport(path: Path) -> TransportReport:
         pcr = _pcr(packet)
         if pcr is not None:
             pcrs.append((offset, pcr))
+        stamp = decode_time(packet)
+        if stamp is not None and pcrs:
+            timed += 1
+            late += (stamp * 300 - pcrs[-1][1]) % PCR_CYCLE > PCR_CYCLE // 2
     gaps = []
     elapsed = 0
     for (_, previous), (_, current) in zip(pcrs, pcrs[1:]):
@@ -67,7 +89,7 @@ def analyze_transport(path: Path) -> TransportReport:
         elapsed += delta
     span_bits = (pcrs[-1][0] - pcrs[0][0]) * 8
     return TransportReport(
-        packets=count,
+        packets=count, late_pes=late, timed_pes=timed,
         continuity_errors=errors,
         max_pcr_gap_ms=max(gaps) / (PCR_HZ / 1000),
         pcr_regressions=regressions,
@@ -145,9 +167,16 @@ REORDERED_PICTURES: Final[int] = 4
 @dataclass(frozen=True)
 class TimelineReport:
     packets: int
+    timestamps: tuple[float, ...]
     duration_s: float
     max_gap_ms: float
     non_monotonic_dts: int
+
+
+def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> bool:
+    """A live capture can stop partway through multiplexing the last group of AAC packets."""
+    common = min(len(reference), len(track))
+    return common > 0 and abs(len(reference) - len(track)) <= 1 and reference[:common] == track[:common]
 
 
 def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:
@@ -169,7 +198,7 @@ def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False)
         delta = current - previous
         deltas.append(delta + wrap if delta < -wrap / 2 else delta)
     return TimelineReport(
-        packets=len(times),
+        packets=len(times), timestamps=tuple(times),
         duration_s=sum(deltas),
         max_gap_ms=max(deltas) * 1000,
         non_monotonic_dts=sum(1 for d in deltas if d <= 0),
