@@ -4,7 +4,7 @@
 
 **Pre-release.** Four SRT programs with eight audio channels ran for 27 hours on one GPU and recovered from 162 injected failures. Eight programs ran in a separate density test. The [16-channel CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) failed all three content checks in 301 seconds at 1080p59.94. A short 720p replay passed. Physical SDI and the complete eight-program system await field evidence.
 
-The production target is four or eight independent SDI programs. Each has 16 local channels and one video encode per used profile. The eight-program target distributes to 16, 24 or 32 destinations. [Resource model and failure boundaries](architecture.md#capacity-model)
+The production target is four or eight independent SDI programs. Each has 16 local channels and one video encode per used profile. The eight-program target distributes to 16, 24, 32 or more destinations. Include asymmetric loads such as 20 on one program and two on another. Establish configurable recommendations from measurement. [Resource model and failure boundaries](architecture.md#capacity-model)
 
 ## Engineering priorities
 
@@ -14,7 +14,7 @@ Priority describes operational importance. Qualification applies to a specific i
 |---|---|---|
 | P0 · fundamentals | DeckLink SDI, 1080p59.94, 1080i59.94 deinterlacing, 16 channels per input, sustained send and receive | Experimental capture. Prove one link, four on Duo 2 and eight on Quad 2. Verify video and every channel through loss and return |
 | P0 · distribution | H.264, HEVC, SRT, RTMP, video reuse, multiple destinations and failure isolation | H.264 over SRT and RTMP is the reference. Qualify HEVC over SRT separately. Count encoders and check unaffected outputs under load |
-| P1 · operations | Embedded mapping, individual API peaks, selectable freeze and frame-count recovery | Implemented in part. Physical channel identity, runtime freeze settings and explicit on-air freeze status remain open |
+| P1 · operations | Embedded mapping, individual API peaks, selectable freeze and frame-count recovery | Implemented in part. Physical channel identity, runtime freeze settings and independent pre/post mix metering remain open |
 | P1 · picture and transport | Exact 1080p60, UHD, 4:2:2, native interlaced encoding, HEVC and AV1 over Enhanced RTMP, AV1 over SRT | Requires [receiver tests and hardware trials](video-roadmap.md#codec-and-receiver-matrix). AV1 over SRT is blocked in the engine |
 | P2 · study | Rates, scaling, cadence, multiple profiles, HLG, PQ, SDR/HDR conversion, SD, cross-source timing, audio anomalies and triggers | Compare cost, precision and latency. Experimental corrective actions default to off. Operators control responses |
 | P3 · later | Additional inputs including NDI, OMT and ST 2110, PAL/NTSC conversion, cross-program routing, 16 programs and multi-GPU placement | Preserve program isolation. Establish a measured need before expanding |
@@ -37,10 +37,10 @@ The v1.0 milestone calls for an off-air pilot with eight channels. That pilot pr
 
 ## Decisions before structural changes
 
-- **Distribution.** How many outputs carry all 16 channels? Which mixes can change independently on air? This determines the AAC budget and whether sharing is worth a prototype.
-- **Signal policy.** On an incompatible SDI format change, should the engine hold the configured output, stay in contingency until the original format returns, or wait for an operator? Define acceptable interruption and latency.
-- **Contingency.** Choose the default between slate and freeze, the cut instant, the audio policy during video-only loss and whether recovery counts captured frame pairs or progressive pictures after deinterlacing.
-- **Timing and precision.** Is there a requirement for equal latency across otherwise independent programs? Should the engine retain high precision for future changes when every configured destination is currently 8-bit?
+- **Distribution.** How many outputs carry all 16 channels? Which mixes can change independently on air? This determines the AAC budget and how to share equivalent encodes by default without coupling live controls.
+- **Signal policy.** Hold on unexpected DeckLink raster, scan or cadence. Report the mismatch. Verify transitions on real ports and define an explicit operator approval flow for new formats.
+- **Contingency.** Count pictures accepted after deinterlacing. Verify field cadence and continuous audio during video-only loss.
+- **Timing and precision.** Study optional cross-program alignment through NIC transmission. Benchmark high precision against measured latency and density before adopting it globally.
 - **Control.** Preserve REST, snapshot WebSocket, Prometheus, contingency, delay, gain, mapping, buffer and destination commands. Incident history, configurable alarms, OpenAPI, preview, dashboard, dynamic profiles and destinations, transactional changes and a decoder await separate prioritization. Define persistence and rollback before enabling disruptive live changes.
 - **Network.** Priority is open. Interface binding affects routing and reconnects. Separating media and management requires independent reachability tests under saturation. Redundant paths need a receiver strategy, independent failure domains, bandwidth and a latency budget.
 
@@ -95,7 +95,7 @@ The following options are subject to operational review. The priority table abov
 
 ### Freeze on input loss
 
-Today the default is slate. The [optional freeze](contingency.md#freeze-and-recovery) selects the second most recent frame and resumes on the fifth new picture by default. Both values are configurable from 1 to 10 in the program file. The API currently changes the mode only. The slate flag alone cannot distinguish live from freeze. Runtime selection, persistence and explicit freeze reporting are P1 gaps.
+The [default freeze](contingency.md#freeze-and-recovery) holds the latest picture and resumes on the fifth accepted frame. Both values span 1–10. The API exposes the freeze flag and changes the mode. Editing these counts still requires a restart.
 
 ### Challenge: freeze on the last clean frame
 
@@ -196,3 +196,12 @@ The current scope covers encoding and distribution. One day a separate project m
 ## Not planned
 
 Scenes, browser sources, text overlays, transitions, screen capture, and recording. OBS and vMix do that well. This project sits after them.
+
+## Qualification sequence for the multichannel encoder
+
+1. **Fast regression on every change.** Run workspace tests and real SRT/RTMP with source loss, track changes and a stalled peer. Verify the clock, every channel, status transitions and restart. Keep the default transport variable-rate. Review [integration risks](integration-audit.md) before any release.
+2. **Operational trials.** Repeat 30-minute steps after warm-up to expose queue saturation and compare thermal trends. Start with one SDI input and 16 discrete channels. Scale to 2, 4 and 8 programs. Sweep 8, 16, 24, 32 and higher destination counts, including 20+2. Alternate one shared recipe and incompatible profiles. Exercise slow, failed and restarted peers and one service restart. Compare H.264 and HEVC first. Qualify AV1 separately with each receiver. Treat the sweep as a proposed method. Recommend configurable operating limits only after repeatable results.
+3. **Endurance.** Run 27 hours to cross the 33-bit MPEG wrap, then 72 hours for multiple cycles and memory trends. Separate the source generator and receiver. Preserve raw captures around every fault. Repeat on new driver, firmware, codec and host combinations. Fail qualification on any unexplained missing or duplicated picture, channel swap, outage or unreported transition. Record expected test disturbances separately.
+4. **Reduce duplication.** Count actual encoder instances. Share compatible video and AAC by default once live gain and route changes can safely split a shared track. Benchmark before and after. Isolate failures per profile before increasing density. A shared source, fleet controller, universal converter and multi-GPU migration are separate projects.
+
+At every step correlate input frame IDs, audio continuity and tones, A/V offset, accumulated drift, egress latency, jitter, CPU, RAM and VRAM slopes, NVENC use, queue drops, reconnect attempts, recovery duration and observable API transitions. Retain software versions and configurations. Determine tolerances from repeatable trials. Follow the [physical measurement boundary](architecture.md#qualification-boundary-and-optional-synchronization).

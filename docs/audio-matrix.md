@@ -35,7 +35,7 @@ destinations:
 ## Rules
 
 - Mixing runs in 32-bit floating point, so nothing clips inside.
-- What goes above full scale is clipped at the encoder, counted, and logged.
+- What goes above full scale is clipped at the mixer and counted in audio_clipped_samples_total.
 - There is no automatic gain, limiter, compressor, or loudness correction. Two channels at 0 dB add up: leave room.
 
 The end-to-end tests give each channel its own tone and look for exactly the expected tones, at the expected level, in every output.

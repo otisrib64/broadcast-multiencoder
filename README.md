@@ -71,7 +71,7 @@ The slate appears about a second later and the players never disconnect. To clea
 flowchart LR
   CAM[SRT sender] --> IN
   subgraph engine [One container per program]
-    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live or slate, never stops]
+    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live, freeze or slate, never stops]
     PGM --> ENC[One video encode<br/>one audio mix per destination]
     ENC --> A[RTMP pipeline]
     ENC --> B[RTMP pipeline]
@@ -85,7 +85,7 @@ flowchart LR
 
 | When this happens | Viewers get |
 |---|---|
-| The sender dies or freezes | The slate after a time you choose, then live again once the input is steady |
+| The sender dies or freezes | Hold the latest picture by default. The demo explicitly selects a slate and silence |
 | One destination goes down | Nothing changes on the others. That one reconnects by itself, starting on a keyframe |
 | A destination is too slow | It skips to the next keyframe instead of showing a broken picture |
 | The sender's clock drifts | The audio is resampled and the picture slips one frame at a time |

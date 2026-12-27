@@ -63,11 +63,13 @@ It does not cover the network after the encoder: that is the job of the SRT wind
 | `failover_confirm_ms` | 100 to 60000 | Time without frames before the slate or freeze |
 | `recovery_confirm_ms` | 100 to 60000 | Steady input required at startup and when recovering from slate |
 | `recovery` | `automatic`, `manual` | `manual` waits for the operator |
-| `audio` | `silence` | Sound during slate or freeze |
-| `freeze.frame` | 1 to 10, default 2 | Count backwards from the latest input frame |
+| `audio` | preserve (default), silence | Keep audio or explicitly mute on slate and freeze |
+| `freeze.frame` | 1 to 10, default 1 | Count backwards from the latest input frame |
 | `freeze.recovery_frames` | 1 to 10, default 5 | Resume on this consecutive frame after loss |
 
-Add `freeze: {}` under `contingency` to enable the defaults. Omit it for the original slate behavior. The program file accepts YAML or JSON. See [freeze and recovery](contingency.md#freeze-and-recovery).
+Migration from 0.2.0 requires `freeze: null` and `audio: silence` to keep the original slate and mute policy. Omission now freezes the latest picture and preserves sound. The program file accepts YAML or JSON. See [freeze and recovery](contingency.md#freeze-and-recovery).
+
+Program and destination IDs accept ASCII letters, digits, underscores and hyphens. Choose either tracks or audio_format for a destination. The four-program example requires distinct PGM1_SRT_IN_PASSPHRASE through PGM4_SRT_IN_PASSPHRASE values in the environment. Match each sender and use 10–79 characters.
 
 ## `video_profiles`
 

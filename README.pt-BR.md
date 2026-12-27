@@ -71,7 +71,7 @@ A tela de espera entra cerca de um segundo depois, e os players não desconectam
 flowchart LR
   CAM[SRT sender] --> IN
   subgraph engine [One container per program]
-    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live or slate, never stops]
+    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live, freeze or slate, never stops]
     PGM --> ENC[One video encode<br/>one audio mix per destination]
     ENC --> A[RTMP pipeline]
     ENC --> B[RTMP pipeline]
@@ -85,7 +85,7 @@ flowchart LR
 
 | Quando isto acontece | O público recebe |
 |---|---|
-| Quem envia o sinal cai ou congela | A tela de espera, depois do tempo que você definir, e o ao vivo de volta quando a entrada estabilizar |
+| Quem envia o sinal cai ou congela | Por padrão o último quadro fica no ar e o áudio disponível continua. A demonstração usa cartela e silêncio |
 | Um destino cai | Nada muda nos outros. Ele reconecta sozinho, começando em um keyframe |
 | Um destino está lento demais | Um salto até o próximo keyframe, em vez de imagem quebrada |
 | O relógio de quem envia está desviando | O áudio é reamostrado e a imagem desliza um quadro por vez |

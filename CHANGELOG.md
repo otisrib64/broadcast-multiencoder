@@ -4,6 +4,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Migration and reliability
+- Confirmed video loss now freezes the latest picture. Set freeze to null and audio to silence to retain the old slate policy. [Migration](docs/configuration.md)
+- The four-program example requires input passphrases. Program and destination IDs must be path-safe. Validation rejects ambiguous mixes and unsupported encoder settings.
+- Expose freeze, per-channel bus peaks and pre-AAC drops. Supervise every encoded stream and retire old demux branches asynchronously.
+- Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
+
 ### Added
 - **Free audio mapping on air.** One command sends any channel to any position of any destination, all in the same instant, and the API shows the mapping in use (`GET`, `PUT`, and `DELETE …/audio/mapping`).
 - Audio changes made through the API come back after a restart, with `BME_STATE_DIR`. An edited program file wins over them.

@@ -2,6 +2,7 @@
 
 | I want to | Read |
 |---|---|
+| Review integration findings and release blockers | [Integration audit](integration-audit.md) |
 | Try it on my computer | [Quick start](../README.md#quick-start) |
 | Write a program file | [Configuration](configuration.md) |
 | Connect OBS, vMix, YouTube, or a receiver | [Connecting your equipment](connecting.md) |

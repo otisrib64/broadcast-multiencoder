@@ -68,3 +68,11 @@ Tested with Ubuntu 26.04. `bench/host_preflight.sh` checks the list below withou
 ## Qualifying your machine
 
 [`bench/`](../bench/README.md) has the tools: function, density, endurance, color, and picture quality.
+
+## Candidate native host
+
+Evaluate Ubuntu Server LTS with a separate systemd instance, environment, state directory, port and restart policy per program. Keep control as a separate service. This simplifies direct device access, driver diagnostics and NIC timestamps. Reproduce the restricted media dependency set on the host before switching deployment. Docker remains the existing packaged path. Do not enable CPU fallback. Prefer two independent hosts with independent capture, power and network for redundancy.
+
+Check the exact board, CPU, firmware and occupied M.2 slots before sizing. The [Quad 2](https://www.blackmagicdesign.com/products/decklink/techspecs) needs Gen2 x8. On the [ProArt X870E-Creator WiFi](https://dlcdnets.asus.com/pub/ASUS/mb/SocketAM5/ProArt_X870E-CREATOR_WIFI/E23930_ProArt_X870E-CREATOR_WIFI_EM_WEB.pdf), enabling M.2_2 can reduce the second CPU slot to x4. Evaluate x8/x8 with that socket empty on a compatible Ryzen 9000. Inspect negotiated link widths under load, GPU thickness, airflow, DIMM qualification, ECC error reporting in Linux and concurrent 10 GbE traffic. None of this host configuration has been qualified.
+
+The [RTX 5070 Ti](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5070-family/) is a candidate with two physical NVENC engines. Benchmark driver session policy, aggregate throughput per codec and preset, GPU memory, copy traffic, jitter and thermal throttling separately. Compare an RTX professional card under the same workload. A successful session allocation says little about sustained frame deadlines.

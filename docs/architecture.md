@@ -13,7 +13,7 @@ flowchart LR
 ```
 
 - **`bme-engine`**: one process and container per program. Owns the media, the state, and a local HTTP API (`/v1/status`, `/v1/command`, `/healthz`).
-- **`bme-control`**: stateless mirror ([API](api.md)). Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; Docker's restart policy does.
+- **`bme-control`**: stateless mirror ([API](api.md)). Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; the host service manager or Docker restart policy does.
 - **`bme-core`**: configuration, validation, commands, and status types shared by both.
 
 ## Inside the engine
@@ -80,10 +80,10 @@ The [density tests](measurements.md#density) used SRT and eight audio channels. 
 
 | Observed mechanism | Risk to verify | Experiment |
 |---|---|---|
-| [Destination](../crates/engine/src/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. Appsrc has no explicit byte ceiling. A dry track can suspend stall detection | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
-| [Fan-out](../crates/engine/src/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. The channel has no fixed capacity | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
+| [Destination](../crates/engine/src/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. The gate also checks 64 MiB aggregate queued payload before admission. An empty track suspends the stall timer only with an open gate | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
+| [Fan-out](../crates/engine/src/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 4096-unit channel now signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
 | [Program](../crates/engine/src/program.rs) branches have five-buffer video queues. A keyframe request targets all video encoders | A stalled branch can backpressure the common tee. Reconnects can alter GOPs on other profiles | Stall one encoder, then reconnect one destination repeatedly. Inspect sibling GOPs and output cadence |
-| The watchdog timestamps the latest video unit from any profile | A productive profile can mask another stalled profile until shared processing stalls | Check progress per profile and per decoded receiver independently |
+| The watchdog checks every video and AAC encoder | A single stalled encoder still fails the whole program | Check progress per profile and per decoded receiver independently |
 | One process per program shares GPU, CPU, PCIe, NIC and card resources with peers | Saturation or a shared card profile change can disturb multiple programs | Load one program at a time and measure all others. Repeat with simultaneous reconnects |
 
 ### Memory and processing
@@ -107,17 +107,25 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 
 | Failure | Reaction |
 |---|---|
-| Input stops delivering pictures | Slate or configured freeze after `failover_confirm_ms`. SRT releases a silent sender after 2 s |
+| Input stops delivering pictures | Freeze or explicit slate after `failover_confirm_ms`. SRT releases a silent sender after 2 s |
 | SRT client connected without sending anything | Dropped after 5 s, so that the real sender can enter |
 | SRT connected without decodable video | Session closed after 8 s |
 | Destination refused, dropped, or frozen | Only its pipeline is rebuilt, with backoff |
 | Destination slower than the stream | Gate drops and counts units until the queue drains and a keyframe arrives |
 | Nobody reads the log | Lines are dropped and counted (`log_lines_dropped`); the program goes on |
-| All video profiles stop producing | Watchdog exits the engine with an error. Recovery depends on the container restart policy |
-| `SIGTERM` | Destinations close cleanly and all threads end within 5 s |
+| Any required encoder stops producing | Watchdog exits the engine with an error. Recovery depends on the container restart policy |
+| `SIGTERM` | Request shutdown, wait up to the grace period for workers including fan-out and record incomplete shutdown. Pipeline teardown can take additional time |
 
 ## Security
 
 - The engine and control APIs require a bearer token (`BME_API_TOKEN`, at least 16 characters) on any non-loopback address. Only `/healthz` is open. Without a token, on loopback, requests from web pages are refused.
 - Keys and passphrases come from the environment and are redacted from logs and errors.
 - Containers run as an unprivileged user, read-only, without capabilities, each with only its own program's secrets.
+
+## Qualification boundary and optional synchronization
+
+The initial latency target is **below 1,000 ms from physical SDI arrival to server packet egress**. Include capture DMA, driver queues, frame selection, deinterlacing, conversion, audio alignment, encode reorder and lookahead, intentional delays, optional pacing, mux, local SRT or RTMP queues, kernel and NIC. Timestamp the same identifiable picture at the input and its first and last original payload packets at egress using a calibrated common reference. Use last-packet latency for acceptance. Correlate packet traces with mux logs before encryption. Report clock uncertainty, median, p95, p99, maximum and missed deadlines. Log retransmissions separately. Internet paths, remote buffering, decoding and display are outside this budget. Existing loopback numbers measure another boundary.
+
+Study optional alignment at capture, processed PTS, encoded DTS, mux PCR and actual packet departure. Measure relative skew with a common flash and audio impulse. Estimate fixed delay separately from rate error. Use shared reference or calibrated clock translation before comparing unrelated timestamps. A fixed offset may need bounded holding. Sustained drift may need controlled resampling. Account for the latency cost of the slowest participant and define removal of an unhealthy member before introducing shared barriers. Matching departure times cannot guarantee matching playout across networks.
+
+Keep one independent capture per program today. Future sharing needs ownership outside either program, independent consumer queues and a policy for reconfiguration while another consumer is on air. For future video conversion, carry field order, rational rate, chroma, depth, color metadata and timestamps through shared stages. Benchmark a 10-bit 4:2:2 master against early conversion, including 1080p to UHD, before choosing a default. Native interlaced output means a coded stream. Physical SDI playout is outside this phase.
