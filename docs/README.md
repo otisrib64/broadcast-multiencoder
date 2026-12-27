@@ -10,6 +10,9 @@
 | Know what viewers see when the input fails | [Contingency](contingency.md) |
 | Tune SRT and RTMP outputs | [Outputs](outputs-srt-rtmp.md) |
 | Choose and prepare a server | [Hardware](hardware.md) |
+| Plan four or eight SDI programs | [DeckLink qualification](hardware.md#decklink-qualification) |
+| Estimate encoder and network load | [Capacity model](architecture.md#capacity-model) |
+| Qualify video formats and codecs | [Video plan](video-roadmap.md) |
 | Understand the code | [Architecture](architecture.md) |
 | See the numbers behind the claims | [Measurements](measurements.md) |
 | Know what is missing | [Roadmap and limitations](roadmap.md) |

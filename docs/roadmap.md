@@ -2,36 +2,59 @@
 
 ## Status
 
-The engine runs end to end and has survived 27 h of injected failures on a GPU. **It has not been on air yet.** Try it in parallel with what you use today, not instead of it.
+**Pre-release.** Four SRT programs with eight audio channels ran for 27 hours on one GPU and recovered from 162 injected failures. Eight programs ran in a separate density test. The [16-channel CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) failed all three content checks in 301 seconds at 1080p59.94. A short 720p replay passed. Physical SDI and the complete eight-program system await field evidence.
+
+The production target is four or eight independent SDI programs. Each has 16 local channels and one video encode per used profile. The eight-program target distributes to 16, 24 or 32 destinations. [Resource model and failure boundaries](architecture.md#capacity-model)
 
 ## Engineering priorities
 
-The [audio plan](audio-matrix.md#qualification-and-priorities) prioritizes 16-channel transmission and reception, per-channel API peaks and embedded SDI routing. The [video plan](video-roadmap.md) prioritizes 1080p59.94 and deinterlacing first, with universal format conversion as the long-term goal. The release pilot still requires field evidence.
+Priority describes operational importance. Qualification applies to a specific input, signal format, hardware, software build, receiver and duration.
+
+| Priority | Scope | Evidence or next decision |
+|---|---|---|
+| P0 · fundamentals | DeckLink SDI, 1080p59.94, 1080i59.94 deinterlacing, 16 channels per input, sustained send and receive | Experimental capture. Prove one link, four on Duo 2 and eight on Quad 2. Verify video and every channel through loss and return |
+| P0 · distribution | H.264, HEVC, SRT, RTMP, video reuse, multiple destinations and failure isolation | H.264 over SRT and RTMP is the reference. Qualify HEVC over SRT separately. Count encoders and check unaffected outputs under load |
+| P1 · operations | Embedded mapping, individual API peaks, selectable freeze and frame-count recovery | Implemented in part. Physical channel identity, runtime freeze settings and explicit on-air freeze status remain open |
+| P1 · picture and transport | Exact 1080p60, UHD, 4:2:2, native interlaced encoding, HEVC and AV1 over Enhanced RTMP, AV1 over SRT | Requires [receiver tests and hardware trials](video-roadmap.md#codec-and-receiver-matrix). AV1 over SRT is blocked in the engine |
+| P2 · study | Rates, scaling, cadence, multiple profiles, HLG, PQ, SDR/HDR conversion, SD, cross-source timing, audio anomalies and triggers | Compare cost, precision and latency. Experimental corrective actions default to off. Operators control responses |
+| P3 · later | Additional inputs including NDI, OMT and ST 2110, PAL/NTSC conversion, cross-program routing, 16 programs and multi-GPU placement | Preserve program isolation. Establish a measured need before expanding |
+| P4 · deferred | Automatic GPU migration, global or universal audio matrix, per-destination delay, corruption detection and automatic clean-frame selection | Outside current qualification work |
+
+**Long-term strategy — universal video conversion.** Preserve source precision and timing until incompatible output paths diverge. Use the [conversion plan](video-roadmap.md#hdr-and-universal-conversion) to review design choices now. Individual conversions require their own evidence.
 
 ## Next
 
-| | Step | Done when |
+| Order | Work and difficulty | Evidence required to advance |
 |---|---|---|
-| 1 | **27 h soak** on a GPU, with failures | **Done** on 25 December 2026 ([result](measurements.md#27-hours-with-failures)) |
-| 2 | **Free audio mapping inside each program** ([how](#free-audio-mapping-inside-each-program)) | **Done**, in the next version: any of the 8 channels goes to any position of any output, on air, in one command, proven by a test |
-| 3 | **Off-air pilot** with 8 audio channels, next to a production encoder, with a real SRT receiver | Several full events without intervention |
-| 4 | **Audio telemetry and SDI routing** | Confirm 16 individual peaks and channel positions on a real DeckLink |
-| 5 | **16 audio channels** per program ([what is missing](#and-then-from-8-to-16-audio-channels)) | All 16 arrive in the right place in the long tests |
-| 6 | **AV1, H.264, and H.265 outputs** ([what is missing](#output-codecs-h264-and-av1-first)) | A program can use any of the three, tested from end to end |
+| 1 | Baseline and instrumentation · small, software | Record active profile IDs, AAC count, per-track continuity, late blocks, queue levels and decoded output per destination. Preserve the eight-channel reference and API contracts |
+| 2 | Isolate the 16-channel failure · investigation | At fixed 1080p59.94 compare eight and sixteen channels, recorded and live generation, then separate the generator and receiver. Keep codec, host, bitrate budget and fault script controlled. Locate the first divergence between source, bus and decoded receiver |
+| 3 | Distribution · load test and targeted prototypes | With SRT fixtures sweep 1, 4 and 8 programs, 2–4 destinations each. Include stereo, full 16-channel and mixed loads. Run the [isolation experiments](architecture.md#where-isolation-can-break) before optimizing shared AAC or dispatch |
+| 4 | Physical capture · hardware lab, can start alongside step 2 | Follow the [DeckLink plan](hardware.md#decklink-qualification). Confirm all connectors and all 16 channels on each, including cable pulls, format changes and stable device assignment |
+| 5 | Endurance and off-air pilot · specialized equipment | Repeat 27 hours across TS wrap with four and then eight programs, including faults. Decode every destination, log unexpected losses, channel identity, sync and recovery. Complete several full events alongside the existing production encoder |
+| 6 | P1 qualification · bounded prototypes | Verify each codec, transport and receiver, freeze controls, exact 60 fps, UHD, chroma and field handling independently. Repeat P0 regressions after each change |
 
-`v1.0.0` comes after step 3.
+The v1.0 milestone calls for an off-air pilot with eight channels. That pilot provides useful evidence for the reference configuration. Release scope for the SDI target requires a separate decision.
 
-Later, without a date: physical qualification of DeckLink capture, several GPUs and network cards, NDI, OMT, ST 2110, HDR, 4K, and 4:2:2 ([the big goals](../README.md#where-we-want-to-get)). Some of these names already parse in the configuration; the engine refuses them with a clear message.
+## Decisions before structural changes
+
+- **Distribution.** How many outputs carry all 16 channels? Which mixes can change independently on air? This determines the AAC budget and whether sharing is worth a prototype.
+- **Signal policy.** On an incompatible SDI format change, should the engine hold the configured output, stay in contingency until the original format returns, or wait for an operator? Define acceptable interruption and latency.
+- **Contingency.** Choose the default between slate and freeze, the cut instant, the audio policy during video-only loss and whether recovery counts captured frame pairs or progressive pictures after deinterlacing.
+- **Timing and precision.** Is there a requirement for equal latency across otherwise independent programs? Should the engine retain high precision for future changes when every configured destination is currently 8-bit?
+- **Control.** Preserve REST, snapshot WebSocket, Prometheus, contingency, delay, gain, mapping, buffer and destination commands. Incident history, configurable alarms, OpenAPI, preview, dashboard, dynamic profiles and destinations, transactional changes and a decoder await separate prioritization. Define persistence and rollback before enabling disruptive live changes.
+- **Network.** Priority is open. Interface binding affects routing and reconnects. Separating media and management requires independent reachability tests under saturation. Redundant paths need a receiver strategy, independent failure domains, bandwidth and a latency budget.
+
+## Current capabilities and studies
 
 ### Free audio mapping inside each program
 
-The focus is 4 programs with 8 audio channels each. Inside its own program, every channel can go to any position, for each destination. Example: channel 8 goes to position 1.
+The eight-channel test is the regression baseline for [16-channel qualification](audio-matrix.md#qualification-and-priorities). Inside its own program, every channel can go to any position, for each destination. Example: channel 8 goes to position 1.
 
 It works on air, in one command, through the [API](api.md#audio-mapping). The API shows the mapping in use, and it comes back after a restart. The end-to-end test `audio_mapping` sends the 8 channels out of order and checks every output, before and after a restart.
 
-### After the pilot: an event API
+### Event API study
 
-Event triggers remain under study. Prioritize reporting and operator control. The encoder reports each event through the API, almost like a log, and any other system decides what to do with it: play a sound, light a lamp, send a message, or investigate later. The encoder itself does not need to sound anything.
+Event triggers remain under study. Prioritize reporting and operator control. A proposed interface would report each event through the API, almost like a log, and any other system decides what to do with it: play a sound, light a lamp, send a message, or investigate later. The encoder itself does not need to sound anything.
 
 A first sketch to discuss, on paper before any code:
 
@@ -50,54 +73,33 @@ A first sketch to discuss, on paper before any code:
 
 Today the API gives the current state and metrics, but no list of events, and it says nothing when the sound is lost and the picture goes on. Audio comes first, and the picture and the destinations use the same format.
 
-### And then: from 8 to 16 audio channels
+### From 8 to 16 audio channels
 
-Each of the 4 programs goes from 8 to 16 channels, with the same free mapping and the same events. The engine already accepts 16 on input, and `aac-8x2` sends them over SRT as eight stereo tracks. The [CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) exposed losses. Long qualification and a physical SRT receiver remain pending.
+Both four- and eight-program deployments target 16 channels per input. The engine already accepts 16 on input, and `aac-8x2` sends them over SRT as eight stereo tracks. The [CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) exposed losses. Long qualification and a physical SRT receiver remain pending.
 
 ### Output codecs: H.264, H.265 and AV1
 
-This is about the **output**. All three codecs have very high priority. Qualify each transport and receiver separately.
+H.264 and HEVC are P0. Enhanced RTMP with HEVC and both AV1 paths are P1. Qualify each transport and receiver separately.
 
 | Output codec | Today | Missing |
 |---|---|---|
-| **H.264** | Works over SRT and RTMP | |
-| **AV1** | Works on NVENC over Enhanced RTMP, in the next version | A test with YouTube, a long test, and SRT once the mapping to MPEG-TS is final |
-| **H.265** | Works on NVENC, over SRT and, in the next version, Enhanced RTMP | A long test |
+| **H.264** | Works over SRT and RTMP | Physical receiver and field pilot |
+| **AV1** | Implemented on NVENC over Enhanced RTMP | A test with YouTube, a long test, and SRT once the mapping to MPEG-TS is final |
+| **H.265** | Implemented on NVENC over SRT and Enhanced RTMP | A long test |
 
 **Patents, to check with a lawyer before selling or distributing a product.** All three have patent holders or pools that claim fees, AV1 included, although its creators offer it royalty-free. The license of this project covers its code, not those patents, and neither does using an NVIDIA card. Notes from December 2026, not legal advice.
 
 ## Ideas under discussion
 
-Not commitments: nothing here is decided, and none of it holds back a release.
+The following options are subject to operational review. The priority table above defines the current scope.
 
 ### Freeze on input loss
 
-Today the engine defaults to the slate. Programs can opt into a [configurable freeze](contingency.md#freeze-and-recovery) with frame-based recovery. In professional productions someone is watching and ready to act, so that choice could belong to them.
-
-A proposed new default would hold the last frame, go back to live by itself, and report two [events](#after-the-pilot-an-event-api): one when the input is lost and one when it returns. The destinations stay connected all the time. **Everything here is configurable, per program.** The defaults are only a starting point:
-
-| | Default | Can be changed to |
-|---|---|---|
-| **Input lost** | Freeze the last frame | Cut to the slate by itself |
-| **Input returns** | Live by itself | Wait for the operator to confirm |
-| **Slate**, such as "we will be right back" | None prepared | Prepared by the user, and turned on by the operator or by itself |
-| **Input returns while the slate is on** | The slate leaves the way it came: by itself if it entered by itself, by the operator if the operator turned it on | Always by itself, or always by the operator |
-
-Both events are always reported, and the user decides whether to use them. The sound of an alarm belongs to whoever reads the API, such as a dashboard. The suggested default there is a short sound that stops, or a loop until someone confirms they heard it.
-
-To decide later: the default for what is heard on air during the freeze, also configurable.
+Today the default is slate. The [optional freeze](contingency.md#freeze-and-recovery) selects the second most recent frame and resumes on the fifth new picture by default. Both values are configurable from 1 to 10 in the program file. The API currently changes the mode only. The slate flag alone cannot distinguish live from freeze. Runtime selection, persistence and explicit freeze reporting are P1 gaps.
 
 ### Challenge: freeze on the last clean frame
 
-> [!WARNING]
-> Complex, for the far future. It may change a lot of the engine.
-
-When a signal fails physically, such as a bad cable or connector, the last frame often arrives damaged. Holding it on air looks worse than the failure itself. The program would keep a few recent frames in memory and freeze on the last clean one instead of the last one received.
-
-- **Hard part:** knowing which frame is clean. Going back a fixed number of frames is simpler, but the damage may have started earlier. When the damage happens before the sender's encoder, the stream itself is valid and only the picture shows it.
-- **Trade-off:** the damaged frame can still be seen for a moment before the loss is confirmed. Never showing it means delaying the program.
-- **Two steps:** first go back a fixed number of frames, then find the last clean one automatically. Five frames back is the starting point for the first step: production experience says it avoids many damaged frames, not all. That is 83 ms at 59.94 fps, and about 16 MB of memory in 1080p.
-- Configurable, like the rest: the last frame, how many frames back, or the last clean one.
+Position selection is deterministic. Corruption can start before the selected picture, including upstream of compression. Identifying a clean picture and withholding every damaged frame would require separate detection, false-positive and latency studies. Both are P4.
 
 ### The API first, the dashboard as a separate program
 
@@ -114,7 +116,7 @@ Everything an operator can set should be readable and controllable through the A
 | **Resolution, frame rate, and bitrate** | | All: they are in the program file, read at startup |
 | **Monitoring** | State, live updates, per-channel peaks and metrics | Events and picture preview |
 
-**Each destination has its own address, picture quality, and audio mix.** Changing one does not change the others. The delay belongs to the program and is the same for all of its destinations.
+**Each destination selects an address, a video profile and an audio mix.** Editing a shared video profile affects every destination using it. The delay belongs to the program and is the same for all of its destinations.
 
 Changes would come in two kinds:
 
@@ -125,35 +127,13 @@ The audio mapping is kept after a restart. To decide later: how the other change
 
 Any dashboard would then be another program that uses this API. People can build their own, or connect the encoder to the software they already have. An **official dashboard**, also a separate program, may come in the far future.
 
-### Scale: from 4 to 8 programs
+### Local audio and future routing
 
-| | Focus now | The dream |
-|---|---|---|
-| **Programs in parallel, each isolated** | 4 | 8 |
-| **SDI input card** | DeckLink Duo 2, 4 inputs | DeckLink Quad 2, 8 inputs |
-| **Audio channels per program** | 8 | 16 |
-
-Sixteen is the goal, not a step to more: it is what broadcast uses, one SDI signal carries 16 embedded channels, and the same number fits SRT. The engine accepts up to 64, but going further is not a goal.
-
-Eight programs already ran together over SRT. Nothing was tested with SDI yet: there is no card, and the DeckLink and the GPU still have to be proven together in the server's virtual machine.
-
-### Challenge: audio routing across all inputs
-
-> [!WARNING]
-> Complex, for the far future. It crosses the isolation between programs.
->
-> Not a focus, and nothing is built for it now. The only care today is to keep the door open: new audio settings and API fields should leave room to name another input as the source one day.
-
-Today each program mixes only the audio of its own input. In the ideal world, one matrix would see the audio of every video input: 8 inputs with 16 channels each make **128 sources**, and each SRT output takes up to 16 of them, in any direction. Example: channel 7 of video input 4 goes to video output 1.
-
-- **Same pace:** inputs have different clocks and arrive with different delays. They need buffers to line up. The delay is set in each output, for the audio it borrows, so that adjusting one output never moves the source or the other outputs.
-- **Isolation:** programs are separate containers so that one never takes down another. If an input fails, only its audio goes silent in the outputs that borrowed it, and an [event](#after-the-pilot-an-event-api) is reported. Those outputs stay on air.
-- **Warning to the user:** when the audio comes from another video input, the API says so, for any dashboard to show. Mixing sources can break lip sync, and the audio is lost if that other input fails.
+Eight buses of 16 channels remain independent. Cross-program audio is P3. A global 128-source matrix is P4. Shared clocks, drift and isolation need evidence before extending the [local matrix](audio-matrix.md#what-synchronization-would-mean).
 
 ### Challenge: convert any format to any other
 
-> [!WARNING]
-> Complex, for the far future.
+This is the strategic direction for video processing.
 
 Ideally the program converts between all formats, in any direction: resolution, frame rate, interlaced or progressive, and SDR or HDR. Examples, all from a 1080i59.94 SDR input:
 
@@ -199,12 +179,12 @@ Each SRT or RTMP destination of a program could have its own delay. Interesting,
 
 ### Perhaps a decoder, as a parallel project
 
-The focus is encoding. One day a separate project may receive the SRT outputs and decode them, with all their audio channels. This encoder does not depend on it: its outputs stay in open, standard formats, for any receiver.
+The current scope covers encoding and distribution. One day a separate project may receive the SRT outputs and decode them, with all their audio channels. This encoder does not depend on it: its outputs stay in open, standard formats, for any receiver.
 
 ## Known limitations
 
 - SRT is the qualified input path in the lab. Experimental DeckLink capture requires hardware qualification.
-- 1080i input leaves as 1080p59.94 ([why](hardware.md#1080i)).
+- The reference NVENC path converts 1080i59.94 to 1080p59.94 ([why](hardware.md#1080i)).
 - An RTMP destination carries one stereo mix. Use SRT for more channels.
 - There is no pass-through: the input is always decoded and encoded again.
 - A destination that reconnects starts with up to 0.4 s without audio.

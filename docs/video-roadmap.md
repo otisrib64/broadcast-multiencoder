@@ -6,11 +6,12 @@ The reference path is limited-range BT.709 SDR, 8-bit 4:2:0. Every new path must
 
 | Priority | Path | Acceptance evidence |
 |---|---|---|
-| Maximum | 1080p60000/1001 and 1080i with 60000/1001 fields/s to progressive | Decode both ends, compare field order and motion, verify A/V markers, cadence and continuity through input and destination failures |
-| Very high | H.264, HEVC over SRT and Enhanced RTMP, AV1 over Enhanced RTMP and SRT | Test every transport and receiver combination below separately |
-| High | Exact 1080p60, 3840×2160 UHD, 4:2:2, native field output | Record negotiated format and decoded result, resource margin and latency under load |
-| Study | Rate conversion, 10-bit, BT.2020, HLG and PQ | Establish reproducible reference conversions and a latency budget |
-| Later | SD and standards conversion | Validate aspect, color, fields and cadence together |
+| P0 | 1080p59.94 (60000/1001) and 1080i with 60000/1001 fields/s to progressive | Decode both ends, compare field order and motion, verify A/V markers, cadence and continuity through input and destination failures |
+| P0 | H.264 over SRT and RTMP, HEVC over SRT | Test every transport and receiver combination below separately |
+| P1 | HEVC and AV1 over Enhanced RTMP, AV1 over SRT | Decode on independent receivers, test reconnect and qualify long runs |
+| P1 | Exact 1080p60, 3840×2160 UHD, 4:2:2, native field output | Record negotiated format and decoded result, resource margin and latency under load |
+| P2 | Rate conversion, 10-bit, BT.2020, HLG and PQ | Establish reproducible reference conversions and a latency budget |
+| P2 / P3 | SD study and later PAL/NTSC conversion | Validate aspect, color, fields and cadence together |
 | Highest long-term | Universal conversion | Compose only qualified operations and report unsupported combinations before starting a stream |
 
 ## What a profile costs today
@@ -20,6 +21,8 @@ The SRT ingest decodes and normalizes the picture to a shared program canvas. Th
 - **Scaling** uses GStreamer videoscale. On the Linux 1.28.2 build, the default is two-tap bilinear. A matching raster can pass through. Scaling blends neighbors, softens fine detail and can alias on reduction. Compare bilinear with Lanczos and a GPU scaler on zone plates, text and moving grass. Measure ringing, aliasing, CPU and transfer time. The current scale runs before rate reduction, so discarded pictures may already have been scaled. [videoscale](https://gstreamer.freedesktop.org/documentation/videoconvertscale/videoscale.html)
 - **Timing** has two stages. FrameLock assigns each received PTS to a program slot with hysteresis. A second frame in an occupied slot slips, while the compositor holds a missing picture. Per-profile videorate then drops or duplicates frames to match output timestamps. It uses no motion estimation. Sampling is cheap relative to encoding, but buffering, additional encoded pictures and memory traffic cost time. Measure actual lookahead and end-to-end delay. [FrameLock](../crates/engine/src/timeline.rs) and [videorate](https://gstreamer.freedesktop.org/documentation/videorate/)
 - **Capacity** scales with pixel rate, copies, profile count and codec settings. UHD has four times the pixels of HD. At 60 fps one raw pass at 8-bit 4:2:0 is about 187 MB/s for 1080p and 746 MB/s for UHD. UHD 4:2:2 stored in 16-bit containers uses about 1.99 GB/s per pass. A read and write double that traffic before stride and extra buffers. These are arithmetic estimates. Benchmark 1, 2 and 4 profiles, then multiple programs, logging CPU, RSS, PCIe, VRAM, NVDEC/NVENC use, dropped frames, queue depth, p50/p95/p99 latency and recovery. Compare against identical input, GOP and bitrate using VMAF, XPSNR and visual inspection.
+
+Input configuration recognizes 1280×720, 1920×1080 and 3840×2160 progressive at the eight nominal rates below, plus the three 1080i modes. Output dimensions and rational rates are specified per profile and still require successful negotiation and receiver tests. The current scaling branch uses system memory. NVENC acceleration covers encoding. Isolate scaler latency by comparing identical profiles with and without resizing. [Format parser](../crates/core/src/media.rs)
 
 ## Cadence and fields
 
@@ -34,6 +37,8 @@ Keep exact rational rates through negotiation, timestamps and tests. Use moving 
 | Interlaced | 1080i50, 1080i59.94 and 1080i60 | 25, 30000/1001 and 30 frame pairs/s. Preserve the two distinct field instants. Identify PsF and telecine separately |
 
 The current SRT deinterlacer requests all fields. The installed default is linear spatial interpolation, producing one picture per field. Compare against motion-adaptive processing with diagonal motion and scrolling text. Check TFF and BFF with a field counter. Reversing order produces backward motion. Weaving moving fields produces combing. The x264 test path can preserve an interlaced input at its original raster and rate. Production NVENC on the tested 4070 Ti cannot. Progressive to interlaced requires selecting alternating lines from distinct successive instants, field-aware filtering, correct chroma siting, codec signaling and a real receiver. [Raster validation](../crates/core/src/config.rs) and [deinterlace](https://gstreamer.freedesktop.org/documentation/deinterlace/)
+
+Transporting compressed interlaced pictures requires correct field coding and signaling. Physical SDI output would additionally require a playback device, scheduled frames, embedded audio and reference timing. The current DeckLink path captures only.
 
 Keep sound on the program clock at 48 kHz. Rate conversion preserves duration. Do not retag 59.94 as 60, which changes duration by about 3.6 seconds per hour. Budget extra video processing against audio delay, verify with flashes and beeps. Future motion interpolation needs neighboring pictures, scene-cut detection and an explicit latency limit. Inspect occlusions, graphics and ball trajectories before enabling it.
 

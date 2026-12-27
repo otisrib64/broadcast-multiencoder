@@ -38,17 +38,9 @@ OBS e vMix são bons para produzir um programa. Nenhum dos dois atende bem a uma
 
 ## Aonde queremos chegar
 
-São metas grandes, de propósito. Nada da coluna da direita existe ainda, e nada tem data.
+A prioridade é qualificar **quatro ou oito programas SDI independentes**, cada um com 16 canais de áudio. Com oito programas e um perfil de vídeo por programa, a meta é distribuir oito encodes para 16, 24 ou 32 destinos. O consumo de CPU varia com as trilhas AAC de cada destino.
 
-| | Hoje | O sonho |
-|---|---|---|
-| **Entradas de vídeo** | Uma entrada SRT por programa, com 8 programas testados em um servidor | 8 a 16 entradas por servidor, misturando SDI, SRT, NDI, OMT e ST 2110 |
-| **Áudio** | Até 64 canais por programa no engine, 8 nos testes longos | 16 canais por programa, comprovados por dias em SDI de verdade |
-| **Processamento** | Uma GPU | Várias GPUs, com os programas distribuídos entre elas e transferidos quando uma falhar |
-| **Saídas** | SRT e RTMP | Também NDI, OMT e ST 2110 |
-| **Rede** | A que o sistema oferecer | Várias placas de rede: mídia separada do controle, e dois caminhos para o mesmo sinal |
-| **Operação** | API HTTP e métricas | Um dashboard organizado, com preview, medidores de áudio e alarmes de todos os programas |
-| **Imagem** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2 e 1080i nativo |
+Os testes de 27 horas usaram quatro programas SRT com oito canais cada. A captura DeckLink é experimental. O [piloto de 16 canais](docs/measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) apresentou perdas em 1080p59.94. A [conversão universal de vídeo](docs/video-roadmap.md) orienta a arquitetura de longo prazo.
 
 Uma dessas é a sua especialidade? [Venha ajudar](#como-ajudar). O que vem primeiro está nos [próximos passos](docs/roadmap.md).
 
@@ -111,7 +103,7 @@ flowchart LR
   <img src="docs/images/audio-matrix-light.svg" alt="Oito canais do programa alimentando três destinos, cada um com seu mix">
 </picture>
 
-Todos os destinos recebem o mesmo vídeo. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
+Destinos com o mesmo perfil compartilham o vídeo codificado. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
 
 ## Testado na base da pancada
 
@@ -139,7 +131,7 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 | Cenas, overlays, captura de tela | **Sim** | Não: ele entra depois do seu switcher ou do OBS |
 | Roda sem monitor, um container por programa | Precisa de sessão gráfica | **Sim** |
 | Áudio | 6 mixes, até 7.1 | **Até 64 canais discretos, um mix por destino** |
-| Entrada | Quase tudo | Só SRT. SDI está nos [planos](docs/roadmap.md) |
+| Entrada | Quase tudo | SRT e [SDI experimental](docs/hardware.md#decklink-qualification) |
 | Controle | Janela própria, WebSocket | HTTP, WebSocket e Prometheus. Ainda sem tela |
 | Maturidade | **Anos no ar** | Pré-lançamento |
 
