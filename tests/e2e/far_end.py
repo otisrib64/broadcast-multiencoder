@@ -47,7 +47,7 @@ PROGRAMS: Final[tuple[Case, ...]] = (
     Case("match", "1080i5994", 16, "shuffled", (0, 200), ("h265", "av1"), 2, "native", "on"),
     Case("bunny", "1080i50", 16, "straight", (300, 0), ("h264", "av1"), 0, "to720"),
     Case("match", "720p5994", 8, "shuffled", (1000, 1200), ("h265", "h264"), 2, "native", "on"),
-    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native", "on"),
+    Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h265"), 2, "native", "on"),
 )
 FAULTY: Final[str] = "program1"
 UNEVEN: Final[str] = "program5"
