@@ -113,8 +113,8 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 | Destination refused, dropped, or frozen | Only its pipeline is rebuilt, with backoff |
 | Destination slower than the stream | Gate drops and counts units until the queue drains and a keyframe arrives |
 | Nobody reads the log | Lines are dropped and counted (`log_lines_dropped`); the program goes on |
-| Any required encoder stops producing | Watchdog exits the engine with an error. Recovery depends on the container restart policy |
-| `SIGTERM` | Request shutdown, wait up to the grace period for workers including fan-out and record incomplete shutdown. Pipeline teardown can take additional time |
+| Any required encoder stops producing | Watchdog exits the engine with an error, by force if the encoder does not let go within 2 s. Recovery depends on the container restart policy |
+| `SIGTERM` | Request shutdown, wait up to the grace period for workers including fan-out and record incomplete shutdown. Pipeline teardown can take additional time, but the process ends within 8 s |
 
 ## Security
 

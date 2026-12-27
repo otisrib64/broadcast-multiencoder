@@ -33,6 +33,9 @@ FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
 BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
+STUCK_S: Final[float] = 20
+# 5 s to notice, 2 s to release what still answers.
+MAX_STUCK_EXIT_S: Final[float] = 10
 MUXRATE_KBPS: Final[int] = 8000
 MAX_PCR_GAP_MS: Final[float] = 100.0
 # Past one GOP, so a keyframe-aligned cut never includes the switch itself.
@@ -578,6 +581,26 @@ def hang_encoder(rig: Rig) -> None:
         stall(thread, STALL_S)
 
 
+def stuck_encoder(rig: Rig, report: Report) -> None:
+    """An encoder that never returns must not keep the engine from ending, or no container would restart it."""
+    on_air(rig)
+    rig.start_sender(30)
+    rig.wait_live()
+    targets = threads(rig.engine_process(), "encode0:src")
+    if not targets:
+        raise CheckFailed("no encoder thread found for stall test")
+    with ThreadPoolExecutor(len(targets)) as pool:
+        stalls = [pool.submit(stall, thread, STUCK_S) for thread in targets]
+        started = time.monotonic()
+        code = rig.wait_exit("engine", STUCK_S + 10)
+        ended = time.monotonic() - started
+        for one in stalls:
+            one.result()
+    report.check("engine ends with an error", code != 0, f"code {code}")
+    report.check("engine ends while its encoder is still stuck", ended < MAX_STUCK_EXIT_S, f"{ended:.1f} s")
+    report.check("the log says why", any("stopped producing" in str(e.get("error")) for e in rig.events("release_stuck")))
+
+
 def pace_through(rig: Rig, disturb: Callable[[Rig], None]) -> float:
     """Disturbs the signal five times; returns by how much the pace of the output changed, in ms."""
     started_ms = time.monotonic() * 1000
@@ -692,6 +715,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "uneven_sender": (functools.partial(steady_pace, disturb=freeze_sender), {}),
         "uneven_track": (functools.partial(steady_pace, disturb=leave_alone, signal_feed=stalled_track_feed), {}),
         "hanging_encoder": (functools.partial(steady_pace, disturb=hang_encoder), {}),
+        "stuck_encoder": (stuck_encoder, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),
@@ -733,7 +757,7 @@ def main() -> int:
     args = parser.parse_args()
     available = scenarios(args.encoder)
     if args.skip_thread_stall:
-        del available["hanging_encoder"]
+        del available["hanging_encoder"], available["stuck_encoder"]
     selected = args.scenario or list(available)
     unknown = set(selected) - set(available)
     if unknown:

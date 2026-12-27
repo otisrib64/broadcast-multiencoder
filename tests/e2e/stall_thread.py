@@ -32,11 +32,25 @@ def threads(process: int, name: str) -> list[int]:
     return found
 
 
+def _dies_within(thread: int, seconds: float) -> bool:
+    """A dead thread keeps its whole process around until its tracer has noticed."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found, status = os.waitpid(thread, WAIT_ANY_THREAD | os.WNOHANG)
+        if found and (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+            return True
+        time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+    return False
+
+
 def stall(thread: int, seconds: float) -> None:
     _ptrace(PTRACE_SEIZE, thread)
     try:
         _ptrace(PTRACE_INTERRUPT, thread)
         os.waitpid(thread, WAIT_ANY_THREAD)
-        time.sleep(seconds)
-    finally:
+        if _dies_within(thread, seconds):
+            return
+    except BaseException:
         _ptrace(PTRACE_DETACH, thread)
+        raise
+    _ptrace(PTRACE_DETACH, thread)
