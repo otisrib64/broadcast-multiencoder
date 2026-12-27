@@ -226,12 +226,48 @@ struct Monitored<'a> {
 
 impl Monitored<'_> {
     /// The muxer waits for the emptiest stream, so with one of them dry nothing can be sent. That
-    /// is our own delay line filling up, not a peer that stopped reading.
+    /// is our own delay line filling up, not a peer that stopped reading. A closed gate dries up
+    /// a source as well, so then only a session with nothing left to send counts.
     fn is_starved(&self, inlet: &Inlet) -> bool {
-        lock(&inlet.session)
+        let is_open = lock(&inlet.session)
             .as_ref()
-            .is_some_and(|s| s.gate == Gate::Open)
-            && self.sources.iter().any(|s| s.current_level_buffers() == 0)
+            .is_some_and(|s| s.gate == Gate::Open);
+        is_starved(is_open, self.sources)
+    }
+}
+
+fn is_starved(is_open: bool, sources: &[gst_app::AppSrc]) -> bool {
+    let mut dry = sources.iter().map(|s| s.current_level_buffers() == 0);
+    if is_open {
+        dry.any(|is_dry| is_dry)
+    } else {
+        dry.all(|is_dry| is_dry)
+    }
+}
+
+#[test]
+fn tells_a_filling_delay_from_a_peer_that_stopped_reading() {
+    gst::init().unwrap();
+    let source = |buffers: usize| {
+        let source = gst_app::AppSrc::builder().build();
+        for _ in 0..buffers {
+            source.push_buffer(gst::Buffer::new()).unwrap();
+        }
+        source
+    };
+    let cases = [
+        (true, [3, 0], true),
+        (true, [3, 3], false),
+        (false, [0, 0], true),
+        (false, [3, 0], false),
+    ];
+    for (is_open, queued, expected) in cases {
+        let sources = queued.map(source);
+        assert_eq!(
+            is_starved(is_open, &sources),
+            expected,
+            "{is_open} {queued:?}"
+        );
     }
 }
 
@@ -438,7 +474,6 @@ impl Destination {
     }
 
     fn monitor(&self, session: &mut Monitored, healthy: &mut bool) -> SessionEnd {
-        let started = Instant::now();
         let mut streaming_since: Option<Instant> = None;
         let mut last_bytes = 0;
         let mut last_progress = Instant::now();
@@ -478,7 +513,7 @@ impl Destination {
                     self.inlet.set_state(DestinationState::Streaming);
                 }
                 None if self.spec.endpoint.is_srt_listener() => {}
-                None if started.elapsed() > CONNECT_TIMEOUT => {
+                None if last_progress.elapsed() > CONNECT_TIMEOUT => {
                     return SessionEnd::Failed("connect timeout".into());
                 }
                 None => {}
