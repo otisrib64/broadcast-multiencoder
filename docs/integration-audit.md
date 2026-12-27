@@ -24,9 +24,9 @@ IDs follow the critical audit, not the separate question numbers. The risk colum
 
 | ID and risk | Evidence, action and remaining test |
 |---|---|
-| H1 high · input time | The old probe reused the last PCR time on every packet. Parse all references, reset at signaled clock discontinuities and advance between them using elapsed arrival time with a monotonic floor. Unit tests cover multiple PCRs, wrap, reset and elapsed time. Arrival jitter can still affect estimates. Verify against hardware senders |
+| H1 high · input time | The old probe reused the last PCR time on every packet. Parse all references, reset at signaled clock discontinuities and keep the smoothed time of the last reference for the packets between two of them: their own arrival brought the jitter back. Unit tests cover multiple PCRs, wrap and reset. Verify against hardware senders |
 | H2 high · missing tracks | GAP events could bypass queued PCM. Queue sized, timestamped zero samples marked GAP. Count shifts only after return confirmation. Test pulls the block through GStreamer and verifies duration, flag and zeros. Concurrent return under load still needs endurance testing |
-| H3 high · shared distribution | Bound the producer channel at 4096 units. Overload is a visible program failure. This is an engineering safeguard, not a destination limit. Serial dispatch, the timed heap, shared readiness and live hold changes remain. Shortening a hold can skip to the next GOP. Independent asynchronous queues require explicit ordering, overload and keyframe policy |
+| H3 high · shared distribution | Bound the producer channel at 16384 units, about 10 s of four outputs with 16 channels. Overload is a visible program failure. This is an engineering safeguard, not a destination limit. Serial dispatch, the timed heap, shared readiness and live hold changes remain. Shortening a hold can skip to the next GOP. Independent asynchronous queues require explicit ordering, overload and keyframe policy |
 | H4 A/B/C high · stalled receiver | An empty queue no longer excuses a closed gate. Use RTMP outbound bytes instead of received bytes. Check aggregate appsrc bytes before each admission in addition to video time. The 64 MiB threshold may overshoot by one unit and excludes downstream buffers. Gate test, stalled RTMP and 8 s differential delay exercise different cases. Outbound bytes alone cannot prove remote decoding |
 | H5 medium · Enhanced FLV | #21 already replaced the old module. Pass AAC and other unchanged tags by reference. HEVC CodedFrames carries the three composition-time bytes and adjusts lengths. Unit fixtures cover HEVC and AV1. Narrow AMF matching, optional AV1 headers and fourCcList negotiation remain interoperability work. No YouTube or Twitch claim |
 | H6 critical · fixed transport | Reproduced late PES even with clean continuity. Keep the explicit fixed-rate option with a warning. Example and normal tests omit it. Reduce variable-rate PCR interval to 1800 ticks before frame rounding. No custom pacer. Fixed-rate output remains unsuitable for qualification pending mux and IRD evidence |
@@ -37,7 +37,7 @@ IDs follow the critical audit, not the separate question numbers. The risk colum
 | A1 disputed · AV1 order | No evidence of inevitable GOP loss. AV1 temporal units may contain hidden frames. Keep the existing TU path and B-frame coverage. Validate display order on the selected NVENC and receiver |
 | A2 high · PCM layout | Reset servo on track or channel count changes. Reject partial PCM frames. Exercise stereo, mono, six channels, stereo and malformed input. Original abort not reproduced |
 | A3 medium · RTMP startup | Gate waits for video keyframe and rebase excludes earlier timestamps. Count negative-time drops. Delays affect both arrival and timestamp, so a guaranteed ten-second loss was not established. Preserving earlier sound requires pre-roll and a decision on audio before decodable video |
-| A4 high · saved mapping | Restoration errors and conflicts no longer trigger startup overwrite. Test invalid, unknown-version and changed configurations. Unsupported directory sync warns. Durability under power loss on remote mounts remains untested |
+| A4 high · saved mapping | A file that cannot be read is never overwritten at startup. After an edit the configuration wins and is saved. Test invalid, unknown-version and changed configurations. Unsupported directory sync warns. Durability under power loss on remote mounts remains untested |
 | A5 medium · mixer | Reuse per-track stereo vectors, release the mixer lock before pushes and count pre-AAC drops. Buffer allocation and PCM copies remain. Bus peaks precede per-destination gain. No full post-mix meter yet |
 | A6 high · secret exposure | Match mixed-case SRT keys, single-path RTMP and standalone configured secrets. Suppress a whole diagnostic when a short secret matches. Regression cases include userinfo and plain text |
 | A7 high · analyzer blind spots | Check DTS or fallback PTS against the latest PCR modulo wrap on single-program TS. Check every AAC timeline and compare pair timestamps. The flashed marker exists on channel 1 only. Pair alignment and tone identity cannot prove per-channel acoustic lip sync. This is not a T-STD verifier |
@@ -65,3 +65,42 @@ Run the suite with BME_ENGINE pointing to the release binary, BME_E2E_HEIGHT=720
 The isolated repeats of operator_commands and freeze_16ch passed with zero reported input drops, and clock_rollover passed. A concurrent-build repeat of freeze_16ch reported 27 input drops. It also exposed one unmatched last AAC packet at capture termination. All 1111 common timestamps matched across tracks. The analyzer now reports the signed end delta and accepts only an incomplete final multiplex group of at most one packet. A shift, internal missing packet or larger tail fails. This test rule is not a broadcast loss allowance. Keep the observed drops and earlier 19-drop run open until the workload is reproduced on isolated hardware.
 
 Local checks passed with 135 workspace tests, the separate DeckLink element construction test, 27 Python analyzer tests, formatting, Clippy with warnings denied, shellcheck, both Compose configurations and all three example validations. No SDI card participated. The initial runtime license check missed the GCC exception for libatomic1 and libgcc-s1. The corrected arm64 production build passed the media gate for 91 files and refused startup with a required but absent GPU. After a DNS failure the build used a temporary copy of the Dockerfile supplying the local Cargo registry and --offline to the same locked Rust build. Verify the standard online build and negative codec injection in CI.
+
+## Second review
+
+A read-only critic went through the integrated branch, and each finding was then reproduced on the engine or in a unit test before it was changed. All runs: the same VM, 720p, x264.
+
+| Finding | Before | After |
+|---|---|---|
+| Sound delay raised to 3 s, then 8 s, on air | Seconds without a byte, 4 reconnections | No reconnection, no gap longer than one AAC frame (`long_sound_delay`) |
+| One picture dated 10 s ahead | Off air after 8 s, then the watchdog ended the engine | On air throughout (`stray_timestamp`) |
+| Picture delay of 7 s from the start | RTMP reconnected after 5 s | On air at the first attempt (`start_under_delay`) |
+| Pair alignment check | Failed on rounding by the tool that cuts the recording | Compares within 1 ms; one lost AAC frame is 21 ms |
+| Demux branches retired while a session closes | GStreamer critical warnings | None |
+
+Findings left open:
+
+- **Default policy.** A file from 0.2.0 with a `slate` and no `freeze` now holds the last picture on input loss, and `contingency_slate_active` stays 0. Alarms must also watch `contingency_freeze_active`.
+- **First seconds after a freeze.** Live returns after five frames, while the input clock may still jump during its first 1.5 s and the sound during its first 2 s. Four returns with an even sender showed no jump. An uneven one still has to be measured.
+- **Streams with several programs.** The map reader and the demuxer may choose different ones.
+- `hanging_encoder` fails in the VM with this branch, before this review, and with the code that passed eight hours on NVENC. Judge it on the GPU.
+
+## Benchmark plan for one RTX 4070 Ti
+
+Go to the next stage only when the previous one passes. The five long-run programs take 9 of the 12 encoder sessions that the driver allows, which leaves 3 for short tests.
+
+**Stage 1, about 1 h: what the earlier batteries could not catch**
+
+| Test | Passes when |
+|---|---|
+| Every scenario of `run.py --encoder nvenc` | None fails |
+| Sound delay of 3 and 9 s, at the start and on air, for RTMP, SRT caller and SRT listener | No reconnection; bytes every second |
+| Freeze on frame 1, 5 and 10 with NVDEC | The picture held is the right one, never black |
+| First 3 s after a freeze, with even and uneven senders | Sound within 21 ms of the picture; no gap in the sound |
+| 50 losses and returns | No exit; memory grows less than 50 MB after the tenth |
+| Stray timestamp, unmarked loop, change of raster and of channel count | On air again within 2 s; within 5 s for a new raster |
+| Latency with the buffer off and on | Median up to 520 and 790 ms (495 and 762 before); nothing late |
+
+**Stage 2, 1 h: `far_end.py` with a fault every 3 min.** Five programs, two of them set to freeze, one with 3 s of sound delay. The programs without faults must show no reconnection, no late frame, and no continuity error. The faulty one must be back within 1.4 s for a lost receiver and 5 s for a replaced sender.
+
+**Stage 3, 8 h: the same.** In addition, memory grows less than 5% from the first hour to the last, the median latency moves less than 20 ms, and the state never says live while the output is frozen or silent.

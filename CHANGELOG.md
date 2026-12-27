@@ -8,6 +8,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - Confirmed video loss now freezes the latest picture. Set freeze to null and audio to silence to retain the old slate policy. [Migration](docs/configuration.md)
 - The four-program example requires input passphrases. Program and destination IDs must be path-safe. Validation rejects ambiguous mixes and unsupported encoder settings.
 - Expose freeze, per-channel bus peaks and pre-AAC drops. Supervise every encoded stream and retire old demux branches asynchronously.
+- **A sound delay more than 2 s above the picture stopped every destination.** Now the picture goes on, over silence, until the delayed sound arrives.
+- **One picture dated far into the future could end the program.** Its time is now ignored and the picture stays on air (`stray_timestamp` in the log).
+- A destination that waits for a long picture delay is no longer reconnected.
+- An edited program file no longer makes the storage of the audio mapping report `failed`.
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
 
 ### Added
