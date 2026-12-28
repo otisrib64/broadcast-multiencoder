@@ -132,17 +132,34 @@ pub enum InputSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecklinkDevice {
+    /// Place in the driver's list, from 0.
+    Number(u16),
+    Connector {
+        card: DecklinkCard,
+        connector: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecklinkInput {
-    pub device: u16,
+    pub device: DecklinkDevice,
     /// Mode to put the card in. `None` leaves the card as it is.
     pub mode: Option<IndependentInputs>,
 }
 
 pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSource, CoreError> {
     if cfg.input.input_type == InputType::Decklink {
-        let device = cfg.input.decklink_device().ok_or_else(|| {
-            CoreError::invalid_field("input.device_number", "required for DeckLink")
-        })?;
+        let device = match (cfg.input.device_number, cfg.input.card, cfg.input.connector) {
+            (Some(number), _, _) => DecklinkDevice::Number(number),
+            (None, Some(card), Some(connector)) => DecklinkDevice::Connector { card, connector },
+            _ => {
+                return Err(CoreError::invalid_field(
+                    "input.device_number",
+                    "DeckLink needs either device_number or card with connector",
+                ))
+            }
+        };
         let mode = cfg
             .input
             .card

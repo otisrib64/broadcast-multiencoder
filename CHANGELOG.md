@@ -26,7 +26,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **Output buffer**, off by default: every frame leaves at a fixed time, so a late input or a slow encoder no longer shows as a peak of latency. It can change on air, and the state shows how much of it is in use ([details](docs/configuration.md#output_buffer)).
 - `input.reserve_ms`: how late a frame may arrive.
 - **H.265 over Enhanced RTMP**: `codec: h265` with `protocol: ertmp`, B-frames included. Before, H.265 went out over SRT only.
-- **DeckLink models** (experimental, no card tested yet): `input.card` and `input.connector` choose an SDI input by the number on the card and refuse a picture the card cannot capture. `input.apply_card_profile` turns every connector into an input ([details](docs/decklink.md)).
+- **DeckLink models** (experimental, no card tested yet): `input.card` and `input.connector` choose an SDI input by the number on the card and refuse a picture the card cannot capture. `input.apply_card_profile` turns every connector into an input ([details](docs/decklink.md)). A capture that stops without an error is reopened, sound stays with the picture after a short signal cut, and HDR is refused. Checked with a [simulated card](docs/decklink.md#simulated-card).
 - **AV1 output** on NVENC over Enhanced RTMP: `codec: av1` with `protocol: ertmp`. Destinations of one program may mix H.264, H.265, and AV1. Tested with MediaMTX, not with a platform yet ([which codec goes where](docs/outputs-srt-rtmp.md#which-codec-goes-where)).
 
 ## [0.2.0] - 2026-12-25 (pre-release)

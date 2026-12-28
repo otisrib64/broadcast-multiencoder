@@ -89,11 +89,30 @@ impl DecklinkCard {
         }
     }
 
+    pub const fn input_count(self) -> usize {
+        self.spec().connectors.len()
+    }
+
+    /// How the driver's name for the model starts, whatever the variant.
+    pub const fn model_family(self) -> &'static str {
+        match self {
+            Self::Duo2 | Self::Duo2Mini => "DeckLink Duo 2",
+            Self::Quad2 => "DeckLink Quad 2",
+            Self::EightKPro | Self::EightKProG2 | Self::EightKProMini => "DeckLink 8K Pro",
+            Self::FourKExtreme12G => "DeckLink 4K Extreme 12G",
+            Self::Studio4K => "DeckLink Studio 4K",
+            Self::Sdi4K => "DeckLink SDI 4K",
+            Self::MiniRecorder4K => "DeckLink Mini Recorder 4K",
+            Self::MiniRecorderHd => "DeckLink Mini Recorder HD",
+            Self::SdiMicro => "DeckLink SDI Micro",
+        }
+    }
+
     pub const fn independent_inputs(self) -> Option<IndependentInputs> {
         self.spec().mode
     }
 
-    /// Device number of an SDI connector when this is the only card in the machine.
+    /// Place of an SDI connector among the inputs of the card, from 0.
     pub fn device_number(self, connector: u8) -> Option<u16> {
         self.spec()
             .connectors

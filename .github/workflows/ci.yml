@@ -57,8 +57,8 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install --quiet numpy pytest
           /tmp/venv/bin/pytest -q tests
-      - run: bash -n docker/*.sh bench/*.sh tests/e2e/*.sh
-      - run: shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh
+      - run: bash -n docker/*.sh bench/*.sh tests/e2e/*.sh tests/decklink/*.sh
+      - run: shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh tests/decklink/*.sh
       - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
         env:
           PGM1_SRT_IN_PASSPHRASE: ci-only-input-1

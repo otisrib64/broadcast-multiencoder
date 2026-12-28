@@ -7,7 +7,7 @@
 | NVIDIA RTX 4070 Ti (12 GB) | 8 programs at 1080p59.94 at the same time, and 4 programs for 27 h ([measurements](measurements.md)) |
 | CPU only (OpenH264) | Works: 0.5–0.75 core per program at 1080p59.94 on a laptop |
 | Other NVENC cards | Expected to work, not tested |
-| Blackmagic DeckLink | Experimental GStreamer branches constructed in software. No physical capture results. [Models](decklink.md#models) |
+| Blackmagic DeckLink | Experimental. Runs against a [simulated card](decklink.md#simulated-card). No physical capture results. [Models](decklink.md#models) |
 
 Have another card? [A report](../CONTRIBUTING.md) helps, even when everything works.
 
@@ -15,7 +15,7 @@ Have another card? [A report](../CONTRIBUTING.md) helps, even when everything wo
 
 The target is four SDI inputs on Duo 2 or eight on Quad 2. The Quad 2 has eight configurable 3G-SDI connectors up to 1080p60. Plan a separate capture path for UHD. On both cards, pairs of sub-devices can share a hardware profile. A profile change can affect another program. [Blackmagic specifications](https://www.blackmagicdesign.com/products/decklink/techspecs) and [device profiles](https://sdk-doc.blackmagicdesign.com/decklink-sdk/HighLevel/profiles.html)
 
-The engine uses [GStreamer video](https://gstreamer.freedesktop.org/documentation/decklink/decklinkvideosrc.html) and [embedded audio](audio-matrix.md#embedded-sdi) on the same device number. It requests auto detection, drops no-signal frames and resets recovery on signal loss. The configured canvas fixes the expected format. An incompatible source can fail negotiation. There is no general format-switch policy or physical SDI playout pipeline.
+The engine uses [GStreamer video](https://gstreamer.freedesktop.org/documentation/decklink/decklinkvideosrc.html) and [embedded audio](audio-matrix.md#embedded-sdi) on the same device number. It requests auto detection, drops no-signal frames and resets recovery on signal loss. The configured canvas fixes the expected format. Another format or HDR is kept off air and reported. There is no general format-switch policy or physical SDI playout pipeline.
 
 At SDK level, check input detection support before enabling format notifications. VideoInputFormatChanged reports format changes. VideoInputFrameArrived can carry audio alone. Check the video pointer and no-source flag before counting recovered pictures. A hardware arrival timestamp measures intervals on its device. Absolute cross-device alignment needs an established clock relationship. [Callbacks](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkinputcallback.html), [flags](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/enums/bmdframeflags.html) and [timestamps](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkvideoinputframe.html)
 
@@ -26,7 +26,7 @@ At SDK level, check input detection support before enabling format notifications
 | Signal transitions | Pull and restore cable, change scan and rate, inject short relocks and audio-only loss. Record signal, first usable picture, actual frozen position, return count, sound and downstream continuity |
 | Shared resources | Start all 4 and 8 inputs in turn. Restart one engine and disconnect one cable while measuring the other programs. Track PCIe throughput, CPU, RAM, GPU, VRAM and late blocks for the [distribution cases](architecture.md#capacity-model) |
 
-The DeckLink session listens for bus errors and EOS. It bypasses SRT inactivity timeouts. Include a stalled capture with no error message to establish whether the device resumes or requires reopening. [Ingest supervision](../crates/engine/src/ingest.rs)
+The DeckLink session listens for bus errors and EOS, and reopens the input when the card delivers nothing for 3 s. Include a stalled capture with no error message to establish whether reopening is enough on the real device. [Ingest supervision](../crates/engine/src/ingest.rs)
 
 ## Sizing
 

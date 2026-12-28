@@ -94,7 +94,7 @@ pub struct InputConfig {
 }
 
 impl InputConfig {
-    /// Device number to open, given directly or through the card's connector.
+    /// Device number, given directly or as the place of the connector in the card.
     pub fn decklink_device(&self) -> Option<u16> {
         self.device_number
             .or_else(|| self.card?.device_number(self.connector?))
@@ -125,6 +125,12 @@ impl InputConfig {
             return invalid(
                 "input.video.format",
                 format!("{card:?} does not capture {}", self.video.format),
+            );
+        }
+        if self.video.is_interlaced() && self.video.field_order == FieldOrder::Bff {
+            return invalid(
+                "input.video.field_order",
+                "HD over SDI is always tff".into(),
             );
         }
         let has_card_profile = self
@@ -953,6 +959,11 @@ mod tests {
                 r#"{"card": "duo_2", "connector": 1, "apply_card_profile": true}"#,
                 "1080p50",
                 Some(0),
+            ),
+            (
+                r#"{"device_number": 0, "video": {"format": "1080i5994", "field_order": "bff", "color": "bt709-limited"}}"#,
+                "1080i5994",
+                None,
             ),
             (r#"{}"#, "1080p5994", None),
             (r#"{"connector": 1}"#, "1080p5994", None),

@@ -249,11 +249,17 @@ impl Ingest {
             .set_state(gst::State::Playing)
             .context("ingest pipeline rejected PLAYING")?;
         let bus = pipeline.bus().context("ingest bus")?;
-        let kinds = [
+        let is_sdi = matches!(self.endpoint, InputSource::Decklink(_));
+        let opened_ms = self.clock.now_ms() as i64;
+        let mut kinds = vec![
             gst::MessageType::Error,
             gst::MessageType::Application,
             gst::MessageType::Eos,
         ];
+        if is_sdi {
+            // Lost signal and pictures the capture dropped.
+            kinds.push(gst::MessageType::Warning);
+        }
         let mut first_bytes_ms = None;
         loop {
             if shutdown.load(Ordering::Relaxed) {
@@ -261,15 +267,40 @@ impl Ingest {
             }
             if let Some(message) = bus.timed_pop_filtered(POLL, &kinds) {
                 match message.view() {
+                    gst::MessageView::Warning(warning) => {
+                        let text = warning.error().to_string();
+                        log_event(
+                            Level::Warn,
+                            "sdi_capture_warning",
+                            json!({ "warning": text }),
+                        );
+                        continue;
+                    }
+                    gst::MessageView::Error(err)
+                        if is_sdi
+                            && self.monitor.last_bytes_ms.load(Ordering::Relaxed) == NEVER =>
+                    {
+                        bail!(
+                            "the SDI input did not start: another program may be using it, or its \
+                             connector may be joined to another one. {}",
+                            describe_error(err)
+                        )
+                    }
                     gst::MessageView::Error(err) => bail!("{}", describe_error(err)),
                     _ => bail!("sender disconnected"),
                 }
             }
-            if matches!(self.endpoint, InputSource::Decklink(_)) {
-                continue;
-            }
             let last_bytes = self.monitor.last_bytes_ms.load(Ordering::Relaxed);
             let now = self.clock.now_ms() as i64;
+            if is_sdi {
+                if now - last_bytes.max(opened_ms) > decklink::STOPPED_CAPTURE_MS {
+                    bail!(
+                        "the card delivered nothing for {} ms",
+                        decklink::STOPPED_CAPTURE_MS
+                    );
+                }
+                continue;
+            }
             if last_bytes == NEVER {
                 let client_since = self.monitor.client_since_ms.load(Ordering::Relaxed);
                 if client_since != NEVER && now - client_since > FIRST_BYTES_TIMEOUT_MS {
