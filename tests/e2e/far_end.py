@@ -354,7 +354,7 @@ class Program:
                 if self.log.count("unsteady") <= MAX_EVIDENCE:
                     shutil.copy(path, self.args.out / f"unsteady-{self.name}-{path.name}")
             check_delay(report, output, window, self.case, float(marker_period(self.case)) * 1000)
-            if self.name == UNEVEN:
+            if self.name in (UNEVEN, FAULTY):
                 self._check_tones(output, window, report)
                 return
             stereo = expected_positions(SHUFFLED_STEREO) if is_shuffled else expected_mix()
@@ -364,7 +364,7 @@ class Program:
                 leftover.unlink()
 
     def _check_tones(self, output: str, window: Path, report: Report) -> None:
-        """Following an uneven sender shifts the pitch by up to 0.25%, which the exact analyzer takes for loss."""
+        """Following an uneven sender, or catching up after a stall, shifts the pitch by up to 0.25%: the exact analyzer takes it for loss."""
         expected = [CHANNEL_FREQUENCIES_HZ[n - 1] for n in self.srt_order(False)] if output == "SRT" else CHANNEL_FREQUENCIES_HZ[:2]
         heard = decode_channels(window, len(expected) // 2, 0, 8)
         spectrum = np.abs(np.fft.rfft(heard * np.hanning(len(heard))[:, None], axis=0))

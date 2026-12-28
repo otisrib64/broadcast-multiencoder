@@ -207,6 +207,8 @@ class Rig:
         # Where the sender and the engine's SRT output connect: straight, or through a bad network.
         self.sender_port, self.output_port = (port + 4, port + 5) if network else (self.in_port, self.srt_port)
         self.network = network
+        # At 120 ms plain SRT, with no engine, already loses packets on this network.
+        self.output_latency_ms = 300 if network else 120
         self.has_rollover = has_rollover
         self.is_contribution = is_contribution
         self.calls_sender = calls_sender
@@ -255,8 +257,8 @@ class Rig:
             self._spawn(name, [sys.executable, "tests/e2e/bad_network.py", str(listen), str(target), *self.network])
 
     def start_engine(self, *options: str) -> None:
-        output = f"srt://:{self.srt_port}?latency=120" if self.is_output_listener else (
-            f"srt://127.0.0.1:{self.output_port}?mode=caller&latency=120")
+        output = f"srt://:{self.srt_port}?latency={self.output_latency_ms}" if self.is_output_listener else (
+            f"srt://127.0.0.1:{self.output_port}?mode=caller&latency={self.output_latency_ms}")
         env = {
             "IN_PORT": str(self.in_port), "IN_PASS": PASSPHRASE, "IN_URL": f"srt://127.0.0.1:{self.in_port}?mode=caller",
             "SRT_URL": output,
@@ -272,7 +274,7 @@ class Rig:
         path = self.dir / capture
         self._spawn("srt_receiver", [
             "gst-launch-1.0", "-q", "srtsrc", f"uri=srt://127.0.0.1:{self.srt_port}?mode={'caller' if self.is_output_listener else 'listener'}",
-            f"passphrase={PASSPHRASE}", "latency=120", "!", "filesink", f"location={path}", "buffer-mode=unbuffered",
+            f"passphrase={PASSPHRASE}", f"latency={self.output_latency_ms}", "!", "filesink", f"location={path}", "buffer-mode=unbuffered",
         ])
         return path
 

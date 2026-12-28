@@ -197,12 +197,15 @@ def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> boo
     """One AAC packet may be missing at either end, never in the middle, and no track may be shifted.
 
     A live capture can stop partway through multiplexing the last group of packets, and a destination
-    can open on a keyframe that arrives partway through the first one.
+    can open on a keyframe that arrives partway through the first one. Both can happen to one capture.
     """
-    if not reference or not track or abs(len(reference) - len(track)) > 1:
-        return False
-    from_start, from_end = zip(reference, track), zip(reversed(reference), reversed(track))
-    return any(all(abs(a - b) <= REMUX_ROUNDING_S for a, b in pairs) for pairs in (from_start, from_end))
+    starts = ((reference, track), (reference[1:], track), (reference, track[1:]))
+    return any(_same_until_the_last(a, b) for a, b in starts)
+
+
+def _same_until_the_last(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    shared = min(len(a), len(b))
+    return shared > 0 and abs(len(a) - len(b)) <= 1 and all(abs(x - y) <= REMUX_ROUNDING_S for x, y in zip(a, b))
 
 
 def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:

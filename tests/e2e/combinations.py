@@ -96,6 +96,7 @@ OPTIONS: Final[dict[str, tuple]] = {
     "bframes": (0, 2),
     "output": ("native", "to720", "to5994"),
     "buffer": ("off", "on"),
+    "on_loss": ("slate", "freeze"),
 }
 
 
@@ -245,8 +246,21 @@ def check_picture(report: Report, name: str, capture: Path, case: Case, codec: s
         # MediaMTX keeps only the PTS of H.265.
         is_dts_recomputed = name == "RTMP" and codec == "h265" and selector == "v:0"
         line = analyze_timeline(capture, selector, is_dts_recomputed)
-        report.check(f"{name}: uninterrupted {selector}", line.non_monotonic_dts == 0 and line.max_gap_ms <= period_ms + FLV_ROUNDING_MS,
-                     f"{line.packets} units, max step {line.max_gap_ms:.2f} ms")
+        opening_ms = silence_step_ms(case.delays[1]) if selector == "a:0" else period_ms
+        ok = line.non_monotonic_dts == 0 and has_steady_steps(line.timestamps, case.delays[1] / 1000, opening_ms, period_ms)
+        report.check(f"{name}: uninterrupted {selector}", ok, f"{line.packets} units, max step {line.max_gap_ms:.2f} ms")
+
+
+def silence_step_ms(delay_ms: float) -> float:
+    """The engine opens a delayed sound with silence, spread evenly because a delay is rarely a whole number of frames."""
+    hole_ms = delay_ms + AAC_FRAME_MS
+    return hole_ms / round(hole_ms / AAC_FRAME_MS)
+
+
+def has_steady_steps(timestamps: tuple[float, ...], opening_s: float, opening_ms: float, period_ms: float) -> bool:
+    opened = timestamps[0] + opening_s
+    return all((b - a) * 1000 <= (max(opening_ms, period_ms) if a <= opened else period_ms) + FLV_ROUNDING_MS + 1e-6
+               for a, b in zip(timestamps, timestamps[1:]))
 
 
 def check_delay(report: Report, name: str, capture: Path, case: Case, marker_ms: float = 1000) -> None:

@@ -69,12 +69,15 @@ def test_uses_dts_when_present_and_handles_wrap(tmp_path: Path) -> None:
             assert (report.late_pes, report.timed_pes) == (expected, 1)
 
 
-def test_checks_every_shared_timestamp_and_only_permits_an_incomplete_final_group() -> None:
+def test_checks_every_shared_timestamp_and_only_permits_incomplete_groups_at_the_ends() -> None:
     reference = (1.0, 2.0, 3.0)
     assert aligned_audio(reference, reference[:-1])
     assert aligned_audio(reference[:-1], reference)
     assert aligned_audio(reference, reference[1:])
-    assert not aligned_audio(reference, (2.0, 3.0, 4.0))
+    assert aligned_audio(reference, (2.0, 3.0, 4.0))
+    assert aligned_audio((1.0, 2.0, 3.0, 4.0), (2.0, 3.0))
+    assert not aligned_audio(reference, (3.0, 4.0, 5.0))
+    assert not aligned_audio((1.0, 2.0, 3.0, 4.0), (1.0, 2.0, 4.0))
     assert not aligned_audio(reference, (1.0, 3.0))
     assert not aligned_audio(reference, (1.0,))
     assert not aligned_audio((), ())
