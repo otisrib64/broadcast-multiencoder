@@ -1,5 +1,8 @@
 use crate::error::CoreError;
 
+/// At 120 ms, plain SRT lost packets on a network with 2% loss and short cuts; at 300 ms, none.
+pub const DEFAULT_SRT_LATENCY_MS: u32 = 300;
+
 /// Allowlisted SRT query parameter keys safe to mention in error messages.
 /// Prevents leaking secrets when an operator mistypes a passphrase without `=`.
 const KNOWN_SRT_QUERY_KEYS: &[&str] = &[
@@ -88,6 +91,26 @@ pub fn validate_srt_uri(uri: &str) -> Result<&str, CoreError> {
     Ok(uri)
 }
 
+/// Adds the default window to an address that does not choose one. GStreamer's own default is 125 ms.
+pub fn with_default_srt_latency(uri: &str) -> String {
+    let query = uri.split_once('?').map(|(_, query)| query);
+    let chooses_window = query.is_some_and(|query| {
+        query
+            .split('&')
+            .filter_map(|param| param.split_once('='))
+            .any(|(key, _)| matches!(key, "latency" | "rcvlatency" | "peerlatency"))
+    });
+    if chooses_window {
+        return uri.to_string();
+    }
+    let separator = match query {
+        None => "?",
+        Some("") => "",
+        Some(_) => "&",
+    };
+    format!("{uri}{separator}latency={DEFAULT_SRT_LATENCY_MS}")
+}
+
 /// Validates an RTMP/RTMPS URI against scheme and pipeline injection characters.
 pub fn validate_rtmp_uri(uri: &str) -> Result<&str, CoreError> {
     if !(uri.starts_with("rtmp://") || uri.starts_with("rtmps://")) {
@@ -148,6 +171,30 @@ mod tests {
             if let Some(secret) = forbidden_secret {
                 assert!(!msg.contains(secret), "secret leaked in error: {msg}");
             }
+        }
+    }
+
+    #[test]
+    fn adds_the_default_window_only_where_none_was_chosen() {
+        let cases = [
+            ("srt://h:9000", "srt://h:9000?latency=300"),
+            ("srt://:9000?", "srt://:9000?latency=300"),
+            (
+                "srt://h:9000?mode=caller",
+                "srt://h:9000?mode=caller&latency=300",
+            ),
+            (
+                "srt://h:9000?streamid=latency",
+                "srt://h:9000?streamid=latency&latency=300",
+            ),
+            ("srt://h:9000?latency=120", "srt://h:9000?latency=120"),
+            (
+                "srt://h:9000?mode=caller&peerlatency=80",
+                "srt://h:9000?mode=caller&peerlatency=80",
+            ),
+        ];
+        for (uri, expected) in cases {
+            assert_eq!(with_default_srt_latency(uri), expected);
         }
     }
 

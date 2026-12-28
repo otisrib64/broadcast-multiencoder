@@ -10,7 +10,7 @@ input:
   type: srt
   mode: listener
   port_env: PGM1_SRT_IN_PORT
-  latency_ms: 200
+  latency_ms: 300
   video: { format: 1080i5994, field_order: tff, color: bt709-limited }
   # Explicit mapping from input PID/channel to discrete program channel
   audio_map:
@@ -36,7 +36,7 @@ contingency:
   failover_confirm_ms: 1000
   recovery_confirm_ms: 3000
   recovery: automatic   # automatic | manual
-  audio: silence
+  audio: preserve
 
 video_profiles:
   hd-6m:

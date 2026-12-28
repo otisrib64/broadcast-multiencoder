@@ -113,6 +113,8 @@ fn configure_x264(element: &gst::Element, profile: &VideoProfile, interlaced: bo
     element.set_property("bframes", u32::from(profile.bframes));
     element.set_property("rc-lookahead", i32::from(profile.lookahead));
     element.set_property("interlaced", interlaced);
+    // Threads that work on whole frames hold several of them back, which no other encoder here does.
+    element.set_property("sliced-threads", true);
     element.set_property_from_str("speed-preset", "superfast");
     element.set_property_from_str("option-string", "scenecut=0:force-cfr=1");
     element.set_property_from_str("nal-hrd", "cbr");

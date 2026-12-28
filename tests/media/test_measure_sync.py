@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from measure_sync import pair_events
+from measure_sync import detect_flashes, pair_events
 
 
 def test_leaves_markers_cut_at_the_edges_unmatched() -> None:
@@ -11,6 +11,10 @@ def test_leaves_markers_cut_at_the_edges_unmatched() -> None:
     assert result.offsets_ms == (0, 0)
     assert result.unmatched_flashes == (4.0,)
     assert result.unmatched_beeps == (1.0,)
+
+
+def test_ignores_a_flash_that_was_on_before_the_recording() -> None:
+    assert detect_flashes((255, 0, 0, 255, 0), (0.0, 0.1, 0.2, 0.3, 0.4)) == (0.3,)
 
 
 @pytest.mark.parametrize(

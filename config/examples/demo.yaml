@@ -9,7 +9,7 @@ input:
   type: srt
   mode: listener
   port_env: DEMO_SRT_IN_PORT
-  latency_ms: 200
+  latency_ms: 300
   video: { format: 720p5994, color: bt709-limited }
   audio_map:
     - { track: 0, channel: 0, to: 1 }
@@ -24,6 +24,7 @@ channels:
   4: "Commentary EN"
 
 contingency:
+  freeze: null
   slate: /app/config/examples/slate.png
   failover_confirm_ms: 1000
   recovery_confirm_ms: 1000

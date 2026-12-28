@@ -21,7 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::json;
 
-use crate::av1_flv;
+use crate::enhanced_flv;
 use crate::fanout::UnitConsumer;
 use crate::program::{describe_error, lock, AccessUnit, StreamKey};
 use crate::settings::Endpoint;
@@ -52,14 +52,23 @@ pub struct DestinationSpec {
     pub reconnect: ReconnectPolicy,
 }
 
+impl DestinationSpec {
+    /// The codec that goes under an Enhanced RTMP header.
+    fn enhanced(&self) -> Option<VideoCodec> {
+        let is_enhanced =
+            self.protocol != DestinationProtocol::Srt && self.codec != VideoCodec::H264;
+        is_enhanced.then_some(self.codec)
+    }
+}
+
 struct Session {
     video: gst_app::AppSrc,
     audio: Vec<gst_app::AppSrc>,
     gate: Gate,
     /// First DTS of an RTMP session: each FLV connection starts near zero.
     origin_ns: Option<i64>,
-    /// How the muxer sees AV1 video, known from the first keyframe on.
-    av1_caps: Option<gst::Caps>,
+    /// How the muxer sees Enhanced RTMP video, known from the first keyframe on.
+    enhanced_caps: Option<gst::Caps>,
 }
 
 impl Session {
@@ -67,19 +76,19 @@ impl Session {
     fn muxable(
         &mut self,
         unit: &AccessUnit,
-        codec: VideoCodec,
+        enhanced: Option<VideoCodec>,
     ) -> Result<(gst::Buffer, gst::Caps)> {
-        if codec != VideoCodec::Av1 || !matches!(unit.stream, StreamKey::Video(_)) {
+        let Some(codec) = enhanced.filter(|_| matches!(unit.stream, StreamKey::Video(_))) else {
             return Ok((unit.buffer.copy(), unit.caps.clone()));
-        }
+        };
         if unit.is_keyframe {
-            self.av1_caps = Some(av1_flv::muxer_caps(&unit.buffer)?);
+            self.enhanced_caps = Some(enhanced_flv::muxer_caps(&unit.buffer, codec)?);
         }
         let caps = self
-            .av1_caps
+            .enhanced_caps
             .clone()
-            .context("AV1 before its first keyframe")?;
-        Ok((av1_flv::muxer_buffer(&unit.buffer)?, caps))
+            .context("video before its first keyframe")?;
+        Ok((enhanced_flv::muxer_buffer(&unit.buffer, codec)?, caps))
     }
 }
 
@@ -88,7 +97,7 @@ pub struct Inlet {
     id: String,
     video: StreamKey,
     audio: Vec<StreamKey>,
-    codec: VideoCodec,
+    enhanced: Option<VideoCodec>,
     is_rebased: bool,
     session: Mutex<Option<Session>>,
     state: Mutex<DestinationState>,
@@ -146,7 +155,11 @@ impl UnitConsumer for Inlet {
         } else {
             return;
         };
-        let queued_ns = session.video.current_level_time().nseconds() as i64;
+        let queued_bytes = std::iter::once(&session.video)
+            .chain(&session.audio)
+            .map(|s| s.current_level_bytes())
+            .sum::<u64>();
+        let queued_ns = queue_pressure(session.video.current_level_time().nseconds(), queued_bytes);
         if !session.gate.admit(&kind, queued_ns) {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
@@ -159,9 +172,10 @@ impl UnitConsumer for Inlet {
         let stamp = unit.stamp.shifted(-origin);
         // Audio that precedes the first keyframe of a rebased session.
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
+            self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let (mut buffer, caps) = match session.muxable(unit, self.codec) {
+        let (mut buffer, caps) = match session.muxable(unit, self.enhanced) {
             Ok(muxable) => muxable,
             Err(err) => {
                 self.dropped_units.fetch_add(1, Ordering::Relaxed);
@@ -184,6 +198,22 @@ impl UnitConsumer for Inlet {
     }
 }
 
+fn queue_pressure(ns: u64, bytes: u64) -> i64 {
+    if bytes >= 64 * 1024 * 1024 {
+        return crate::timeline::CONGESTED_LEVEL_NS;
+    }
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+#[test]
+fn closes_a_congested_gate_even_without_video_duration() {
+    let mut gate = Gate::Open;
+    assert!(!gate.admit(&UnitKind::Audio, queue_pressure(0, 64 * 1024 * 1024)));
+    assert_ne!(gate, Gate::Open);
+    assert!(!gate.admit(&UnitKind::Audio, 0));
+    assert!(gate.admit(&UnitKind::Keyframe, 0));
+}
+
 /// What the supervisor thread watches while a session runs.
 struct Monitored<'a> {
     pipeline: &'a gst::Pipeline,
@@ -196,9 +226,48 @@ struct Monitored<'a> {
 
 impl Monitored<'_> {
     /// The muxer waits for the emptiest stream, so with one of them dry nothing can be sent. That
-    /// is our own delay line filling up, not a peer that stopped reading.
-    fn is_starved(&self) -> bool {
-        self.sources.iter().any(|s| s.current_level_buffers() == 0)
+    /// is our own delay line filling up, not a peer that stopped reading. A closed gate dries up
+    /// a source as well, so then only a session with nothing left to send counts.
+    fn is_starved(&self, inlet: &Inlet) -> bool {
+        let is_open = lock(&inlet.session)
+            .as_ref()
+            .is_some_and(|s| s.gate == Gate::Open);
+        is_starved(is_open, self.sources)
+    }
+}
+
+fn is_starved(is_open: bool, sources: &[gst_app::AppSrc]) -> bool {
+    let mut dry = sources.iter().map(|s| s.current_level_buffers() == 0);
+    if is_open {
+        dry.any(|is_dry| is_dry)
+    } else {
+        dry.all(|is_dry| is_dry)
+    }
+}
+
+#[test]
+fn tells_a_filling_delay_from_a_peer_that_stopped_reading() {
+    gst::init().unwrap();
+    let source = |buffers: usize| {
+        let source = gst_app::AppSrc::builder().build();
+        for _ in 0..buffers {
+            source.push_buffer(gst::Buffer::new()).unwrap();
+        }
+        source
+    };
+    let cases = [
+        (true, [3, 0], true),
+        (true, [3, 3], false),
+        (false, [0, 0], true),
+        (false, [3, 0], false),
+    ];
+    for (is_open, queued, expected) in cases {
+        let sources = queued.map(source);
+        assert_eq!(
+            is_starved(is_open, &sources),
+            expected,
+            "{is_open} {queued:?}"
+        );
     }
 }
 
@@ -228,7 +297,7 @@ pub fn spawn(
         id: spec.id.clone(),
         video: spec.video,
         audio: spec.audio.clone(),
-        codec: spec.codec,
+        enhanced: spec.enhanced(),
         is_rebased: spec.protocol != DestinationProtocol::Srt,
         session: Mutex::new(None),
         state: Mutex::new(DestinationState::Stopped),
@@ -405,7 +474,6 @@ impl Destination {
     }
 
     fn monitor(&self, session: &mut Monitored, healthy: &mut bool) -> SessionEnd {
-        let started = Instant::now();
         let mut streaming_since: Option<Instant> = None;
         let mut last_bytes = 0;
         let mut last_progress = Instant::now();
@@ -434,7 +502,7 @@ impl Destination {
             self.inlet
                 .bytes_this_session
                 .store(progress.bytes_sent, Ordering::Relaxed);
-            if progress.bytes_sent > last_bytes || session.is_starved() {
+            if progress.bytes_sent > last_bytes || session.is_starved(&self.inlet) {
                 last_bytes = progress.bytes_sent;
                 last_progress = Instant::now();
             }
@@ -445,7 +513,7 @@ impl Destination {
                     self.inlet.set_state(DestinationState::Streaming);
                 }
                 None if self.spec.endpoint.is_srt_listener() => {}
-                None if started.elapsed() > CONNECT_TIMEOUT => {
+                None if last_progress.elapsed() > CONNECT_TIMEOUT => {
                     return SessionEnd::Failed("connect timeout".into());
                 }
                 None => {}
@@ -469,10 +537,10 @@ impl Destination {
         mux.link(&sink)?;
         let is_ts = self.spec.protocol == DestinationProtocol::Srt;
         let parser = match self.spec.codec {
-            VideoCodec::H264 => "h264parse",
+            // Already in the form that `enhanced_flv` declares.
+            _ if self.spec.enhanced().is_some() => "identity",
             VideoCodec::H265 => "h265parse",
-            // Already in the form that `av1_flv` declares.
-            VideoCodec::Av1 => "identity",
+            _ => "h264parse",
         };
         let video_pad = if is_ts { "sink_256" } else { "video" };
         let video = add_source(&pipeline, parser, &mux, video_pad)?;
@@ -491,7 +559,7 @@ impl Destination {
             audio,
             gate: Gate::AwaitingKeyframe,
             origin_ns: None,
-            av1_caps: None,
+            enhanced_caps: None,
         };
         Ok((pipeline, sink, session))
     }
@@ -500,6 +568,11 @@ impl Destination {
         let transport_bps = u64::from(self.spec.transport_bitrate_kbps.unwrap_or(0)) * 1000;
         let mux = gst::ElementFactory::make("mpegtsmux")
             .property("alignment", 7i32)
+            // Variable-rate output rounds the interval up to a whole picture.
+            .property(
+                "pcr-interval",
+                if transport_bps == 0 { 1800u32 } else { 3600u32 },
+            )
             .property("bitrate", transport_bps)
             .build()
             .context("create mpegtsmux")?;
@@ -522,8 +595,8 @@ impl Destination {
             .property("streamable", true)
             .build()
             .context("create flvmux")?;
-        if self.spec.codec == VideoCodec::Av1 {
-            av1_flv::announce_av1(&mux)?;
+        if let Some(codec) = self.spec.enhanced() {
+            enhanced_flv::announce(&mux, codec)?;
         }
         let sink = gst::ElementFactory::make("rtmp2sink")
             .property("location", &self.spec.endpoint.uri)
@@ -586,7 +659,7 @@ fn sink_progress(sink: &gst::Element, protocol: DestinationProtocol) -> Progress
     };
     if protocol != DestinationProtocol::Srt {
         return Progress {
-            is_connected: read(&stats, "in-bytes-total") > 0,
+            is_connected: read(&stats, "out-bytes-total") > 0,
             bytes_sent: read(&stats, "out-bytes-total"),
         };
     }

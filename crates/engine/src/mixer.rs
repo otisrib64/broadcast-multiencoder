@@ -120,9 +120,17 @@ impl TrackMixer {
     }
 
     /// Mixes one bus block to stereo; returns it with the count of hard-clipped samples.
-    pub fn mix(&mut self, bus: &[f32], bus_channels: usize) -> (Vec<f32>, u64) {
+    #[cfg(test)]
+    fn mix(&mut self, bus: &[f32], channels: usize) -> (Vec<f32>, u64) {
+        let mut out = Vec::new();
+        let clipped = self.mix_into(bus, channels, &mut out);
+        (out, clipped)
+    }
+
+    pub fn mix_into(&mut self, bus: &[f32], bus_channels: usize, stereo: &mut Vec<f32>) -> u64 {
         let frames = bus.len() / bus_channels.max(1);
-        let mut stereo = vec![0.0f32; frames * 2];
+        stereo.clear();
+        stereo.resize(frames * 2, 0.0);
         for cell in self.cells.iter_mut().filter(|c| c.input < bus_channels) {
             for frame in 0..frames {
                 let sample = bus[frame * bus_channels + cell.input];
@@ -130,7 +138,7 @@ impl TrackMixer {
             }
         }
         let mut clipped = 0;
-        for sample in &mut stereo {
+        for sample in stereo {
             if sample.is_nan() {
                 // The AAC encoder answers NaN with an error, which would end the whole program.
                 clipped += 1;
@@ -140,7 +148,7 @@ impl TrackMixer {
                 *sample = sample.clamp(-1.0, 1.0);
             }
         }
-        (stereo, clipped)
+        clipped
     }
 }
 

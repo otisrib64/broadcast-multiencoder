@@ -4,9 +4,28 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Migration and reliability
+- **The default SRT window is now 300 ms**, on the input (was 200) and on destinations whose address has no `latency` (was 125). It survives a worse network and adds the difference to the total latency. Write your own value to keep the old one.
+- Confirmed video loss now freezes the latest picture. Set freeze to null and audio to silence to retain the old slate policy. [Migration](docs/configuration.md)
+- The four-program example requires input passphrases. Program and destination IDs must be path-safe. Validation rejects ambiguous mixes and unsupported encoder settings.
+- Expose freeze, per-channel bus peaks and pre-AAC drops. Supervise every encoded stream and retire old demux branches asynchronously.
+- **A sound delay more than 2 s above the picture stopped every destination.** Now the picture goes on, over silence, until the delayed sound arrives.
+- **One picture dated far into the future could end the program.** Its time is now ignored and the picture stays on air (`stray_timestamp` in the log).
+- **An encoder stuck for good kept the engine from ending, so nothing restarted it.** The process now ends about 7 s after the encoder stops (`release_stuck` in the log).
+- After a sender hung for one to two seconds, the sound was up to 90 ms away from the picture and took up to 30 s to come back. Usually it is now right again as soon as the clock settles, but [not always](docs/roadmap.md#known-limitations).
+- A destination that waits for a long picture delay is no longer reconnected.
+- An edited program file no longer makes the storage of the audio mapping report `failed`.
+- Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
+
 ### Added
 - **Free audio mapping on air.** One command sends any channel to any position of any destination, all in the same instant, and the API shows the mapping in use (`GET`, `PUT`, and `DELETE …/audio/mapping`).
 - Audio changes made through the API come back after a restart, with `BME_STATE_DIR`. An edited program file wins over them.
+- **A missing audio track no longer delays the program.** A track that was configured but never arrived added about 200 ms to everything. Now it is silent after one second, and comes back 0.2 s after it returns.
+- **One clock for sound and picture.** An uneven sender used to pull them apart by up to 93 ms; now they move together, at most 10 ms apart with the same signal.
+- `input_sync` in the state, the log, and Prometheus: distance between sound and picture, unevenness of the input, and frames skipped or repeated, with `attention` and `alert` levels ([meaning](docs/api.md#sound-and-picture)).
+- **Output buffer**, off by default: every frame leaves at a fixed time, so a late input or a slow encoder no longer shows as a peak of latency. It can change on air, and the state shows how much of it is in use ([details](docs/configuration.md#output_buffer)).
+- `input.reserve_ms`: how late a frame may arrive.
+- **H.265 over Enhanced RTMP**: `codec: h265` with `protocol: ertmp`, B-frames included. Before, H.265 went out over SRT only.
 - **AV1 output** on NVENC over Enhanced RTMP: `codec: av1` with `protocol: ertmp`. Destinations of one program may mix H.264, H.265, and AV1. Tested with MediaMTX, not with a platform yet ([which codec goes where](docs/outputs-srt-rtmp.md#which-codec-goes-where)).
 
 ## [0.2.0] - 2026-12-25 (pre-release)

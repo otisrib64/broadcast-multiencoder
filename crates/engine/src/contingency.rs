@@ -1,9 +1,9 @@
 //! Pure failover/recovery state machine with confirmation hysteresis.
 //!
-//! Decides *what* is on air (live or slate). Applying the decision to the
+//! Decides *what* is on air (live, freeze or slate). Applying the decision to the
 //! compositor and audio mixer pads is the program pipeline's job.
 
-use bme_core::config::{ContingencyConfig, RecoveryMode};
+use bme_core::config::{ContingencyConfig, FreezeConfig, RecoveryMode};
 use bme_core::ContingencyMode;
 
 /// A gap longer than this restarts the recovery confirmation window.
@@ -12,6 +12,7 @@ const CONTINUITY_GAP_MS: u64 = 250;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnAir {
     Live,
+    Freeze,
     Slate,
 }
 
@@ -21,6 +22,9 @@ pub struct Contingency {
     recovery: RecoveryMode,
     mode: ContingencyMode,
     automatic: OnAir,
+    freeze: Option<FreezeConfig>,
+    returning_frames: usize,
+    last_return_ms: Option<u64>,
     healthy_since_ms: Option<u64>,
 }
 
@@ -33,6 +37,9 @@ impl Contingency {
             recovery: cfg.recovery,
             mode: ContingencyMode::Auto,
             automatic: OnAir::Slate,
+            freeze: cfg.freeze,
+            returning_frames: 0,
+            last_return_ms: None,
             healthy_since_ms: None,
         }
     }
@@ -45,6 +52,38 @@ impl Contingency {
         self.mode = mode;
     }
 
+    pub fn reset_recovery(&mut self) {
+        self.last_return_ms = None;
+        self.healthy_since_ms = None;
+    }
+
+    /// Count distinct input frames, never supervisor ticks or compositor repeats.
+    pub fn accept_frame(&mut self, now_ms: u64) -> bool {
+        let Some(freeze) = self.freeze else {
+            return true;
+        };
+        if self.automatic != OnAir::Freeze {
+            return true;
+        }
+        let gap = CONTINUITY_GAP_MS.min(self.failover_confirm_ms);
+        if self
+            .last_return_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= gap)
+        {
+            self.returning_frames = 0;
+        }
+        self.last_return_ms = Some(now_ms);
+        self.returning_frames += 1;
+        let ready = self.returning_frames >= freeze.recovery_frames;
+        if self.mode == ContingencyMode::ForceLive
+            || (ready && self.recovery == RecoveryMode::Automatic)
+        {
+            self.automatic = OnAir::Live;
+            return true;
+        }
+        false
+    }
+
     /// Advances to `now_ms` given the arrival time of the last input frame.
     pub fn tick(&mut self, now_ms: u64, last_frame_ms: Option<u64>) -> OnAir {
         let age = last_frame_ms.map(|at| now_ms.saturating_sub(at));
@@ -52,10 +91,23 @@ impl Contingency {
         self.healthy_since_ms = is_continuous.then(|| self.healthy_since_ms.unwrap_or(now_ms));
 
         self.automatic = match self.automatic {
-            OnAir::Live if age.is_none_or(|age| age >= self.failover_confirm_ms) => OnAir::Slate,
+            OnAir::Live if age.is_none_or(|age| age >= self.failover_confirm_ms) => {
+                self.last_return_ms = None;
+                if self.freeze.is_some() {
+                    OnAir::Freeze
+                } else {
+                    OnAir::Slate
+                }
+            }
             OnAir::Slate if self.is_recovered(now_ms) => OnAir::Live,
             unchanged => unchanged,
         };
+        if self.recovery == RecoveryMode::Manual && self.mode == ContingencyMode::ForceLive {
+            if self.automatic == OnAir::Live && is_continuous {
+                self.mode = ContingencyMode::Auto;
+            }
+            return self.automatic;
+        }
         match self.mode {
             ContingencyMode::Auto => self.automatic,
             ContingencyMode::ForceSlate => OnAir::Slate,
@@ -107,7 +159,9 @@ impl AirSwitch {
         if on_air == self.after {
             return;
         }
-        self.before = self.after;
+        if self.video_ns.max(self.audio_ns) >= self.at_ns {
+            self.before = self.after;
+        }
         self.after = on_air;
         self.at_ns = self.video_ns.max(self.audio_ns) + 1;
     }
@@ -133,6 +187,7 @@ mod tests {
 
     fn machine(recovery: RecoveryMode) -> Contingency {
         Contingency::new(&ContingencyConfig {
+            freeze: None,
             slate: None,
             failover_confirm_ms: 1000,
             recovery_confirm_ms: 3000,
@@ -148,6 +203,30 @@ mod tests {
             state = m.tick(now, last.or(Some(now)));
         }
         state
+    }
+
+    #[test]
+    fn counts_only_consecutive_frames_after_loss() {
+        for count in 1..=10 {
+            let mut machine = machine(RecoveryMode::Automatic);
+            machine.freeze = Some(FreezeConfig {
+                frame: 2,
+                recovery_frames: count,
+            });
+            machine.automatic = OnAir::Live;
+            assert_eq!(machine.tick(1000, Some(0)), OnAir::Freeze);
+            if count > 1 {
+                assert!(!machine.accept_frame(1100));
+            }
+            for n in 1..count {
+                let now = 2000 + n as u64 * 20;
+                assert!(!machine.accept_frame(now));
+                assert_eq!(machine.tick(now, Some(now)), OnAir::Freeze);
+            }
+            let now = 2000 + count as u64 * 20;
+            assert!(machine.accept_frame(now));
+            assert_eq!(machine.tick(now, Some(now)), OnAir::Live);
+        }
     }
 
     #[test]
@@ -179,8 +258,8 @@ mod tests {
         assert_eq!(run(&mut m, 0, 60_000, None), OnAir::Slate);
         m.set_mode(ContingencyMode::ForceLive);
         assert_eq!(m.tick(60_000, Some(60_000)), OnAir::Live);
-        m.set_mode(ContingencyMode::Auto);
-        assert_eq!(m.tick(60_020, Some(60_020)), OnAir::Live);
+        assert_eq!(m.mode(), ContingencyMode::Auto);
+        assert_eq!(m.tick(62_000, Some(60_000)), OnAir::Slate);
     }
 
     #[test]
@@ -193,6 +272,14 @@ mod tests {
         assert_eq!(m.tick(4020, Some(4020)), OnAir::Live);
     }
 
+    #[test]
+    fn cancels_a_pending_cut() {
+        let mut switch = AirSwitch::new(OnAir::Live);
+        switch.advance(Medium::Video, 100);
+        switch.request(OnAir::Slate);
+        switch.request(OnAir::Live);
+        assert_eq!(switch.advance(Medium::Audio, 90), OnAir::Live);
+    }
     #[test]
     fn switches_picture_and_sound_at_the_same_media_time() {
         let mut switch = AirSwitch::new(OnAir::Slate);

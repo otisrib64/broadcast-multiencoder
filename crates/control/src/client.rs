@@ -100,6 +100,7 @@ impl EngineClient {
         let mut builder = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
+            .header("x-bme-program-id", &self.program_id)
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(token) = &self.token {
             builder = builder.header(header::AUTHORIZATION, token.header_value());

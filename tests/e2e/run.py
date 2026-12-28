@@ -6,7 +6,9 @@ Usage: run.py [--encoder x264|openh264|nvenc] [--jobs N] [scenario...]
 from __future__ import annotations
 
 import argparse
+import functools
 import json
+import os
 import re
 import signal
 import subprocess
@@ -20,8 +22,9 @@ from typing import Final
 
 from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_positions,
                  expected_tracks, feed,
-                 full_range_feed, run_tool)
-from transport import analyze_timeline, analyze_transport
+                 full_range_feed, run_tool, stalled_track_feed, stray_picture_feed)
+from stall_thread import stall, threads
+from transport import aligned_audio, analyze_timeline, analyze_transport
 
 BASE_PORT: Final[int] = 21000
 PORTS_PER_SCENARIO: Final[int] = 10
@@ -30,6 +33,11 @@ FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
 BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
 AAC_FRAME_MS: Final[float] = 1024 / 48
 FLV_ROUNDING_MS: Final[float] = 1.0
+STUCK_S: Final[float] = 20
+# Longer than the engine follows the clock through, shorter than it waits before it hangs up.
+LONG_STALL_S: Final[float] = 1.5
+# 5 s to notice, 2 s to release what still answers.
+MAX_STUCK_EXIT_S: Final[float] = 10
 MUXRATE_KBPS: Final[int] = 8000
 MAX_PCR_GAP_MS: Final[float] = 100.0
 # Past one GOP, so a keyframe-aligned cut never includes the switch itself.
@@ -37,6 +45,10 @@ SETTLE_S: Final[float] = 1.2
 BLACK_LUMA: Final[float] = 20.0
 SILENCE_DB: Final[float] = -80.0
 MAX_SWITCH_SKEW_S: Final[float] = 0.1
+MAX_UNEVEN_PACE_MS: Final[float] = 40.0
+STALL_S: Final[float] = 0.15
+# Below this, the disturbance never happened and the scenario proves nothing.
+MIN_DISTURBANCE_MS: Final[float] = 70.0
 
 
 class Report:
@@ -57,15 +69,27 @@ def check_transport(report: Report, capture: Path) -> None:
     report.check("SRT: continuity counters", ts.continuity_errors == 0, f"{ts.continuity_errors} errors")
     pcr_ok = ts.pcr_regressions == 0 and ts.max_pcr_gap_ms <= MAX_PCR_GAP_MS
     report.check("SRT: PCR", pcr_ok, f"max gap {ts.max_pcr_gap_ms:.1f} ms, {ts.pcr_regressions} regressions")
+    report.check("SRT: DTS or PTS at or after PCR", ts.timed_pes > 0 and ts.late_pes == 0, f"{ts.late_pes}/{ts.timed_pes} late")
+    if os.getenv("BME_TEST_FIXED_RATE") != "1":
+        return
     rate_ok = abs(ts.muxrate_kbps - MUXRATE_KBPS) < MUXRATE_KBPS * 0.001
     report.check("SRT: CBR muxrate", rate_ok, f"{ts.muxrate_kbps:.1f} kbps, {ts.null_ratio:.1%} null")
 
 
-def check_continuous(report: Report, name: str, capture: Path, interlaced: bool = False) -> None:
+def check_continuous(report: Report, name: str, capture: Path, interlaced: bool = False,
+                     is_dts_recomputed: bool = False, pairs: int = 4) -> None:
     """The output never skips: one frame period between consecutive units, start to end."""
     limits = {"v:0": FRAME_MS[interlaced], "a:0": AAC_FRAME_MS}
+    if name.startswith("SRT"):
+        limits.update({f"a:{i}": AAC_FRAME_MS for i in range(1, pairs)})
+    audio_reference = ()
     for selector, period_ms in limits.items():
-        line = analyze_timeline(capture, selector)
+        line = analyze_timeline(capture, selector, is_dts_recomputed and selector == "v:0")
+        if selector == "a:0":
+            audio_reference = line.timestamps
+        elif selector.startswith("a:"):
+            report.check(f"{name}: {selector} aligned with a:0", aligned_audio(audio_reference, line.timestamps),
+                         f"end packet delta {len(line.timestamps) - len(audio_reference):+d}")
         ok = line.non_monotonic_dts == 0 and line.max_gap_ms <= period_ms + FLV_ROUNDING_MS
         report.check(f"{name}: uninterrupted {selector}", ok,
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms, {line.non_monotonic_dts} regressions")
@@ -140,8 +164,21 @@ def _luma(capture: Path) -> list[tuple[float, float]]:
     return _levels(capture, "0:v:0", "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "YAVG")
 
 
-def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0) -> list[tuple[float, float]]:
+def _bridged(spans: list[tuple[float, float]], pause_s: float) -> list[tuple[float, float]]:
+    joined: list[tuple[float, float]] = []
+    for start, end in spans:
+        if joined and start - joined[-1][1] <= pause_s:
+            joined[-1] = (joined[-1][0], end)
+        else:
+            joined.append((start, end))
+    return joined
+
+
+def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0,
+               pause_s: float = 0) -> list[tuple[float, float]]:
     """Spans of live picture, read from the content itself.
+
+    A longer delay or a buffer going on puts silence of that length, `pause_s`, into the sound.
 
     Sound must come up with the picture. On a loss it falls silent first, by design:
     the last frame is held until the failover is confirmed.
@@ -152,6 +189,7 @@ def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 
     origin = min(luma[0][0], volume[0][0])
     video, audio = ([(start - origin, end - origin) for start, end in _live_spans(levels, threshold)]
                     for levels, threshold in ((luma, BLACK_LUMA), (volume, SILENCE_DB)))
+    audio = _bridged(audio, pause_s)
     together = len(video) == len(audio) and all(
         abs(v[0] - a[0]) < MAX_SWITCH_SKEW_S and a[1] < v[1] + audio_delay_s + MAX_SWITCH_SKEW_S for v, a in zip(video, audio))
     shown, heard = (", ".join(f"{start:.2f}-{end:.2f}" for start, end in spans) for spans in (video, audio))
@@ -201,7 +239,7 @@ def baseline(rig: Rig, report: Report) -> None:
     report.check("RTMP: one unbroken session", len(recordings) == 1, f"{len(recordings)} recordings")
     for recording in recordings:
         check_codec(report, "RTMP", recording, rig.codecs["RTMP"])
-        check_continuous(report, "RTMP", recording, rig.output_interlaced)
+        check_continuous(report, "RTMP", recording, rig.output_interlaced, rig.is_rtmp_dts_recomputed)
         live = cut(recording, live_at + SETTLE_S, 7, f"rtmp_live.{rig.recording}")
         check_sync(report, "RTMP", live, rig.output_interlaced)
         check_channels(report, "RTMP mix", live, expected_mix())
@@ -234,6 +272,50 @@ def bad_network(rig: Rig, report: Report) -> None:
     report.check("input ends only when the sender does", len(sessions) <= 1, f"{len(sessions)} sessions")
     failures = [e for e in rig.events("destination_state") if e["status"]["state"] == "reconnecting"]
     report.check("no destination reconnected", not failures, f"{len(failures)} reconnections")
+
+
+def freeze_16ch(rig: Rig, report: Report) -> None:
+    rig.config.write_text(rig.config.read_text().replace("freeze: null, ", "").replace(", audio: silence", ""))
+    capture = on_air(rig)
+    rig.start_sender(60)
+    rig.wait_live()
+    time.sleep(9)
+    report.check("16 bus peaks", len(rig.status()["audio_peak_dbfs"]) == 16)
+    rig.signal("sender", signal.SIGKILL)
+    rig.wait_for(lambda: rig.status()["liveness"]["contingency_freeze_active"], 5, "freeze")
+    report.check("default loss holds picture", not rig.status()["liveness"]["contingency_slate_active"])
+    rig.start_sender(12)
+    rig.wait_for(lambda: not rig.status()["liveness"]["contingency_freeze_active"], 10, "live after freeze")
+    rig.wait_exit("sender", 20)
+    finish(report, rig)
+    check_transport(report, capture)
+    check_continuous(report, "SRT", capture, pairs=8)
+    duration = float(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(capture)], timeout=30))
+    for label, start in [("before", 3), ("after", duration - 7)]:
+        live = cut(capture, start, 6, f"{label}.ts")
+        check_channels(report, label, live, expected_tracks(8))
+        check_sync(report, label, live)
+
+
+def long_stall(rig: Rig, report: Report) -> None:
+    """The sender hangs and goes on in the same session: sound and picture must be together again at once."""
+    rig.config.write_text(rig.config.read_text().replace("freeze: null, ", "").replace(", audio: silence", ""))
+    capture = on_air(rig)
+    rig.start_sender(31)
+    rig.wait_live()
+    time.sleep(4)
+    rig.signal("sender", signal.SIGSTOP)
+    time.sleep(LONG_STALL_S)
+    rig.signal("sender", signal.SIGCONT)
+    time.sleep(8)
+    report.check("same session", rig.status()["liveness"]["ingest_sessions_total"] == 1)
+    finish(report, rig)
+    check_continuous(report, "SRT", capture)
+    duration = float(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(capture)], timeout=30))
+    # From about 2 s after the stall.
+    check_sync(report, "after the stall", cut(capture, duration - 6, 5.5, "after.ts"))
 
 
 def input_loss(rig: Rig, report: Report) -> None:
@@ -294,12 +376,14 @@ def destination_loss(rig: Rig, report: Report) -> None:
     check_continuous(report, "SRT", capture)
     recordings = rig.rtmp_recordings()
     report.check("RTMP: reconnected with a new session", len(recordings) >= 3, f"{len(recordings)} recordings")
-    check_continuous(report, "RTMP last session", recordings[-1])
+    check_continuous(report, "RTMP last session", recordings[-1], is_dts_recomputed=rig.is_rtmp_dts_recomputed)
 
 
 def operator_commands(rig: Rig, report: Report) -> None:
     """Drives every live command and checks its effect on the received signal."""
     capture = on_air(rig)
+    code, _ = rig.request("POST", "/v1/command", {"command": "stop"}, program="another")
+    report.check("wrong program rejected before stop", code == 409, code)
     code, _ = rig.request("GET", "/v1/status", token="wrong-token-wrong-token")
     report.check("API refuses a wrong token", code == 401, f"HTTP {code}")
     code, body = rig.request("POST", "/v1/command", {"command": "set_delays", "delays": {"video_ms": 99999, "audio_ms": 0}})
@@ -323,11 +407,11 @@ def operator_commands(rig: Rig, report: Report) -> None:
     time.sleep(5)
     finish(report, rig)
 
-    _, slate_at = live_spans(report, "SRT", capture, audio_delay_s=0.2)[0]
+    _, slate_at = live_spans(report, "SRT", capture, audio_delay_s=0.2, pause_s=0.25)[0]
     delayed = cut(capture, slate_at - 4.5, 4.2, "delayed.ts")
     check_sync(report, "SRT with 200 ms audio delay", delayed, added_ms=200)
     recording = rig.rtmp_recordings()[0]
-    recovered_at, _ = live_spans(report, "RTMP", recording, audio_delay_s=0.2)[-1]
+    recovered_at, _ = live_spans(report, "RTMP", recording, audio_delay_s=0.2, pause_s=0.25)[-1]
     muted = cut(recording, recovered_at + SETTLE_S, 3.5, "muted.ts")
     check_channels(report, "RTMP mix after muting channel 5", muted, expected_tracks(1))
 
@@ -404,6 +488,175 @@ def long_delay(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
+def start_under_delay(rig: Rig, report: Report) -> None:
+    """The delay is there from the start: a destination waits for its first picture for longer than a stall may last."""
+    rig.config.write_text(rig.config.read_text() + "delays: { video_ms: 7000, audio_ms: 0 }\n")
+    rig.start_rtmp_server()
+    rig.start_srt_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp", timeout=20)
+    time.sleep(3)
+    for name in ("srt", "rtmp"):
+        destination = rig.destination(name)
+        report.check(f"{name}: on air at the first attempt", destination["failures_total"] == 0, destination)
+    finish(report, rig)
+
+
+def stray_timestamp(rig: Rig, report: Report) -> None:
+    """One picture dated 10 s ahead must not take the place of all that come before it."""
+    capture = on_air(rig)
+    rig.start_sender(22, stray_picture_feed())
+    rig.wait_live()
+    rig.wait_exit("sender", 35)
+    finish(report, rig)
+    luma = _luma(capture)
+    spans = _live_spans(luma, BLACK_LUMA)
+    report.check("the picture stays on air", len(spans) == 1 and spans[0][1] - spans[0][0] > 15,
+                 ", ".join(f"{start - luma[0][0]:.2f}-{end - luma[0][0]:.2f}" for start, end in spans))
+
+
+def long_sound_delay(rig: Rig, report: Report) -> None:
+    """Only the sound is held back: the picture goes on, over silence, until the sound arrives."""
+    capture = on_air(rig)
+    rig.start_sender(34)
+    rig.wait_live()
+    time.sleep(4)
+    dropped = {name: rig.destination(name)["dropped_units_total"] for name in ("srt", "rtmp")}
+    for delay_ms in (3000, 8000):
+        rig.command("set_delays", delays={"video_ms": 0, "audio_ms": delay_ms})
+        sent = []
+        for _ in range(9):
+            sent.append({name: rig.destination(name)["bytes_sent_total"] for name in ("srt", "rtmp")})
+            time.sleep(1)
+        for name in ("srt", "rtmp"):
+            slowest = min(after[name] - before[name] for before, after in zip(sent, sent[1:]))
+            report.check(f"{name}: sending through a sound delay of {delay_ms} ms", slowest > 0, f"slowest second {slowest} bytes")
+    for name in ("srt", "rtmp"):
+        destination = rig.destination(name)
+        report.check(f"{name}: no reconnection and nothing dropped",
+                     destination["failures_total"] == 0 and destination["dropped_units_total"] == dropped[name], destination)
+    finish(report, rig)
+    check_continuous(report, "SRT across both changes", capture, rig.output_interlaced)
+    line = analyze_timeline(rig.rtmp_recordings()[0], "a:0")
+    report.check("RTMP: uninterrupted sound across both changes", line.max_gap_ms <= AAC_FRAME_MS + FLV_ROUNDING_MS,
+                 f"{line.max_gap_ms:.1f} ms")
+
+
+def output_buffer(rig: Rig, report: Report) -> None:
+    """The buffer goes on and off on air without pulling sound and picture apart."""
+    capture = on_air(rig)
+    too_short = {"command": "set_output_buffer", "output_buffer": {"enabled": True, "ms": 10}}
+    code, body = rig.request("POST", "/v1/command", too_short)
+    report.check("API refuses a buffer that is too short", code == 422, body)
+    # With no input every unit comes at the last moment, which is what the hold is made for. The
+    # shortest buffer leaves nothing to hide a hold that is too short.
+    rig.command("set_output_buffer", output_buffer={"enabled": True, "ms": 20})
+    time.sleep(7)  # The engine does not measure its first 5 s.
+    on_slate = rig.status()["output_buffer"]
+    report.check("on the slate: every unit left on time",
+                 on_slate["lowest_margin_ms"] is not None and on_slate["late_units_total"] == 0, on_slate)
+    rig.command("set_output_buffer", output_buffer={"enabled": False})
+    rig.start_sender(30)
+    rig.wait_live()
+    time.sleep(2)
+    before = rig.status()["output_buffer"]
+    report.check("off by default, but measured", not before["enabled"] and before["swing_ms"] > 0, before)
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(7)
+    held = rig.status()["output_buffer"]
+    report.check("on: every unit left on time", held["holding_ms"] > 0 and held["late_units_total"] == 0, held)
+    rig.command("set_output_buffer", output_buffer={"enabled": False})
+    time.sleep(7)
+    for name in ("srt", "rtmp"):
+        report.check(f"{name}: no reconnection", rig.destination(name)["failures_total"] == 0)
+    finish(report, rig)
+    live_at, live_end = live_spans(report, "SRT", capture, pause_s=0.4)[0]
+    windows = {"on": (live_at + 4, "held.ts"), "off again": (live_end - 4.5, "released.ts")}
+    for name, received in (("SRT", capture), ("RTMP", rig.rtmp_recordings()[0])):
+        for selector in ("v:0", "a:0"):
+            line = analyze_timeline(received, selector)
+            report.check(f"{name}: {selector} in order while the buffer goes on and off", line.non_monotonic_dts == 0,
+                         f"{line.non_monotonic_dts} regressions, longest gap {line.max_gap_ms:.0f} ms")
+    for label, (start, window) in windows.items():
+        live = cut(capture, start, 4, window)
+        check_continuous(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
+        check_sync(report, f"SRT with the buffer {label}", live, rig.output_interlaced)
+
+
+def freeze_sender(rig: Rig) -> None:
+    rig.signal("sender", signal.SIGSTOP)
+    time.sleep(STALL_S)
+    rig.signal("sender", signal.SIGCONT)
+
+
+def leave_alone(_rig: Rig) -> None:
+    """The recording itself holds back one track."""
+    time.sleep(STALL_S)
+
+
+def hang_encoder(rig: Rig) -> None:
+    targets = threads(rig.engine_process(), "encode0:src")
+    if not targets:
+        raise CheckFailed("no encoder thread found for stall test")
+    for thread in targets:
+        stall(thread, STALL_S)
+
+
+def stuck_encoder(rig: Rig, report: Report) -> None:
+    """An encoder that never returns must not keep the engine from ending, or no container would restart it."""
+    on_air(rig)
+    rig.start_sender(30)
+    rig.wait_live()
+    targets = threads(rig.engine_process(), "encode0:src")
+    if not targets:
+        raise CheckFailed("no encoder thread found for stall test")
+    with ThreadPoolExecutor(len(targets)) as pool:
+        stalls = [pool.submit(stall, thread, STUCK_S) for thread in targets]
+        started = time.monotonic()
+        code = rig.wait_exit("engine", STUCK_S + 10)
+        ended = time.monotonic() - started
+        for one in stalls:
+            one.result()
+    report.check("engine ends with an error", code != 0, f"code {code}")
+    report.check("engine ends while its encoder is still stuck", ended < MAX_STUCK_EXIT_S, f"{ended:.1f} s")
+    report.check("the log says why", any("stopped producing" in str(e.get("error")) for e in rig.events("release_stuck")))
+
+
+def pace_through(rig: Rig, disturb: Callable[[Rig], None]) -> float:
+    """Disturbs the signal five times; returns by how much the pace of the output changed, in ms."""
+    started_ms = time.monotonic() * 1000
+    for _ in range(5):
+        time.sleep(1)
+        disturb(rig)
+    time.sleep(1)
+    lateness = [arrived - pts for arrived, pts in rig.output_pictures() if arrived > started_ms]
+    return max(lateness) - min(lateness)
+
+
+def steady_pace(rig: Rig, report: Report, disturb: Callable[[Rig], None], signal_feed: Callable[[], Path] | None = None) -> None:
+    """Whatever hangs for a moment changes the pace of the output, unless the buffer is on."""
+    rig.start_rtmp_server()
+    rig.start_pace_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp")
+    rig.start_sender(30, signal_feed() if signal_feed else None)
+    rig.wait_live()
+    time.sleep(3)
+    exposed = pace_through(rig, disturb)
+    report.check("the disturbance shows without the buffer", exposed > MIN_DISTURBANCE_MS, f"{exposed:.0f} ms uneven")
+    rig.command("set_output_buffer", output_buffer={"enabled": True})
+    time.sleep(3)
+    held = pace_through(rig, disturb)
+    status = rig.status()
+    report.check("steady pace with the buffer", held < MAX_UNEVEN_PACE_MS, f"{held:.0f} ms uneven")
+    report.check("nothing left late", status["output_buffer"]["late_units_total"] == 0, status["output_buffer"])
+    dropped = status["liveness"]["ingest_frames_dropped_total"]
+    report.check("no frame missed its slot", dropped == 0, f"{dropped} frames")
+    finish(report, rig)
+
+
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
     rig.start_rtmp_server()
@@ -468,6 +721,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     bframes = 0 if encoder == "openh264" else 2
     available: dict[str, Scenario] = {
         "baseline_progressive": (baseline, {"bframes": bframes}),
+        "freeze_16ch": (freeze_16ch, {"channels": 16, "bframes": bframes}),
+        "long_stall": (long_stall, {}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "growing_input": (growing_input, {}),
         "clock_rollover": (baseline, {"has_rollover": True, "bframes": bframes}),
@@ -476,6 +731,14 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "operator_commands": (operator_commands, {}),
         "audio_mapping": (audio_mapping, {"keeps_state": True}),
         "long_delay": (long_delay, {}),
+        "long_sound_delay": (long_sound_delay, {}),
+        "start_under_delay": (start_under_delay, {}),
+        "stray_timestamp": (stray_timestamp, {}),
+        "output_buffer": (output_buffer, {"bframes": bframes}),
+        "uneven_sender": (functools.partial(steady_pace, disturb=freeze_sender), {}),
+        "uneven_track": (functools.partial(steady_pace, disturb=leave_alone, signal_feed=stalled_track_feed), {}),
+        "hanging_encoder": (functools.partial(steady_pace, disturb=hang_encoder), {}),
+        "stuck_encoder": (stuck_encoder, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),
@@ -483,11 +746,16 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
     available["baseline_deinterlaced"] = (baseline, {"interlaced": True, "deinterlace": True, "bframes": bframes})
     available["contribution_input"] = (
         baseline, {"interlaced": True, "deinterlace": True, "is_contribution": True, "bframes": bframes})
+    if bframes:
+        available["output_buffer_without_bframes"] = (output_buffer, {})
     if encoder == "nvenc":
         available["av1_and_h265"] = (baseline, {"srt_codec": "h265", "rtmp_codec": "av1", "bframes": bframes})
         available["av1_destination_loss"] = (destination_loss, {"rtmp_codec": "av1"})
+        available["h265_over_rtmp"] = (baseline, {"rtmp_codec": "h265", "bframes": bframes})
+        available["h265_destination_loss"] = (destination_loss, {"rtmp_codec": "h265", "bframes": bframes})
     if encoder == "x264":
         available["baseline_interlaced"] = (baseline, {"interlaced": True})
+        available["output_buffer_interlaced"] = (output_buffer, {"interlaced": True, "bframes": bframes})
     return available
 
 
@@ -508,8 +776,11 @@ def main() -> int:
     parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="x264")
     parser.add_argument("--jobs", type=int, default=1, help="scenarios at once; each needs about 3 CPU cores")
     parser.add_argument("scenario", nargs="*")
+    parser.add_argument("--skip-thread-stall", action="store_true")
     args = parser.parse_args()
     available = scenarios(args.encoder)
+    if args.skip_thread_stall:
+        del available["hanging_encoder"], available["stuck_encoder"]
     selected = args.scenario or list(available)
     unknown = set(selected) - set(available)
     if unknown:

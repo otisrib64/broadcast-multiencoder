@@ -6,7 +6,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use bme_core::{
     AudioGainMatrix, AudioMappingStatus, AudioMappingUpdate, DelayConfig, DestinationAction,
-    EngineCommand,
+    EngineCommand, OutputBufferConfig,
 };
 use bme_service::{protect, ApiToken};
 use serde_json::json;
@@ -68,6 +68,15 @@ async fn patch_delays(
     store.execute(&id, command).await.map(Json)
 }
 
+async fn patch_output_buffer(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    Json(output_buffer): Json<OutputBufferConfig>,
+) -> ProgramResult {
+    let command = EngineCommand::SetOutputBuffer { output_buffer };
+    store.execute(&id, command).await.map(Json)
+}
+
 async fn patch_audio_matrix(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -116,24 +125,43 @@ async fn prometheus_metrics(State(store): State<ControlStore>) -> impl IntoRespo
 }
 
 async fn ws_events(ws: WebSocketUpgrade, State(store): State<ControlStore>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| stream_events(socket, store))
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+    let Ok(permit) = SLOTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    ws.max_message_size(65536)
+        .max_frame_size(65536)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            stream_events(socket, store).await;
+        })
+        .into_response()
 }
 
-async fn send_snapshot(socket: &mut WebSocket, store: &ControlStore) -> Result<(), axum::Error> {
+async fn send_snapshot(socket: &mut WebSocket, store: &ControlStore) -> bool {
     let payload = json!({ "event": "snapshot", "programs": store.list_programs() });
-    socket.send(Message::Text(payload.to_string().into())).await
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.send(Message::Text(payload.to_string().into()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
-/// Sends the full state on connect and after every change.
+/// Coalesce telemetry updates from independent program pollers.
 async fn stream_events(mut socket: WebSocket, store: ControlStore) {
     let mut changes = store.subscribe();
-    if send_snapshot(&mut socket, &store).await.is_err() {
+    if !send_snapshot(&mut socket, &store).await {
         return;
     }
     loop {
         tokio::select! {
             changed = changes.changed() => {
-                if changed.is_err() || send_snapshot(&mut socket, &store).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                changes.borrow_and_update();
+                if changed.is_err() || !send_snapshot(&mut socket, &store).await {
                     return;
                 }
             }
@@ -156,6 +184,10 @@ pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
         .route("/api/v1/programs/{id}/stop", post(stop_program))
         .route("/api/v1/programs/{id}/contingency", post(set_contingency))
         .route("/api/v1/programs/{id}/delays", patch(patch_delays))
+        .route(
+            "/api/v1/programs/{id}/output-buffer",
+            patch(patch_output_buffer),
+        )
         .route(
             "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
             post(destination_action),

@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
-use crate::delay::{validate_delays, DelayConfig};
+use crate::delay::{validate_delays, DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 use crate::media::{FrameRate, Resolution, VideoFormat};
 
@@ -18,6 +18,8 @@ const MIN_CONFIRM_MS: u64 = 100;
 const MAX_CONFIRM_MS: u64 = 60_000;
 const MAX_GOP_FRAMES: u32 = 600;
 const MAX_INPUT_LATENCY_MS: u32 = 10_000;
+/// Decoding 1080i takes up to 66 ms; decoded frames beyond a second would not fit the queue.
+const INPUT_RESERVE_MS: std::ops::RangeInclusive<u32> = 100..=1_000;
 const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +32,8 @@ pub struct ProgramConfig {
     pub channels: BTreeMap<u16, String>,
     #[serde(default)]
     pub delays: DelayConfig,
+    #[serde(default)]
+    pub output_buffer: OutputBufferConfig,
     pub contingency: ContingencyConfig,
     pub video_profiles: BTreeMap<String, VideoProfile>,
     pub destinations: Vec<DestinationConfig>,
@@ -56,6 +60,8 @@ pub enum InputType {
 pub struct InputConfig {
     #[serde(rename = "type")]
     pub input_type: InputType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_number: Option<u16>,
     #[serde(default)]
     pub mode: SrtMode,
     /// UDP port for `mode: listener`.
@@ -69,6 +75,10 @@ pub struct InputConfig {
     pub passphrase_env: Option<String>,
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
+    /// How late a frame may arrive and still go on air. It adds latency only while something is
+    /// missing, or with the output buffer on.
+    #[serde(default = "default_reserve_ms")]
+    pub reserve_ms: u32,
     pub video: InputVideoConfig,
     #[serde(default)]
     pub audio_map: Vec<AudioMapEntry>,
@@ -83,7 +93,11 @@ pub enum SrtMode {
 }
 
 fn default_latency_ms() -> u32 {
-    200
+    crate::srt_uri::DEFAULT_SRT_LATENCY_MS
+}
+
+fn default_reserve_ms() -> u32 {
+    150
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,19 +169,45 @@ pub enum RecoveryMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyConfig {
+    #[serde(default = "default_freeze")]
+    pub freeze: Option<FreezeConfig>,
     /// PNG shown while the input is lost; black when absent.
     #[serde(default)]
     pub slate: Option<String>,
     pub failover_confirm_ms: u64,
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
+    #[serde(default)]
     pub audio: ContingencyAudio,
+}
+
+fn default_freeze() -> Option<FreezeConfig> {
+    Some(FreezeConfig::default())
+}
+
+pub const FREEZE_HISTORY: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FreezeConfig {
+    pub frame: usize,
+    pub recovery_frames: usize,
+}
+
+impl Default for FreezeConfig {
+    fn default() -> Self {
+        Self {
+            frame: 1,
+            recovery_frames: 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContingencyAudio {
     #[default]
+    Preserve,
     Silence,
 }
 
@@ -405,8 +445,10 @@ fn discrete_pair(index: u16) -> AudioTrackMix {
 impl ProgramConfig {
     /// Parses and validates a program YAML string at the boundary (parse, don't validate).
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
-        let cfg: Self =
-            serde_yaml_ng::from_str(raw).map_err(|e| CoreError::YamlParse(e.to_string()))?;
+        // JSON object keys are strings, including numeric channel IDs.
+        let cfg: Self = serde_json::from_str(raw)
+            .or_else(|_| serde_yaml_ng::from_str(raw))
+            .map_err(|e| CoreError::YamlParse(e.to_string()))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -470,6 +512,18 @@ impl ProgramConfig {
     }
 
     fn validate(&self) -> Result<(), CoreError> {
+        for id in std::iter::once(&self.program.id).chain(self.destinations.iter().map(|d| &d.id)) {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return Err(CoreError::invalid_field(
+                    "id",
+                    "expected letters, digits, hyphens or underscores",
+                ));
+            }
+        }
         if self.config_version != SUPPORTED_CONFIG_VERSION {
             return Err(CoreError::UnsupportedConfigVersion(self.config_version));
         }
@@ -480,6 +534,7 @@ impl ProgramConfig {
             });
         }
         validate_delays(self.delays)?;
+        self.output_buffer.validate()?;
         self.validate_input()?;
         self.validate_contingency()?;
         for &ch in self.channels.keys() {
@@ -494,6 +549,29 @@ impl ProgramConfig {
 
     fn validate_input(&self) -> Result<(), CoreError> {
         let input = &self.input;
+        if input.input_type == InputType::Decklink {
+            if input.device_number.is_none() {
+                return Err(CoreError::invalid_field(
+                    "input.device_number",
+                    "required for DeckLink",
+                ));
+            }
+            if input
+                .audio_map
+                .iter()
+                .any(|entry| entry.track != 0 || entry.channel >= 16)
+            {
+                return Err(CoreError::invalid_field(
+                    "input.audio_map",
+                    "DeckLink uses track 0 and channels 0..=15",
+                ));
+            }
+        } else if input.device_number.is_some() {
+            return Err(CoreError::invalid_field(
+                "input.device_number",
+                "requires DeckLink",
+            ));
+        }
         let env_refs = [
             ("input.port_env", &input.port_env),
             ("input.url_env", &input.url_env),
@@ -520,6 +598,12 @@ impl ProgramConfig {
                 format!("must be in 0..={MAX_INPUT_LATENCY_MS}"),
             ));
         }
+        if !INPUT_RESERVE_MS.contains(&input.reserve_ms) {
+            return Err(CoreError::invalid_field(
+                "input.reserve_ms",
+                format!("must be in {INPUT_RESERVE_MS:?}"),
+            ));
+        }
         let mut routed = HashSet::with_capacity(input.audio_map.len());
         for entry in &input.audio_map {
             validate_channel(entry.to)?;
@@ -541,6 +625,19 @@ impl ProgramConfig {
 
     fn validate_contingency(&self) -> Result<(), CoreError> {
         let contingency = &self.contingency;
+        if let Some(freeze) = contingency.freeze {
+            for (field, value) in [
+                ("contingency.freeze.frame", freeze.frame),
+                ("contingency.freeze.recovery_frames", freeze.recovery_frames),
+            ] {
+                if !(1..=FREEZE_HISTORY).contains(&value) {
+                    return Err(CoreError::invalid_field(
+                        field,
+                        format!("must be in 1..={FREEZE_HISTORY}"),
+                    ));
+                }
+            }
+        }
         let confirmations = [
             (
                 "contingency.failover_confirm_ms",
@@ -711,6 +808,12 @@ impl ProgramConfig {
 
     fn validate_destination_audio(&self, dest: &DestinationConfig) -> Result<(), CoreError> {
         let field = format!("destinations.{}.tracks", dest.id);
+        if dest.audio_format.is_some() && !dest.tracks.is_empty() {
+            return Err(CoreError::invalid_field(
+                field,
+                "choose either tracks or audio_format",
+            ));
+        }
         let tracks = self.destination_tracks(dest);
         if dest.protocol != DestinationProtocol::Srt && tracks.len() > 1 {
             return Err(CoreError::invalid_field(
@@ -749,6 +852,60 @@ mod tests {
         include_str!("../../../config/examples/program-4x-8ch-cbr.yaml");
 
     #[test]
+    fn validates_decklink_embedded_audio_positions() {
+        let mut cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        cfg.input.input_type = InputType::Decklink;
+        cfg.input.audio_map = vec![AudioMapEntry {
+            track: 0,
+            channel: 15,
+            to: 1,
+        }];
+        assert!(cfg.validate_input().is_err());
+        cfg.input.device_number = Some(0);
+        assert!(cfg.validate_input().is_ok());
+        cfg.input.audio_map[0].channel = 16;
+        assert!(cfg.validate_input().is_err());
+        cfg.input.audio_map[0].channel = 0;
+        cfg.input.audio_map[0].track = 1;
+        assert!(cfg.validate_input().is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_audio_and_invalid_ids() {
+        let mut cfg = ProgramConfig::from_yaml_str(BASELINE_8CH_YAML).unwrap();
+        cfg.destinations[1].tracks = cfg.destination_tracks(&cfg.destinations[1]);
+        assert!(cfg.validate().is_err());
+        cfg.destinations[1].tracks.clear();
+        cfg.destinations[0].id = "a/b".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validates_freeze_json_and_defaults() {
+        let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        assert_eq!(cfg.contingency.freeze, default_freeze());
+        let mut json = serde_json::to_value(cfg).unwrap();
+        json["contingency"]["freeze"] = serde_json::json!({});
+        let parsed = ProgramConfig::from_yaml_str(&json.to_string()).unwrap();
+        assert_eq!(
+            parsed.contingency.freeze,
+            Some(FreezeConfig {
+                frame: 1,
+                recovery_frames: 5
+            })
+        );
+        for field in ["frame", "recovery_frames"] {
+            for value in [0, 1, 10, 11] {
+                json["contingency"]["freeze"] = serde_json::json!({(field): value});
+                assert_eq!(
+                    ProgramConfig::from_yaml_str(&json.to_string()).is_ok(),
+                    (1..=10).contains(&value)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn parses_repository_program_example_yaml() {
         let cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML)
             .expect("repository program-example.yaml must stay valid");
@@ -760,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_8ch_cbr_baseline_with_delays_and_transport_bitrate() {
+    fn parses_8ch_cbr_baseline_with_delays_and_no_transport_bitrate() {
         let cfg = ProgramConfig::from_yaml_str(BASELINE_8CH_YAML)
             .expect("8ch CBR baseline YAML must parse cleanly");
         assert_eq!(cfg.declared_channel_count(), 8);
@@ -777,7 +934,7 @@ mod tests {
             .iter()
             .find(|d| d.id == "srt-8ch-cbr")
             .unwrap();
-        assert_eq!(srt.transport_bitrate_kbps, Some(8000));
+        assert_eq!(srt.transport_bitrate_kbps, None);
         assert_eq!(cfg.destination_audio_bitrate_kbps(srt), 768);
     }
 
@@ -823,11 +980,16 @@ mod tests {
 
     #[test]
     fn rejects_undersized_srt_transport_bitrate() {
-        let yaml = BASELINE_8CH_YAML.replace(
-            "transport_bitrate_kbps: 8000",
-            "transport_bitrate_kbps: 6200",
-        );
-        let err = ProgramConfig::from_yaml_str(&yaml)
+        let with_transport_bitrate = |kbps: u32| {
+            let yaml = BASELINE_8CH_YAML.replace(
+                "audio_format: aac-4x2",
+                &format!("transport_bitrate_kbps: {kbps}\n    audio_format: aac-4x2"),
+            );
+            ProgramConfig::from_yaml_str(&yaml)
+        };
+        let accepted = with_transport_bitrate(8000).expect("8000 kbps must parse");
+        assert_eq!(accepted.destinations[1].transport_bitrate_kbps, Some(8000));
+        let err = with_transport_bitrate(6200)
             .expect_err("transport bitrate below video+audio+overhead must fail");
         assert!(matches!(err, CoreError::TransportBitrateTooLow { .. }));
     }
@@ -887,8 +1049,8 @@ mod tests {
         let cases = [
             (
                 "typo in a field",
-                "transport_bitrate_kbps:",
-                "transport_bitrate_kpbs:",
+                "audio_format: aac-4x2",
+                "audio_fromat: aac-4x2",
             ),
             ("unparseable fps", "fps: 60000/1001", "fps: fast"),
             (
@@ -930,7 +1092,7 @@ mod tests {
             ),
             (
                 "SRT window beyond what the socket accepts",
-                "latency_ms: 200",
+                "latency_ms: 300",
                 "latency_ms: 4294967295",
             ),
             (

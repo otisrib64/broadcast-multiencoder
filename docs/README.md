@@ -2,6 +2,7 @@
 
 | I want to | Read |
 |---|---|
+| Review integration findings and release blockers | [Integration audit](integration-audit.md) |
 | Try it on my computer | [Quick start](../README.md#quick-start) |
 | Write a program file | [Configuration](configuration.md) |
 | Connect OBS, vMix, YouTube, or a receiver | [Connecting your equipment](connecting.md) |
@@ -10,6 +11,9 @@
 | Know what viewers see when the input fails | [Contingency](contingency.md) |
 | Tune SRT and RTMP outputs | [Outputs](outputs-srt-rtmp.md) |
 | Choose and prepare a server | [Hardware](hardware.md) |
+| Plan four or eight SDI programs | [DeckLink qualification](hardware.md#decklink-qualification) |
+| Estimate encoder and network load | [Capacity model](architecture.md#capacity-model) |
+| Qualify video formats and codecs | [Video plan](video-roadmap.md) |
 | Understand the code | [Architecture](architecture.md) |
 | See the numbers behind the claims | [Measurements](measurements.md) |
 | Know what is missing | [Roadmap and limitations](roadmap.md) |

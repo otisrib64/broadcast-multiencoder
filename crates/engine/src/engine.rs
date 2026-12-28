@@ -1,8 +1,9 @@
 //! Wires ingest, program, fan-out, and destinations into one supervised program.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -10,18 +11,21 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use bme_core::{
     validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
-    EngineCommand, EngineStatus, LivenessMetrics, ProgramConfig, VideoProfile, DEFAULT_RAMP_MS,
+    EngineCommand, EngineStatus, FrameRate, LivenessMetrics, ProgramConfig, SyncLevel,
+    VideoProfile, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_RAMP_MS,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
 
+use crate::av_sync::SyncAlarm;
 use crate::clock::ProgramClock;
-use crate::contingency::{Contingency, OnAir};
+use crate::contingency::OnAir;
 use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
 use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
 use crate::ingest::{Ingest, IngestMonitor};
 use crate::mapping_store::MappingStore;
+use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
 
@@ -29,24 +33,54 @@ const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// The encoder is clock-driven: silence this long means it is wedged.
 const ENCODER_STALL_MS: u64 = 5_000;
 const ENCODER_START_GRACE_MS: u64 = 15_000;
+/// Encoded units waiting for the fan-out: about 10 s of four outputs with 16 channels each.
+const DISTRIBUTION_UNITS: usize = 16_384;
+
+fn stalled(now: u64, last: i64) -> bool {
+    u64::try_from(last).map_or(now > ENCODER_START_GRACE_MS, |at| {
+        now.saturating_sub(at) > ENCODER_STALL_MS
+    })
+}
 
 pub struct Engine {
     program_id: String,
     clock: ProgramClock,
     program: Arc<ProgramPipeline>,
-    contingency: Mutex<Contingency>,
-    is_on_slate: AtomicBool,
+    on_air: Mutex<OnAir>,
+    sync_alarm: Mutex<SyncAlarm>,
     delays: Mutex<DelayConfig>,
+    output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
-    fanout: Mutex<Sender<FanoutInput>>,
+    fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
     destinations: Vec<DestinationHandle>,
-    last_video_ms: Arc<AtomicI64>,
+    progress: Arc<HashMap<StreamKey, AtomicI64>>,
+    fanout_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    overflow: Arc<AtomicBool>,
     slate_switches: AtomicU64,
     shutdown: Arc<AtomicBool>,
+}
+
+fn frame_ns(rate: FrameRate) -> i64 {
+    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
+}
+
+/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
+fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
+    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
+    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
+    let video_ms = |profile: &&VideoProfile| {
+        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
+        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
+        // One to compose, and those that videorate waits for before it lets a frame go.
+        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
+        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
+        held_ns.div_euclid(1_000_000) as u32 + 1
+    };
+    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
 }
 
 /// Profiles actually referenced by a destination, in stable order.
@@ -74,7 +108,16 @@ impl Engine {
         let (mapping_store, audio_mapping) =
             MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
 
-        let (sender, receiver) = channel();
+        let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let failed = overflow.clone();
+        let progress = Arc::new(
+            (0..profiles.len())
+                .map(StreamKey::Video)
+                .chain((0..tracks.len()).map(StreamKey::Audio))
+                .map(|key| (key, AtomicI64::new(-1)))
+                .collect::<HashMap<_, _>>(),
+        );
         let unit_sender = sender.clone();
         let raw_profiles: Vec<&VideoProfile> = profiles.iter().map(|(_, p)| *p).collect();
         let program = Arc::new(ProgramPipeline::build(
@@ -84,8 +127,9 @@ impl Engine {
             &audio_mapping,
             clock.clone(),
             Arc::new(move |unit| {
-                // The fan-out only disappears at shutdown.
-                let _ = unit_sender.send(FanoutInput::Unit(unit));
+                if unit_sender.try_send(FanoutInput::Unit(unit)).is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
             }),
         )?);
 
@@ -93,23 +137,31 @@ impl Engine {
             .into_iter()
             .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
             .collect::<Result<Vec<_>>>()?;
-        let last_video_ms = Arc::new(AtomicI64::new(-1));
+        let output_meter = Arc::new(OutputMeter::new(cfg.output_buffer));
+        let shutdown = Arc::new(AtomicBool::new(false));
         let fanout = Fanout {
+            shutdown: shutdown.clone(),
             clock: clock.clone(),
             delays: cfg.delays,
+            buffer: cfg.output_buffer,
+            readiness_ms: readiness_ms(
+                cfg.input.reserve_ms,
+                cfg.program_frame_rate(),
+                &raw_profiles,
+            ),
+            meter: output_meter.clone(),
             consumers: destinations
                 .iter()
                 .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
                 .collect(),
             request_keyframe: keyframe_requester(&program),
-            last_video_ms: last_video_ms.clone(),
+            progress: progress.clone(),
         };
-        thread::Builder::new()
+        let fanout_thread = thread::Builder::new()
             .name("fanout".into())
             .spawn(move || fanout.run(receiver))?;
 
         program.play()?;
-        let shutdown = Arc::new(AtomicBool::new(false));
         let monitor = Arc::new(IngestMonitor::new(clock.clone()));
         let ingest_thread = Ingest::new(
             cfg,
@@ -124,16 +176,19 @@ impl Engine {
             program_id: cfg.program.id.clone(),
             clock,
             program,
-            contingency: Mutex::new(Contingency::new(&cfg.contingency)),
-            is_on_slate: AtomicBool::new(true),
+            on_air: Mutex::new(OnAir::Slate),
+            sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
             delays: Mutex::new(cfg.delays),
+            output_meter,
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
             fanout: Mutex::new(sender),
             ingest: monitor,
             ingest_thread,
             destinations,
-            last_video_ms,
+            progress,
+            overflow,
+            fanout_thread: Mutex::new(Some(fanout_thread)),
             slate_switches: AtomicU64::new(0),
             shutdown,
         });
@@ -147,22 +202,26 @@ impl Engine {
                 bail!("program pipeline: {error}");
             }
             self.update_contingency();
+            self.update_sync_alarm();
             self.check_encoder_progress()?;
         }
         Ok(())
     }
 
     fn update_contingency(&self) {
-        let last_frame = self.ingest.last_frame_ms();
-        let on_air = lock(&self.contingency).tick(self.clock.now_ms(), last_frame);
-        let on_slate = on_air == OnAir::Slate;
-        if self.is_on_slate.swap(on_slate, Ordering::Relaxed) == on_slate {
+        let mut previous = lock(&self.on_air);
+        let on_air = self.program.feed.update_contingency(*previous);
+        if *previous == on_air {
             return;
         }
+        *previous = on_air;
         self.program.set_on_air(on_air);
         let switches = self.slate_switches.fetch_add(1, Ordering::Relaxed) + 1;
-        let level = if on_slate { Level::Warn } else { Level::Info };
-        let on_air = if on_slate { "slate" } else { "live" };
+        let (level, on_air) = match on_air {
+            OnAir::Live => (Level::Info, "live"),
+            OnAir::Slate => (Level::Warn, "slate"),
+            OnAir::Freeze => (Level::Warn, "freeze"),
+        };
         log_event(
             level,
             "contingency",
@@ -170,30 +229,62 @@ impl Engine {
         );
     }
 
+    fn update_sync_alarm(&self) {
+        // Nothing to measure while nobody sees the input.
+        if *lock(&self.on_air) != OnAir::Live {
+            return;
+        }
+        let meter = &self.program.feed.sync;
+        let Some(level) = lock(&self.sync_alarm).tick(self.clock.now_ms(), meter) else {
+            return;
+        };
+        let severity = if level == SyncLevel::Steady {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        log_event(severity, "input_sync", json!(meter.status(level)));
+    }
+
     fn encoded_age_ms(&self) -> Option<u64> {
-        let last = u64::try_from(self.last_video_ms.load(Ordering::Relaxed)).ok()?;
+        let last = u64::try_from(
+            self.progress
+                .iter()
+                .filter(|(key, _)| matches!(key, StreamKey::Video(_)))
+                .map(|(_, at)| at.load(Ordering::Relaxed))
+                .min()?,
+        )
+        .ok()?;
         Some(self.clock.now_ms().saturating_sub(last))
     }
 
     fn check_encoder_progress(&self) -> Result<()> {
-        let is_wedged = match self.encoded_age_ms() {
-            Some(age) => age > ENCODER_STALL_MS,
-            None => self.clock.now_ms() > ENCODER_START_GRACE_MS,
-        };
-        if is_wedged {
-            bail!("video encoder produced nothing for {ENCODER_STALL_MS} ms");
+        if self.overflow.load(Ordering::Relaxed) {
+            bail!("encoded distribution queue exhausted or closed");
+        }
+        let now = self.clock.now_ms();
+        for (key, at) in self.progress.iter() {
+            if stalled(now, at.load(Ordering::Relaxed)) {
+                bail!("encoder {key:?} stopped producing packets");
+            }
         }
         Ok(())
     }
 
+    pub fn program_id(&self) -> &str {
+        &self.program_id
+    }
+
     pub fn status(&self) -> EngineStatus {
         let now = self.clock.now_ms();
+        let air = *lock(&self.on_air);
         let (open_fds, rss_bytes) = process_usage();
         EngineStatus {
             program_id: self.program_id.clone(),
             uptime_ms: now,
             delays: *lock(&self.delays),
-            contingency_mode: lock(&self.contingency).mode(),
+            output_buffer: self.output_meter.status(),
+            contingency_mode: self.program.feed.contingency_mode(),
             ingest_health: self.ingest.health(),
             liveness: LivenessMetrics {
                 input_last_frame_age_ms: self
@@ -201,14 +292,23 @@ impl Engine {
                     .last_frame_ms()
                     .map(|at| now.saturating_sub(at)),
                 encoded_last_packet_age_ms: self.encoded_age_ms(),
-                contingency_slate_active: self.is_on_slate.load(Ordering::Relaxed),
+                contingency_slate_active: air == OnAir::Slate,
+                contingency_freeze_active: air == OnAir::Freeze,
                 ingest_sessions_total: self.ingest.sessions(),
                 ingest_frames_dropped_total: self.program.feed.dropped_frames(),
+                ingest_audio_late_total: self.program.feed.late_audio_blocks(),
+                audio_encoder_drops_total: self.program.dropped_audio(),
                 audio_clipped_samples_total: self.program.clipped_samples(),
                 process_open_fds: open_fds,
                 process_rss_bytes: rss_bytes,
             },
+            input_sync: self
+                .program
+                .feed
+                .sync
+                .status(lock(&self.sync_alarm).level()),
             destinations: self.destinations.iter().map(|d| d.inlet.status()).collect(),
+            audio_peak_dbfs: self.program.audio_peak_dbfs(),
             audio_mapping: AudioMappingStatus {
                 storage: self.mapping_store.storage(),
                 destinations: lock(&self.audio_mapping).destinations().to_vec(),
@@ -222,11 +322,26 @@ impl Engine {
         match command {
             EngineCommand::Start => self.command_all(DestinationAction::Start),
             EngineCommand::Stop => self.command_all(DestinationAction::Stop),
-            EngineCommand::SetContingency { mode } => lock(&self.contingency).set_mode(mode),
+            EngineCommand::SetContingency { mode } => self.program.feed.set_contingency_mode(mode),
             EngineCommand::SetDelays { delays } => {
                 validate_delays(delays)?;
+                let fanout = lock(&self.fanout);
+                fanout
+                    .try_send(FanoutInput::SetDelays(delays))
+                    .map_err(|_| CoreError::invalid_field("delays", "distribution unavailable"))?;
                 *lock(&self.delays) = delays;
-                let _ = lock(&self.fanout).send(FanoutInput::SetDelays(delays));
+            }
+            EngineCommand::SetOutputBuffer { output_buffer } => {
+                output_buffer.validate()?;
+                let fanout = lock(&self.fanout);
+                // Shown here and not in the fan-out, so that the answer already has it, and under
+                // the lock, so that two commands at once end with the same setting on both sides.
+                fanout
+                    .try_send(FanoutInput::SetOutputBuffer(output_buffer))
+                    .map_err(|_| {
+                        CoreError::invalid_field("output_buffer", "distribution unavailable")
+                    })?;
+                self.output_meter.show(output_buffer);
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
@@ -275,8 +390,13 @@ impl Engine {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }
         let saver = self.mapping_store.close();
-        let has_finished =
-            || self.has_finished() && saver.as_ref().is_none_or(|thread| thread.is_finished());
+        let worker = lock(&self.fanout_thread).take();
+        let _ = lock(&self.fanout).try_send(FanoutInput::Shutdown);
+        let has_finished = || {
+            self.has_finished()
+                && worker.as_ref().is_none_or(|t| t.is_finished())
+                && saver.as_ref().is_none_or(|thread| thread.is_finished())
+        };
         let deadline = std::time::Instant::now() + grace;
         // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
         while !has_finished() && std::time::Instant::now() < deadline {
@@ -289,6 +409,11 @@ impl Engine {
                 "shutdown_incomplete",
                 json!({ "grace_ms": grace_ms }),
             );
+        }
+        if let Some(worker) = worker.filter(|w| w.is_finished()) {
+            if worker.join().is_err() {
+                log_event(Level::Error, "fanout_panic", json!({}));
+            }
         }
         self.program.stop();
     }
@@ -353,4 +478,35 @@ fn process_usage() -> (u64, u64) {
         .and_then(|raw| raw.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or(0);
     (fds, rss_pages * PAGE_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_startup_and_running_deadlines_independently() {
+        assert!(!stalled(10000, -1));
+        assert!(stalled(16000, -1));
+        assert!(stalled(10000, 1000));
+        assert!(!stalled(10000, 9000));
+    }
+
+    #[test]
+    fn waits_for_reordered_frames_and_for_the_sound() {
+        let yaml = include_str!("../../../config/examples/program-example.yaml");
+        let cfg = ProgramConfig::from_yaml_str(yaml).expect("valid example");
+        let mut profile = cfg.video_profiles.values().next().expect("profile").clone();
+        let cases = [
+            (FrameRate::new(60_000, 1001), 0, 0, 215),
+            (FrameRate::new(25, 1), 0, 0, 215),
+            (FrameRate::new(60_000, 1001), 2, 0, 251),
+            (FrameRate::new(25, 1), 2, 10, 761),
+        ];
+        for (fps, bframes, lookahead, expected) in cases {
+            (profile.fps, profile.bframes, profile.lookahead) = (fps, bframes, lookahead);
+            let actual = readiness_ms(150, FrameRate::new(60_000, 1001), &[&profile]);
+            assert_eq!(actual, expected, "{fps:?} {bframes}");
+        }
+    }
 }

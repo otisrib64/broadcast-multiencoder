@@ -43,17 +43,9 @@ That is what we are building, open to everyone, and it needs the community to ge
 
 ## Where we want to get
 
-Big goals, on purpose. None of the right column exists yet, and none has a date.
+The priority is to qualify **four or eight independent SDI programs**, each with 16 audio channels. With eight programs and one video profile per program, the target is eight video encodes feeding 16, 24 or 32 destinations. CPU demand depends on the AAC tracks per destination.
 
-| | Today | The dream |
-|---|---|---|
-| **Video inputs** | One SRT input per program, 8 programs tested on one server | 8 to 16 inputs per server, mixing SDI, SRT, NDI, OMT, and ST 2110 |
-| **Audio** | Up to 64 channels per program in the engine, 8 in the long tests | 16 channels per program, proven for days on real SDI |
-| **Processing** | One GPU | Several GPUs, with programs spread among them and moved when one fails |
-| **Outputs** | SRT and RTMP | Also NDI, OMT, and ST 2110 |
-| **Network** | Whatever the system provides | Several network cards: separate media and control, and two paths for the same stream |
-| **Operation** | HTTP API and metrics | One organized dashboard with preview, audio meters, and alarms for every program |
-| **Picture** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2, and native 1080i |
+The 27-hour test used four SRT programs with eight channels each. DeckLink capture is experimental. The [16-channel pilot](docs/measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) showed losses at 1080p59.94. [Universal video conversion](docs/video-roadmap.md) guides the long-term architecture.
 
 What comes first is in the [roadmap](docs/roadmap.md).
 
@@ -87,7 +79,7 @@ The slate appears about a second later and the players never disconnect. To clea
 flowchart LR
   CAM[SRT sender] --> IN
   subgraph engine [One container per program]
-    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live or slate, never stops]
+    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live, freeze or slate, never stops]
     PGM --> ENC[One video encode<br/>one audio mix per destination]
     ENC --> A[RTMP pipeline]
     ENC --> B[RTMP pipeline]
@@ -101,7 +93,7 @@ flowchart LR
 
 | When this happens | Viewers get |
 |---|---|
-| The sender dies or freezes | The slate after a time you choose, then live again once the input is steady |
+| The sender dies or freezes | Hold the latest picture by default. The demo explicitly selects a slate and silence |
 | One destination goes down | Nothing changes on the others. That one reconnects by itself, starting on a keyframe |
 | A destination is too slow | It skips to the next keyframe instead of showing a broken picture |
 | The sender's clock drifts | The audio is resampled and the picture slips one frame at a time |
@@ -116,7 +108,7 @@ flowchart LR
   <img src="docs/images/audio-matrix-light.svg" alt="Eight program channels feeding three destinations, each with its own mix">
 </picture>
 
-Every destination gets the same video. The audio can be mixed to stereo or kept in separate channels. Channels are discrete: numbered and named, never treated as surround. Gains change on air without a click. [Audio matrix](docs/audio-matrix.md)
+Destinations using the same profile share encoded video. The audio can be mixed to stereo or kept in separate channels. Channels are discrete: numbered and named, never treated as surround. Gains change on air without a click. [Audio matrix](docs/audio-matrix.md)
 
 ## Tested by breaking it
 
@@ -144,7 +136,7 @@ CI repeats the failure tests on every change, against the production image itsel
 | Scenes, overlays, screen capture | **Yes** | No: it comes after your switcher or OBS |
 | Runs without a screen, one container per program | Needs a graphics session | **Yes** |
 | Audio | 6 mixes, up to 7.1 | **Up to 64 discrete channels, one mix per destination** |
-| Input | Almost anything | SRT only. SDI is [planned](docs/roadmap.md) |
+| Input | Almost anything | SRT and [experimental SDI](docs/hardware.md#decklink-qualification) |
 | Control | Its own window, WebSocket | HTTP, WebSocket, Prometheus. No screen yet |
 | Maturity | **Years on air** | Pre-release |
 

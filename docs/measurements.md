@@ -4,6 +4,20 @@ December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Unless 
 
 **Not measured:** a real SRT receiver, any other GPU, and DeckLink.
 
+## 16-channel SRT pilot on CPU, 26 December 2026
+
+Linux arm64 VM, x264, one program, eight stereo AAC tracks, software sender and receiver. These measurements are separate from the 4070 Ti runs.
+
+| Check | Live generation, 1080p59.94 | Recorded source replay, 720p59.94 |
+|---|---|---|
+| Duration and load | 301 s, synthetic source, encoder and receiver on the same VM, other build activity | Short 22 s capture, isolated replay |
+| Sender replacement to live | 4.15 s | 3.94 s |
+| Audio integrity | All three sampled content checks failed, including missing tones and A/V offsets in the hundreds of ms | All 16 tones and levels passed before and after replacement |
+| Timing | Five complete transport segments, 11,517 dropped input frames | All eight AAC timelines monotonic, max step 21.345 ms, zero late audio blocks, seven dropped input frames |
+| First pair A/V offset | Outside the 21 ms budget | −0.11 ms before, −7.76 ms after |
+
+The 16 API peaks were close to −20 dBFS in a live snapshot even though decoded output failed later. The two runs differ in load, source and raster. They do not isolate the cause. Repeat with a separate generator at 1080p59.94 before proceeding to the [27-hour qualification plan](audio-matrix.md#qualification-and-priorities).
+
 ## Density
 
 Production image on a server with 12 CPU threads, 1080p59.94, 6 Mbps CBR, 8 audio channels.
@@ -59,6 +73,51 @@ The soak ran the engine code of 0.2.0, built before the version number changed.
   <source media="(prefers-color-scheme: dark)" srcset="images/soak-sync-dark.svg">
   <img src="images/soak-sync-light.svg" alt="A/V sync of four engines over 27 hours: every measurement stays between -17.3 and +8.1 ms">
 </picture>
+
+## One hour of everything at once
+
+RTX 4070 Ti, 26 December 2026, with the [output buffer](configuration.md#output_buffer) code. Five programs sent SRT and RTMP to a receiver in another container, two latency probes ran the whole hour, and one more slot ran tests in sequence: 8 to 12 encoder sessions, 11 most of the time.
+
+| Total latency, 1199 marks each | Buffer off | Buffer on (50 ms) |
+|---|---|---|
+| Picture, median (lowest to highest) | 500 ms (441 to 525) | 764 ms (741 to 782) |
+| Sound, median (lowest to highest) | 484 ms (413 to 510) | 758 ms (729 to 770) |
+| Pace of the output, sender hangs for 150 ms | 165 to 181 ms uneven | 21 to 22 ms uneven |
+| Pace, one audio track hangs for 250 ms | 253 to 254 ms uneven | 21 to 22 ms uneven |
+| Pace, encoder thread hangs for 150 ms | 158 to 165 ms uneven | 22 ms uneven |
+
+- No input frame dropped, no late sound, and no late unit in the five programs and the two probes. All 546 one-minute recordings passed.
+- The deliberately uneven sender made the frame lock skip 35 frames and repeat 4, all in its first 4 minutes.
+- Sender lost six times: back in 1.2 to 1.3 s. Receiver lost six times: the output was already back at the first check.
+- 34 combinations of picture, format, channels, delays, codecs, B-frames, and buffer, twice: no failure. 17 scenarios, twice: no failure.
+- Encoder use 70% (median) and 96% (highest). Memory of the programs did not grow, except about 20 MB in the one that lost its sender.
+- With `transport_bitrate_kbps`, the PCR ran up to 1056 ms ahead after a cut from a still to a busy picture. Without it, never.
+
+One hour does not show slow leaks, and the receiver was software.
+
+## Twelve hours of everything at once
+
+RTX 4070 Ti, night of 27 to 28 December 2026, with the code of the next version. Five programs sent SRT and RTMP to a receiver in another container, one latency probe ran all the time, and one more slot ran 44 rounds of the short tests. Program 1 had a failure every 5 min; program 5 had a deliberately uneven sender.
+
+| | Result |
+|---|---|
+| Programs restarted | 0 |
+| One-minute recordings of the four programs without failures | 5737, all passed |
+| Failures recovered | 143 of 143, 1.2 s at worst |
+| Total latency, picture, buffer on | 764 ms at the start, 765 ms at the end |
+| Memory, programs without failures | at most 5 MB of growth |
+| Memory, program with failures | 656 MB in the first hour, then 720 to 730 MB |
+| Short tests | 1254 passed, 4 failed |
+
+**Every failed check was traced to the test itself**, and the tests were corrected:
+
+| What failed | Why | How we know |
+|---|---|---|
+| Sound level of program 1, in 3 moments | The engine was catching up after a hang and played 0.25% faster. The test measured only the exact frequency | Every tone of the 6 recordings is there at the right level |
+| Alignment of the audio tracks, 3 times | A recording can start and end in the middle of a group of packets. The test accepted one of the two, not both | Under load, 4 of 105 new connections started that way, with right timestamps and no gap |
+| Packets lost on the bad network, once | The 120 ms SRT window was too short for that network | Plain SRT, without the engine, lost packets in 8 of 10 runs at 120 ms and in 0 of 5 at 300 ms |
+
+The original recordings of the last two were already overwritten, so those causes were reproduced and not read from the failure itself. The night also showed a real limitation: [late sound after a hang](roadmap.md#known-limitations).
 
 ## Memory after reconnections
 

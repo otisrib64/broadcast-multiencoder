@@ -4,6 +4,7 @@
 //! It touches no network. `compositor` and `audiomixer` run with `force-live`,
 //! so output cadence depends only on the clock and never on the input.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,17 +19,16 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
+use crate::absent_tracks::AbsentTracks;
+use crate::av_sync::SyncMeter;
 use crate::clock::{running_time_ns, ProgramClock};
-use crate::contingency::{AirSwitch, Medium, OnAir};
+use crate::contingency::{AirSwitch, Contingency, Medium, OnAir};
 use crate::encoder;
 use crate::mixer::TrackMixer;
 use crate::servo::ServoBlock;
+use crate::stamp_guard::MAX_LEAD_NS;
 use crate::timeline::{FrameLock, Stamp};
 
-/// How long after its timestamp a frame may still arrive: demux plus four frames of decoder
-/// delay at 1080i. The SRT window is not part of it, because srtsrc stamps packets as they leave
-/// that window (measured: arrival minus timestamp is the same at 120 and 600 ms).
-const INGEST_PROCESSING_MS: u64 = 150;
 /// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
 const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
@@ -70,6 +70,41 @@ struct TrackChain {
 /// reaches every track at the same sample.
 type Mixers = Arc<Mutex<Vec<TrackMixer>>>;
 
+struct VideoInput {
+    slots: FrameLock,
+    contingency: Contingency,
+    last_frame_ms: Option<u64>,
+    freeze_frame: Option<usize>,
+    /// Decoded frames, the oldest of them being the one to freeze on.
+    history: VecDeque<gst::Buffer>,
+}
+
+impl VideoInput {
+    fn new(cfg: &ProgramConfig) -> Self {
+        Self {
+            slots: FrameLock::new(cfg.program_frame_rate()),
+            contingency: Contingency::new(&cfg.contingency),
+            last_frame_ms: None,
+            freeze_frame: cfg.contingency.freeze.map(|freeze| freeze.frame),
+            history: VecDeque::new(),
+        }
+    }
+
+    fn remember(&mut self, frame: &gst::BufferRef) {
+        let Some(needed) = self.freeze_frame else {
+            return;
+        };
+        if self.history.len() == needed {
+            self.history.pop_front();
+        }
+        self.history.push_back(frame.copy());
+    }
+
+    fn selected(&self) -> Option<gst::Buffer> {
+        self.history.front().map(|frame| frame.copy())
+    }
+}
+
 /// Input side of the program, shared with every ingest session.
 pub struct ProgramFeed {
     clock: ProgramClock,
@@ -77,7 +112,10 @@ pub struct ProgramFeed {
     audio: Vec<gst_app::AppSrc>,
     latency_ns: i64,
     late_frames: AtomicU64,
-    frame_lock: Mutex<FrameLock>,
+    late_audio_blocks: AtomicU64,
+    video_input: Mutex<VideoInput>,
+    pub sync: SyncMeter,
+    absent_tracks: Mutex<AbsentTracks>,
 }
 
 impl ProgramFeed {
@@ -85,31 +123,96 @@ impl ProgramFeed {
         self.video.caps()
     }
 
-    /// Queues a decoded frame for presentation at `running_time_ns`.
-    pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) {
-        let is_late = running_time_ns + self.latency_ns < self.clock.now_ns();
-        if is_late {
+    fn is_late(&self, running_time_ns: i64) -> bool {
+        running_time_ns + self.latency_ns < self.clock.now_ns()
+    }
+
+    /// Queues a decoded frame for presentation at `running_time_ns`. Returns whether its time makes
+    /// sense: one frame from the far future would take the place of all that come before it.
+    pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) -> bool {
+        if running_time_ns - self.clock.now_ns() > MAX_LEAD_NS {
+            self.late_frames.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.is_late(running_time_ns) {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
         }
         // A taken slot means the sender runs faster than the program: one frame slips.
-        if let Some(slot_ns) = lock(&self.frame_lock).lock(running_time_ns) {
-            push_stamped(&self.video, frame.copy(), slot_ns);
+        let mut input = lock(&self.video_input);
+        let Some(locked) = input.slots.lock(running_time_ns) else {
+            self.sync.video_skipped();
+            return true;
+        };
+        self.sync
+            .video_shifted(locked.shift_ns, locked.follows_repeat);
+        let now = self.clock.now_ms();
+        input.last_frame_ms = Some(now);
+        input.remember(frame);
+        if input.contingency.accept_frame(now) {
+            push_stamped(&self.video, frame.copy(), locked.at_ns);
         }
+        true
+    }
+
+    pub fn reset_recovery(&self) {
+        lock(&self.video_input).contingency.reset_recovery();
+    }
+
+    pub fn contingency_mode(&self) -> bme_core::ContingencyMode {
+        lock(&self.video_input).contingency.mode()
+    }
+
+    pub fn set_contingency_mode(&self, mode: bme_core::ContingencyMode) {
+        lock(&self.video_input).contingency.set_mode(mode);
+    }
+
+    pub fn update_contingency(&self, previous: OnAir) -> OnAir {
+        let mut input = lock(&self.video_input);
+        let last = input.last_frame_ms;
+        let next = input.contingency.tick(self.clock.now_ms(), last);
+        if next == OnAir::Freeze && previous != next {
+            if let Some(frame) = input.selected() {
+                push_stamped(&self.video, frame, self.clock.now_ns());
+            }
+        }
+        next
     }
 
     pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
         let Some(source) = self.audio.get(track) else {
             return;
         };
+        let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
+        for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
+            push_silence(silent, &bus_block);
+        }
+        if attendance.is_unconfirmed {
+            return;
+        }
+        if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.sync.audio_shifted(bus_block.shift_ns);
+        if self.is_late(bus_block.at_ns) {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+        }
         let mut buffer = f32_buffer(&bus_block.samples);
-        if let Some(writable) = buffer.get_mut().filter(|_| bus_block.is_restart) {
+        if let Some(writable) = buffer
+            .get_mut()
+            .filter(|_| bus_block.is_restart || attendance.has_returned)
+        {
             // Otherwise the mixer waits a second before it accepts the new position.
             writable.set_flags(gst::BufferFlags::RESYNC);
         }
         push_stamped(source, buffer, bus_block.at_ns);
     }
 
-    /// Frames that missed their slot (late arrival) or overflowed the raw queue.
+    pub fn late_audio_blocks(&self) -> u64 {
+        self.late_audio_blocks.load(Ordering::Relaxed)
+    }
+
+    /// Frames that missed their slot, came from the far future, or overflowed the raw queue.
     pub fn dropped_frames(&self) -> u64 {
         self.late_frames.load(Ordering::Relaxed) + self.video.property::<u64>("dropped")
     }
@@ -129,6 +232,30 @@ fn push_stamped(source: &gst_app::AppSrc, mut buffer: gst::Buffer, running_time_
     let _ = source.push_buffer(buffer);
 }
 
+/// Tells the mixer not to wait for this source during `block`.
+fn push_silence(source: &gst_app::AppSrc, block: &ServoBlock) {
+    let caps = source.caps();
+    let channels = caps
+        .as_ref()
+        .and_then(|caps| caps.structure(0)?.get::<i32>("channels").ok());
+    let Some(frames) = channels
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| block.samples.len().checked_div(n))
+    else {
+        return;
+    };
+    let Ok(at_ns) = u64::try_from(block.at_ns) else {
+        return;
+    };
+    let duration_ns = frames as u64 * 1_000_000_000 / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+    let mut gap = gst::Buffer::from_mut_slice(vec![0u8; block.samples.len() * 4]);
+    let writable = gap.make_mut();
+    writable.set_pts(gst::ClockTime::from_nseconds(at_ns));
+    writable.set_duration(gst::ClockTime::from_nseconds(duration_ns));
+    writable.set_flags(gst::BufferFlags::GAP);
+    let _ = source.push_buffer(gap);
+}
+
 fn f32_buffer(samples: &[f32]) -> gst::Buffer {
     let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     gst::Buffer::from_mut_slice(bytes)
@@ -136,7 +263,10 @@ fn f32_buffer(samples: &[f32]) -> gst::Buffer {
 
 pub fn read_f32(buffer: &gst::BufferRef) -> Option<Vec<f32>> {
     let map = buffer.map_readable().ok()?;
-    let (samples, _) = map.as_slice().as_chunks::<4>();
+    let (samples, remainder) = map.as_slice().as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
     Some(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
@@ -148,6 +278,7 @@ pub struct ProgramPipeline {
     tracks: Arc<Vec<TrackChain>>,
     mixers: Mixers,
     clipped_samples: Arc<AtomicU64>,
+    peaks: Arc<Mutex<Vec<f32>>>,
     last_keyframe_request_ms: AtomicU64,
     clock: ProgramClock,
 }
@@ -270,7 +401,9 @@ impl ProgramPipeline {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("program");
         clock.attach(&pipeline);
-        let latency_ns = (INGEST_PROCESSING_MS * 1_000_000) as i64;
+        // The SRT window is not part of it, because srtsrc stamps packets as they leave that
+        // window (measured: arrival minus timestamp is the same at 120 and 600 ms).
+        let latency_ns = i64::from(cfg.input.reserve_ms) * 1_000_000;
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
@@ -284,7 +417,8 @@ impl ProgramPipeline {
             .iter()
             .enumerate()
             .map(|(index, profile)| {
-                let sink = build_video_encoder(&pipeline, &tee, cfg, profile)?;
+                let queue_name = format!("encode{index}");
+                let sink = build_video_encoder(&pipeline, &tee, cfg, profile, &queue_name)?;
                 forward_units(&sink, StreamKey::Video(index), on_unit.clone());
                 Ok(sink)
             })
@@ -308,14 +442,21 @@ impl ProgramPipeline {
         let (live_audio, live_audio_pads, bus_sink) =
             build_audio_bus(&pipeline, channels, input_tracks.unwrap_or(0), latency_ns)?;
         let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
-        follow_switch(&[live_video_pad], Medium::Video, &air_switch);
-        follow_switch(&live_audio_pads, Medium::Audio, &air_switch);
+        follow_switch(&[live_video_pad], Medium::Video, &air_switch, false);
+        follow_switch(
+            &live_audio_pads,
+            Medium::Audio,
+            &air_switch,
+            cfg.contingency.audio == bme_core::config::ContingencyAudio::Silence,
+        );
+        let peaks = Arc::new(Mutex::new(vec![0.0; usize::from(channels)]));
         mix_bus_into_tracks(
             &bus_sink,
             channels,
             tracks.clone(),
             mixers.clone(),
             clipped_samples.clone(),
+            peaks.clone(),
         );
 
         let feed = Arc::new(ProgramFeed {
@@ -324,7 +465,10 @@ impl ProgramPipeline {
             audio: live_audio,
             latency_ns,
             late_frames: AtomicU64::new(0),
-            frame_lock: Mutex::new(FrameLock::new(cfg.program_frame_rate())),
+            late_audio_blocks: AtomicU64::new(0),
+            video_input: Mutex::new(VideoInput::new(cfg)),
+            sync: SyncMeter::default(),
+            absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.unwrap_or(0))),
         });
         Ok(Self {
             pipeline,
@@ -334,6 +478,7 @@ impl ProgramPipeline {
             tracks,
             mixers,
             clipped_samples,
+            peaks,
             last_keyframe_request_ms: AtomicU64::new(0),
             clock,
         })
@@ -394,6 +539,21 @@ impl ProgramPipeline {
         for (mixer, track) in lock(&self.mixers).iter_mut().zip(mapping.tracks()) {
             mixer.remap(track, ramp_ms);
         }
+    }
+
+    pub fn audio_peak_dbfs(&self) -> Vec<f32> {
+        let peaks = lock(&self.peaks).clone();
+        peaks
+            .into_iter()
+            .map(|peak| 20.0 * peak.max(1e-6).log10())
+            .collect()
+    }
+
+    pub fn dropped_audio(&self) -> u64 {
+        self.tracks
+            .iter()
+            .map(|t| t.source.property::<u64>("dropped"))
+            .sum()
     }
 
     pub fn clipped_samples(&self) -> u64 {
@@ -464,8 +624,11 @@ fn build_video_encoder(
     tee: &gst::Element,
     cfg: &ProgramConfig,
     profile: &VideoProfile,
+    queue_name: &str,
 ) -> Result<gst_app::AppSink> {
+    // The thread takes this name, which tells it apart in top, gdb, and the tests.
     let queue = gst::ElementFactory::make("queue")
+        .name(queue_name)
         .property("max-size-buffers", 5u32)
         .property("max-size-bytes", 0u32)
         .property("max-size-time", 0u64)
@@ -558,13 +721,20 @@ fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
 }
 
 /// Applies the switch to a mixer's live pads right before each output block is mixed.
-fn follow_switch(live_pads: &[gst::Pad], medium: Medium, air_switch: &Arc<Mutex<AirSwitch>>) {
+fn follow_switch(
+    live_pads: &[gst::Pad],
+    medium: Medium,
+    air_switch: &Arc<Mutex<AirSwitch>>,
+    mute: bool,
+) {
     let show = move |pads: &[gst::Pad], on_air: OnAir| {
         let is_live = on_air == OnAir::Live;
         for pad in pads {
             match medium {
-                Medium::Video => pad.set_property("alpha", if is_live { 1.0f64 } else { 0.0 }),
-                Medium::Audio => pad.set_property("mute", !is_live),
+                Medium::Video => {
+                    pad.set_property("alpha", if on_air != OnAir::Slate { 1.0f64 } else { 0.0 })
+                }
+                Medium::Audio => pad.set_property("mute", mute && !is_live),
             }
         }
     };
@@ -629,14 +799,25 @@ fn build_audio_bus(
     Ok((sources, pads, sink))
 }
 
+fn measure_peaks(samples: &[f32], peaks: &mut [f32]) {
+    peaks.fill(0.0);
+    for frame in samples.chunks_exact(peaks.len()) {
+        for (peak, sample) in peaks.iter_mut().zip(frame) {
+            *peak = peak.max(sample.abs());
+        }
+    }
+}
+
 fn mix_bus_into_tracks(
     bus: &gst_app::AppSink,
     channels: u16,
     tracks: Arc<Vec<TrackChain>>,
     mixers: Mixers,
     clipped_total: Arc<AtomicU64>,
+    peaks: Arc<Mutex<Vec<f32>>>,
 ) {
     let channels = usize::from(channels);
+    let mut mixed = vec![(Vec::<f32>::new(), 0u64); tracks.len()];
     let callbacks = gst_app::AppSinkCallbacks::builder()
         .new_sample(move |sink| {
             let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
@@ -644,13 +825,13 @@ fn mix_bus_into_tracks(
             let samples = read_f32(buffer).ok_or(gst::FlowError::Error)?;
             let pts = buffer.pts().ok_or(gst::FlowError::Error)?;
             let running_time = running_time_ns(&sample, pts).ok_or(gst::FlowError::Error)?;
-            let mixed: Vec<(Vec<f32>, u64)> = lock(&mixers)
-                .iter_mut()
-                .map(|mixer| mixer.mix(&samples, channels))
-                .collect();
-            for (track, (stereo, clipped)) in tracks.iter().zip(mixed) {
-                clipped_total.fetch_add(clipped, Ordering::Relaxed);
-                push_stamped(&track.source, f32_buffer(&stereo), running_time);
+            measure_peaks(&samples, &mut lock(&peaks));
+            for (mixer, (stereo, clipped)) in lock(&mixers).iter_mut().zip(&mut mixed) {
+                *clipped = mixer.mix_into(&samples, channels, stereo);
+            }
+            for (track, (stereo, clipped)) in tracks.iter().zip(&mixed) {
+                clipped_total.fetch_add(*clipped, Ordering::Relaxed);
+                push_stamped(&track.source, f32_buffer(stereo), running_time);
             }
             Ok(gst::FlowSuccess::Ok)
         })
@@ -708,7 +889,11 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         "flvmux",
         "rtmp2sink",
     ];
-    let missing: Vec<&str> = base
+    let mut required = base.to_vec();
+    if cfg.input.input_type == bme_core::config::InputType::Decklink {
+        required.extend(["decklinkvideosrc", "decklinkaudiosrc"]);
+    }
+    let missing: Vec<&str> = required
         .into_iter()
         .filter(|name| gst::ElementFactory::find(name).is_none())
         .collect();
@@ -719,4 +904,76 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         encoder::find_factory(profile.encoder, profile.codec)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bme_core::config::{FreezeConfig, FREEZE_HISTORY};
+
+    #[test]
+    fn enqueues_missing_audio_with_a_full_block_duration() {
+        gst::init().unwrap();
+        let source = live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
+        let block = ServoBlock {
+            samples: vec![1.; 960],
+            at_ns: 0,
+            shift_ns: 0,
+            is_restart: false,
+        };
+        push_silence(&source, &block);
+        assert_eq!(source.current_level_buffers(), 1);
+        assert_eq!(source.current_level_bytes(), 3840);
+        let pipeline = gst::Pipeline::new();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline.add(&source).unwrap();
+        pipeline.add(&sink).unwrap();
+        source.link(&sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
+        pipeline.set_state(gst::State::Null).unwrap();
+        let sample = sample.unwrap();
+        let buffer = sample.buffer().unwrap();
+        assert_eq!(buffer.duration(), Some(gst::ClockTime::from_mseconds(10)));
+        assert!(buffer.flags().contains(gst::BufferFlags::GAP));
+        assert!(buffer.map_readable().unwrap().iter().all(|&byte| byte == 0));
+    }
+    #[test]
+    fn measures_each_channel_and_resets_on_silence() {
+        let mut peaks = [0.0; 16];
+        let mut samples = [0.01; 32];
+        for channel in 0..16 {
+            samples[16 + channel] = -((channel + 1) as f32 / 16.0);
+        }
+        measure_peaks(&samples, &mut peaks);
+        for (channel, peak) in peaks.iter().enumerate() {
+            assert_eq!(*peak, (channel + 1) as f32 / 16.0);
+        }
+        measure_peaks(&[0.0; 16], &mut peaks);
+        assert_eq!(peaks, [0.0; 16]);
+    }
+
+    #[test]
+    fn freezes_on_the_configured_frame_and_keeps_no_more_than_it_needs() {
+        gst::init().unwrap();
+        let mut config = ProgramConfig::from_yaml_str(include_str!(
+            "../../../config/examples/program-example.yaml"
+        ))
+        .unwrap();
+        for frame in 1..=FREEZE_HISTORY {
+            config.contingency.freeze = Some(FreezeConfig {
+                frame,
+                ..FreezeConfig::default()
+            });
+            let mut input = VideoInput::new(&config);
+            assert!(input.selected().is_none());
+            for value in 1u8..=15 {
+                input.remember(&gst::Buffer::from_slice([value]));
+                let expected = value.saturating_sub(frame as u8 - 1).max(1);
+                let selected = input.selected().unwrap();
+                assert_eq!(selected.map_readable().unwrap().as_slice(), &[expected]);
+            }
+            assert_eq!(input.history.len(), frame);
+        }
+    }
 }

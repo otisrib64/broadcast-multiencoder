@@ -21,12 +21,14 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 
 | Field | Values | Meaning |
 |---|---|---|
-| `type` | `srt` | The only input implemented today |
+| `type` | `srt`, `decklink` | DeckLink is an experimental SDI capture path |
+| `device_number` | zero-based integer | Required for DeckLink. Selects the same sub-device for video and embedded audio. [Routing and requirements](audio-matrix.md#embedded-sdi) |
 | `mode` | `listener` (default), `caller` | Wait for the sender, or call it |
 | `port_env` | variable name | UDP port, for `listener` |
 | `url_env` | variable name | `srt://` address, for `caller` |
 | `passphrase_env` | variable name | SRT encryption, 10 to 79 characters. Without it, anyone who reaches the port can feed the program |
-| `latency_ms` | default 200, up to 10000 | SRT window: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
+| `latency_ms` | default 300, up to 10000 | SRT window: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
+| `reserve_ms` | default 150, 100 to 1000 | How late a frame may arrive and still go on air. It costs latency only while part of the input is missing, or with the [output buffer](#output_buffer) on. Raise it for an unsteady sender |
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
@@ -40,15 +42,34 @@ Optional names, by channel number: `5: "Commentary PT"`. A program has up to 64 
 
 `video_ms` and `audio_ms`, each from 0 to 10000. They can change on air through the [API](api.md).
 
+## `output_buffer`
+
+Off by default. The encoder normally sends each frame as soon as it is ready, so a late input or a slow moment of the encoder reaches the receiver as a peak of latency. With the buffer on, every frame leaves at a **fixed time** after its timestamp: more latency, always the same.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `enabled` | `true`, `false` | |
+| `ms` | default 50, 20 to 2000 | Room for the encoding time and for moments when the encoder hangs. The input reserve, B-frames, and `lookahead` are added by themselves, so a sender that hangs for less than `input.reserve_ms` is covered too |
+
+A sender that hung for 150 ms made the pace of the output vary by about 195 ms without the buffer and 21 ms with it, on an RTX 4070 Ti. The price is about 0.26 s more latency with the default values; a shorter `reserve_ms` lowers it and protects less. It can change on air through the [API](api.md#output-buffer), which also shows how much of it is in use. Turning it on or off interrupts sound and picture for about 0.3 s.
+
+It does not cover the network after the encoder: that is the job of the SRT window.
+
 ## `contingency`
 
 | Field | Values | Meaning |
 |---|---|---|
 | `slate` | path to a PNG | Black when absent |
-| `failover_confirm_ms` | 100 to 60000 | Time without frames before the slate |
-| `recovery_confirm_ms` | 100 to 60000 | Time of steady input before going back to live |
+| `failover_confirm_ms` | 100 to 60000 | Time without frames before the slate or freeze |
+| `recovery_confirm_ms` | 100 to 60000 | Steady input required at startup and when recovering from slate |
 | `recovery` | `automatic`, `manual` | `manual` waits for the operator |
-| `audio` | `silence` | Sound under the slate |
+| `audio` | preserve (default), silence | Keep audio or explicitly mute on slate and freeze |
+| `freeze.frame` | 1 to 10, default 1 | Count backwards from the latest input frame |
+| `freeze.recovery_frames` | 1 to 10, default 5 | Resume on this consecutive frame after loss |
+
+Migration from 0.2.0 requires `freeze: null` and `audio: silence` to keep the original slate and mute policy. Omission now freezes the latest picture and preserves sound. The program file accepts YAML or JSON. See [freeze and recovery](contingency.md#freeze-and-recovery).
+
+Program and destination IDs accept ASCII letters, digits, underscores and hyphens. Choose either tracks or audio_format for a destination. The four-program example requires distinct PGM1_SRT_IN_PASSPHRASE through PGM4_SRT_IN_PASSPHRASE values in the environment. Match each sender and use 10–79 characters.
 
 ## `video_profiles`
 
@@ -79,7 +100,7 @@ Each profile is encoded **once**, however many destinations use it.
 | `video_profile` | One of the profiles above |
 | `tracks` | The audio mix: see [Audio matrix](audio-matrix.md). RTMP takes one track |
 | `audio_format` | SRT shortcut without a mix: `aac-4x2` sends channels 1–8 as four stereo tracks, `aac-8x2` sends 1–16 as eight |
-| `transport_bitrate_kbps` | SRT only: constant rate of the whole MPEG-TS. At least 5% above video plus audio |
+| `transport_bitrate_kbps` | SRT only: constant rate of the whole MPEG-TS. At least 5% above video plus audio. Off unless you write it, and best left off: [known problem](outputs-srt-rtmp.md#transport) |
 | `reconnect` | `initial_backoff_ms` (1000) and `max_backoff_ms` (30000) |
 
 Without `tracks` or `audio_format`, a destination receives channels 1 and 2.

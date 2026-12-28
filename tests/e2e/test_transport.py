@@ -1,7 +1,7 @@
 """The transport analyzer must catch what it claims to catch."""
 from pathlib import Path
 
-from transport import _shift_stamp, analyze_transport, shift_timestamps
+from transport import _shift_stamp, aligned_audio, analyze_transport, shift_timestamps
 
 PID = 0x100
 
@@ -51,6 +51,38 @@ def test_shift_moves_the_clock_across_the_33_bit_wrap(tmp_path: Path) -> None:
     assert report.pcr_regressions == 0
     assert round(report.max_pcr_gap_ms) == 20
     assert shift_timestamps(shifted, 100 * 90) == b"".join(packets)
+
+
+def test_uses_dts_when_present_and_handles_wrap(tmp_path: Path) -> None:
+    def sample(dts: int) -> bytes:
+        packet = bytearray(ts_packet(1))
+        packet[1] |= 0x40
+        packet[4:13] = bytes.fromhex("000001e0000080c00a")
+        packet[13:18] = _shift_stamp(bytes.fromhex("3100010001"), 4000)
+        packet[18:23] = _shift_stamp(bytes.fromhex("1100010001"), dts)
+        return bytes(packet)
+
+    for stamp, expected in [(899, 1), (900, 0), (901, 0)]:
+        raw = ts_packet(0, 10) + sample(stamp) + ts_packet(2, 30)
+        for shift in [0, 2**33 - 905]:
+            report = analyze_transport(write(tmp_path, [shift_timestamps(raw, shift)]))
+            assert (report.late_pes, report.timed_pes) == (expected, 1)
+
+
+def test_checks_every_shared_timestamp_and_only_permits_incomplete_groups_at_the_ends() -> None:
+    reference = (1.0, 2.0, 3.0)
+    assert aligned_audio(reference, reference[:-1])
+    assert aligned_audio(reference[:-1], reference)
+    assert aligned_audio(reference, reference[1:])
+    assert aligned_audio(reference, (2.0, 3.0, 4.0))
+    assert aligned_audio((1.0, 2.0, 3.0, 4.0), (2.0, 3.0))
+    assert not aligned_audio(reference, (3.0, 4.0, 5.0))
+    assert not aligned_audio((1.0, 2.0, 3.0, 4.0), (1.0, 2.0, 4.0))
+    assert not aligned_audio(reference, (1.0, 3.0))
+    assert not aligned_audio(reference, (1.0,))
+    assert not aligned_audio((), ())
+    assert aligned_audio(reference, (1.00001, 2.0, 2.99999))
+    assert not aligned_audio(reference, (1.0, 2.0213, 3.0213))
 
 
 def test_shift_keeps_the_marker_bits_of_a_pts() -> None:

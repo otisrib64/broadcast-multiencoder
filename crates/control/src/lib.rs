@@ -36,7 +36,7 @@ pub struct DestinationSummary {
 pub enum EngineLink {
     NotConfigured,
     Unreachable { error: String },
-    Online { status: EngineStatus },
+    Online { status: Box<EngineStatus> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

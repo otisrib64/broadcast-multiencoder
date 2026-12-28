@@ -13,6 +13,8 @@ PCR_HZ: Final[int] = 27_000_000
 PCR_CYCLE: Final[int] = (2**33) * 300
 PTS_CYCLE: Final[int] = 2**33
 TICKS_PER_MS: Final[float] = 90.0
+# Cutting a window rounds every track on its own; one lost AAC frame would be 21 ms.
+REMUX_ROUNDING_S: Final[float] = 0.001
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,8 @@ class TransportReport:
     packets: int
     continuity_errors: int
     max_pcr_gap_ms: float
+    late_pes: int
+    timed_pes: int
     pcr_regressions: int
     muxrate_kbps: float
     null_ratio: float
@@ -33,10 +37,26 @@ def _pcr(packet: bytes) -> int | None:
     return base * 300 + ((packet[10] & 1) << 8 | packet[11])
 
 
+def decode_time(packet: bytes) -> int | None:
+    if not packet[1] & 0x40 or not packet[3] & 0x10:
+        return None
+    start = 5 + packet[4] if packet[3] & 0x20 else 4
+    pes = packet[start:]
+    if len(pes) < 14 or pes[:3] != b"\x00\x00\x01" or not pes[7] & 0x80:
+        return None
+    pos = 14 if pes[7] & 0x40 else 9
+    field = pes[pos:pos + 5]
+    if len(field) < 5:
+        return None
+    return ((field[0] >> 1 & 7) << 30 | field[1] << 22 | (field[2] >> 1) << 15
+            | field[3] << 7 | field[4] >> 1)
+
+
 def analyze_transport(path: Path) -> TransportReport:
     data = path.read_bytes()
     start = next(i for i in range(PACKET) if data[i] == 0x47 and data[i + PACKET] == 0x47)
     last_packets: dict[int, bytes] = {}
+    late = timed = 0
     errors = nulls = regressions = count = 0
     pcrs: list[tuple[int, int]] = []
     for offset in range(start, len(data) - PACKET + 1, PACKET):
@@ -56,6 +76,10 @@ def analyze_transport(path: Path) -> TransportReport:
         pcr = _pcr(packet)
         if pcr is not None:
             pcrs.append((offset, pcr))
+        stamp = decode_time(packet)
+        if stamp is not None and pcrs:
+            timed += 1
+            late += (stamp * 300 - pcrs[-1][1]) % PCR_CYCLE > PCR_CYCLE // 2
     gaps = []
     elapsed = 0
     for (_, previous), (_, current) in zip(pcrs, pcrs[1:]):
@@ -67,7 +91,7 @@ def analyze_transport(path: Path) -> TransportReport:
         elapsed += delta
     span_bits = (pcrs[-1][0] - pcrs[0][0]) * 8
     return TransportReport(
-        packets=count,
+        packets=count, late_pes=late, timed_pes=timed,
         continuity_errors=errors,
         max_pcr_gap_ms=max(gaps) / (PCR_HZ / 1000),
         pcr_regressions=regressions,
@@ -109,28 +133,101 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
     return bytes(out)
 
 
+def stray_picture(data: bytes, after_pictures: int, lead_s: float) -> bytes:
+    """Dates one picture `lead_s` too far ahead, as a faulty encoder or a bit error does."""
+    out = bytearray(data)
+    seen = 0
+    for start in range(0, len(out) - PACKET + 1, PACKET):
+        payload = start + 4 + (1 + out[start + 4] if out[start + 3] & 0x20 else 0)
+        if not out[start + 1] & 0x40 or out[payload:payload + 4] != b"\0\0\1\xe0":
+            continue
+        seen += 1
+        if seen <= after_pictures:
+            continue
+        for index in range({2: 1, 3: 2}.get(out[payload + 7] >> 6, 0)):
+            at = payload + 9 + 5 * index
+            out[at:at + 5] = _shift_stamp(bytes(out[at:at + 5]), round(lead_s * 90_000))
+        return bytes(out)
+    raise ValueError("no picture to change")
+
+
+def _is_sound(packet: bytes) -> bool:
+    header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
+    return bool(packet[1] & 0x40) and packet[header:header + 3] == b"\0\0\1" and 0xC0 <= packet[header + 3] < 0xE0
+
+
+def stall_sound_track(data: bytes, index: int, every_s: float, stall_s: float) -> bytes:
+    """Holds one sound track back for `stall_s` out of every `every_s`, and then sends it all at once."""
+    packets = [data[at:at + PACKET] for at in range(0, len(data) - PACKET + 1, PACKET)]
+    ids = [(packet[1] & 0x1F) << 8 | packet[2] for packet in packets]
+    track = sorted({pid for pid, packet in zip(ids, packets) if _is_sound(packet)})[index]
+    null = b"\x47\x1f\xff\x10" + b"\xff" * (PACKET - 4)
+    out: list[bytes] = []
+    held: list[bytes] = []
+    first = None
+    is_held = False
+    for pid, packet in zip(ids, packets):
+        pcr = _pcr(packet)
+        if pcr is not None:
+            first = pcr if first is None else first
+            is_held = (pcr - first) % PCR_CYCLE / PCR_HZ % every_s >= every_s - stall_s
+        if not is_held:
+            out += held
+            held = []
+        if pid == track and is_held:
+            held.append(packet)
+            packet = null
+        out.append(packet)
+    return b"".join([*out, *held])
+
+
+REORDERED_PICTURES: Final[int] = 4
+
+
 @dataclass(frozen=True)
 class TimelineReport:
     packets: int
+    timestamps: tuple[float, ...]
     duration_s: float
     max_gap_ms: float
     non_monotonic_dts: int
 
 
-def analyze_timeline(path: Path, selector: str) -> TimelineReport:
-    """DTS (not PTS) must increase strictly: PTS legitimately reorders with B-frames."""
+def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> bool:
+    """One AAC packet may be missing at either end, never in the middle, and no track may be shifted.
+
+    A live capture can stop partway through multiplexing the last group of packets, and a destination
+    can open on a keyframe that arrives partway through the first one. Both can happen to one capture.
+    """
+    starts = ((reference, track), (reference[1:], track), (reference, track[1:]))
+    return any(_same_until_the_last(a, b) for a, b in starts)
+
+
+def _same_until_the_last(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    shared = min(len(a), len(b))
+    return shared > 0 and abs(len(a) - len(b)) <= 1 and all(abs(x - y) <= REMUX_ROUNDING_S for x, y in zip(a, b))
+
+
+def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:
+    """DTS (not PTS) must increase strictly: PTS legitimately reorders with B-frames.
+
+    When the recorder made up the DTS, the pictures count in the order they are shown.
+    """
     command = ["ffprobe", "-v", "error", "-select_streams", selector, "-show_entries",
                "packet=pts_time,dts_time", "-of", "json", str(path)]
     output = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True).stdout
     packets = json.loads(output)["packets"]
     times = [float(p.get("dts_time", p.get("pts_time"))) for p in packets if "pts_time" in p]
+    if is_dts_recomputed:
+        # The recording may end between a picture and the B-frames shown before it.
+        times = sorted(float(p["pts_time"]) for p in packets if "pts_time" in p)[:-REORDERED_PICTURES]
     wrap = PTS_CYCLE / 90_000
     deltas = []
     for previous, current in zip(times, times[1:]):
         delta = current - previous
         deltas.append(delta + wrap if delta < -wrap / 2 else delta)
     return TimelineReport(
-        packets=len(times),
+        packets=len(times), timestamps=tuple(times),
         duration_s=sum(deltas),
         max_gap_ms=max(deltas) * 1000,
         non_monotonic_dts=sum(1 for d in deltas if d <= 0),

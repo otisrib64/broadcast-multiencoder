@@ -29,7 +29,7 @@ ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme
 
 sys.path.insert(0, str(ROOT / "tests" / "media"))
 from channels import create_channel  # noqa: E402
-from transport import PTS_CYCLE, shift_timestamps  # noqa: E402
+from transport import stray_picture, PTS_CYCLE, shift_timestamps, stall_sound_track  # noqa: E402
 
 
 # The 33-bit MPEG clock wraps every 26.5 h; this feed wraps 6 s after it starts.
@@ -41,12 +41,12 @@ class CheckFailed(AssertionError):
 
 
 def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int, calls_sender: bool,
-                 srt_codec: str = "h264", rtmp_codec: str = "h264") -> str:
+                 srt_codec: str = "h264", rtmp_codec: str = "h264", channels: int = 8) -> str:
     scan = "1080i5994" if interlaced else f"{PROGRESSIVE_HEIGHT}p5994"
     height = 1080 if interlaced and not deinterlace else PROGRESSIVE_HEIGHT
     fps, gop = ("30000/1001", 30) if interlaced and not deinterlace else ("60000/1001", 60)
     audio_map = "\n".join(
-        f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(8)
+        f"    - {{ track: {n // 2}, channel: {n % 2}, to: {n + 1} }}" for n in range(channels)
     )
     def video_profile(codec: str) -> str:
         return f"""
@@ -63,6 +63,8 @@ def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int
     tune: hq
     bframes: {bframes}"""
 
+    muxrate = 9000 if channels == 16 else 8000
+    fixed = f"transport_bitrate_kbps: {muxrate}," if os.getenv("BME_TEST_FIXED_RATE") == "1" else ""
     # One encode serves both destinations when they take the same codec.
     profiles = "".join(f"\n  {codec}:{video_profile(codec)}" for codec in dict.fromkeys((srt_codec, rtmp_codec)))
     return f"""
@@ -77,11 +79,11 @@ input:
   video: {{ format: {scan}, field_order: tff, color: bt709-limited }}
   audio_map:
 {audio_map}
-contingency: {{ failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, recovery: automatic, audio: silence }}
+contingency: {{ freeze: null, failover_confirm_ms: 1000, recovery_confirm_ms: {recovery_ms}, recovery: automatic, audio: silence }}
 video_profiles:{profiles}
 destinations:
   - {{ id: srt, protocol: srt, url_env: SRT_URL, passphrase_env: SRT_PASS, video_profile: {srt_codec},
-      audio_format: aac-4x2, transport_bitrate_kbps: 8000,
+      audio_format: aac-{channels // 2}x2, {fixed}
       reconnect: {{ initial_backoff_ms: 500, max_backoff_ms: 2000 }} }}
   - id: rtmp
     protocol: {"rtmp" if rtmp_codec == "h264" else "ertmp"}
@@ -123,6 +125,27 @@ def rollover_feed() -> Path:
             capture_output=True, text=True, check=True, timeout=60).stdout)["packets"] if "pts_time" in p)
         partial = path.with_suffix(".partial")
         partial.write_bytes(shift_timestamps(source.read_bytes(), PTS_CYCLE - round((first + ROLLOVER_AFTER_S) * 90_000)))
+        partial.rename(path)
+    return path
+
+
+def stray_picture_feed() -> Path:
+    source = feed(interlaced=False)
+    path = source.with_name(f"{source.stem}-stray-picture.ts")
+    if not path.exists():
+        partial = path.with_suffix(".partial")
+        partial.write_bytes(stray_picture(source.read_bytes(), after_pictures=480, lead_s=10))
+        partial.rename(path)
+    return path
+
+
+def stalled_track_feed() -> Path:
+    source = feed(interlaced=False)
+    path = source.with_name(f"{source.stem}-stalled-track.ts")
+    if not path.exists():
+        partial = path.with_suffix(".partial")
+        # The sound is sent 125 ms ahead of its time: a shorter stall would not be heard.
+        partial.write_bytes(stall_sound_track(source.read_bytes(), index=3, every_s=1.25, stall_s=0.25))
         partial.rename(path)
     return path
 
@@ -173,7 +196,7 @@ class Rig:
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
                  network: Sequence[str] = (), has_rollover: bool = False, is_contribution: bool = False,
                  calls_sender: bool = False, is_output_listener: bool = False, keeps_state: bool = False,
-                 srt_codec: str = "h264", rtmp_codec: str = "h264") -> None:
+                 srt_codec: str = "h264", rtmp_codec: str = "h264", channels: int = 8) -> None:
         self.dir = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / name
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in self.dir.rglob("*.*"):
@@ -184,6 +207,8 @@ class Rig:
         # Where the sender and the engine's SRT output connect: straight, or through a bad network.
         self.sender_port, self.output_port = (port + 4, port + 5) if network else (self.in_port, self.srt_port)
         self.network = network
+        # At 120 ms plain SRT, with no engine, already loses packets on this network.
+        self.output_latency_ms = 300 if network else 120
         self.has_rollover = has_rollover
         self.is_contribution = is_contribution
         self.calls_sender = calls_sender
@@ -193,10 +218,12 @@ class Rig:
         self.output_interlaced = interlaced and not deinterlace
         self.config = self.dir / "program.yaml"
         self.config.write_text(program_yaml(encoder, interlaced, deinterlace, bframes, recovery_ms, calls_sender,
-                                             srt_codec, rtmp_codec))
+                                             srt_codec, rtmp_codec, channels))
         # MPEG-TS has no final mapping for AV1.
         self.recording = "mp4" if rtmp_codec == "av1" else "ts"
         self.codecs = {"SRT": srt_codec, "RTMP": rtmp_codec}
+        # MediaMTX keeps only the PTS of H.265, and guesses the first three DTS of each recording.
+        self.is_rtmp_dts_recomputed = rtmp_codec == "h265"
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.engine_log = self.dir / "engine.log"
         self.cpu_at_start = cpu_times()
@@ -230,8 +257,8 @@ class Rig:
             self._spawn(name, [sys.executable, "tests/e2e/bad_network.py", str(listen), str(target), *self.network])
 
     def start_engine(self, *options: str) -> None:
-        output = f"srt://:{self.srt_port}?latency=120" if self.is_output_listener else (
-            f"srt://127.0.0.1:{self.output_port}?mode=caller&latency=120")
+        output = f"srt://:{self.srt_port}?latency={self.output_latency_ms}" if self.is_output_listener else (
+            f"srt://127.0.0.1:{self.output_port}?mode=caller&latency={self.output_latency_ms}")
         env = {
             "IN_PORT": str(self.in_port), "IN_PASS": PASSPHRASE, "IN_URL": f"srt://127.0.0.1:{self.in_port}?mode=caller",
             "SRT_URL": output,
@@ -247,9 +274,19 @@ class Rig:
         path = self.dir / capture
         self._spawn("srt_receiver", [
             "gst-launch-1.0", "-q", "srtsrc", f"uri=srt://127.0.0.1:{self.srt_port}?mode={'caller' if self.is_output_listener else 'listener'}",
-            f"passphrase={PASSPHRASE}", "latency=120", "!", "filesink", f"location={path}", "buffer-mode=unbuffered",
+            f"passphrase={PASSPHRASE}", f"latency={self.output_latency_ms}", "!", "filesink", f"location={path}", "buffer-mode=unbuffered",
         ])
         return path
+
+    def start_pace_receiver(self) -> None:
+        uri = f"srt://127.0.0.1:{self.srt_port}?mode=listener&passphrase={PASSPHRASE}"
+        self._spawn("pace_receiver", [sys.executable, "tests/e2e/pace.py", uri])
+
+    def output_pictures(self) -> list[tuple[float, float]]:
+        """(arrival, PTS) of every picture the pace receiver got, in ms."""
+        lines = (self.dir / "pace_receiver.log").read_text().splitlines()
+        pairs = [line.split() for line in lines[:-1]]
+        return [(float(pair[0]), float(pair[1])) for pair in pairs if len(pair) == 2]
 
     def start_rtmp_server(self) -> None:
         config = self.dir / "mediamtx.yml"
@@ -293,6 +330,17 @@ paths:
         self._spawn("sender", [
             sys.executable, "tests/e2e/growing_sender.py", destination, str(PROGRESSIVE_HEIGHT), str(seconds)])
 
+    def engine_process(self) -> int:
+        """The engine itself: what was started may be `docker run`."""
+        for folder in Path("/proc").glob("[0-9]*"):
+            try:
+                command = (folder / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if command[0].endswith(b"bme-engine") and str(self.config).encode() in command:
+                return int(folder.name)
+        raise CheckFailed("no engine process")
+
     def signal(self, name: str, signum: int) -> None:
         self.processes[name].send_signal(signum)
 
@@ -304,11 +352,11 @@ paths:
     def wait_exit(self, name: str, timeout: float) -> int:
         return self.processes[name].wait(timeout=timeout)
 
-    def request(self, method: str, path: str, body: object = None, token: str = TOKEN) -> tuple[int, dict]:
+    def request(self, method: str, path: str, body: object = None, token: str = TOKEN, program: str = "pgm1") -> tuple[int, dict]:
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.api_port}{path}", method=method,
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            headers={"X-BME-Program-Id": program, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         )
         try:
             with urllib.request.urlopen(request, timeout=3) as response:
@@ -349,9 +397,11 @@ paths:
                           timeout, f"{name} streaming")
 
     def wait_live(self, timeout: float = 15) -> float:
-        return self.wait_for(
-            lambda: not (self.status() or {}).get("liveness", {}).get("contingency_slate_active", True),
-            timeout, "live on air")
+        def is_live() -> bool:
+            liveness = (self.status() or {}).get("liveness", {})
+            return not (liveness.get("contingency_slate_active", True) or liveness.get("contingency_freeze_active"))
+
+        return self.wait_for(is_live, timeout, "live on air")
 
     def stop_engine(self) -> int:
         self.signal("engine", signal.SIGTERM)

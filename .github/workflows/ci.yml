@@ -60,6 +60,11 @@ jobs:
       - run: bash -n docker/*.sh bench/*.sh tests/e2e/*.sh
       - run: shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh
       - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
+        env:
+          PGM1_SRT_IN_PASSPHRASE: ci-only-input-1
+          PGM2_SRT_IN_PASSPHRASE: ci-only-input-2
+          PGM3_SRT_IN_PASSPHRASE: ci-only-input-3
+          PGM4_SRT_IN_PASSPHRASE: ci-only-input-4
       - run: docker compose -f docker/compose.demo.yml config --quiet
 
   images:
@@ -119,7 +124,7 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock -v "$(command -v docker):/usr/bin/docker:ro" \
             -v /tmp/e2e:/tmp/e2e -e BME_E2E_OUT=/tmp/e2e/production -e BME_E2E_HEIGHT \
             -e BME_ENGINE="$engine $ENGINE_IMAGE bme-engine" \
-            "$QA_IMAGE" python3 tests/e2e/run.py --encoder openh264
+            "$QA_IMAGE" python3 tests/e2e/run.py --encoder openh264 --skip-thread-stall
       - name: E2E with B-frames and 1080i (x264, QA image)
         run: >
           docker run --rm --network host --user 0 -v /tmp/e2e:/tmp/e2e

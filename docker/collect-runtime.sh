@@ -12,7 +12,7 @@ DOC=/usr/share/doc/broadcast-multiencoder
 export LD_LIBRARY_PATH="$FFMPEG/lib"
 
 PLUGINS=(
-  app audioconvert audiomixer audioparsers audioresample compositor coreelements deinterlace
+  app audioconvert audiomixer audioparsers audioresample compositor coreelements decklink deinterlace
   flv libav mpegtsdemux mpegtsmux mpg123 nvcodec openh264 png rtmp2 srt videoconvertscale
   videofilter videoparsersbad videorate
 )
@@ -64,8 +64,15 @@ rejected=0
 while read -r file; do
   package="$(owner_of "$file")"
   license="$(awk -F'\t' -v p="$package" '$1 == p { print $2 }' "$LICENSES")"
+  case "$license" in
+    BSD-2-Clause|BSD-3-Clause|LGPL-2.0-or-later|LGPL-2.1-only|LGPL-2.1-or-later|MIT|MPL-2.0|Zlib|libpng-2.0|LicenseRef-public-domain) ;;
+    "LGPL-3.0-or-later OR GPL-2.0-or-later") ;;
+    "GPL-3.0-or-later WITH GCC-exception-3.1") [[ "$package" =~ ^(libstdc[+][+]6|libatomic1|libgcc-s1)$ ]] || license="" ;;
+    GPL-2.0-or-later) [[ "$package" == broadcast-multiencoder ]] || license="" ;;
+    *) license="" ;;
+  esac
   if [[ -z "$license" ]]; then
-    echo "ERROR: '$package' ($file) is not reviewed in runtime-licenses.tsv" >&2
+    echo "ERROR: '$package' ($file) has no allowed license in runtime-licenses.tsv" >&2
     rejected=1
     continue
   fi

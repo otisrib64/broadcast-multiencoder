@@ -109,7 +109,8 @@ def detect_flashes(
     if len(mean_luma) != len(pts_seconds):
         raise ValueError("luma and PTS sequences must have the same length")
     indices = [index for index, mean in enumerate(mean_luma) if mean >= threshold]
-    return tuple(pts_seconds[group[0]] for group in group_indices(indices))
+    # A flash already on in the first picture began before it, nobody knows when.
+    return tuple(pts_seconds[group[0]] for group in group_indices(indices) if group[0] > 0)
 
 
 def goertzel_amplitudes(
@@ -141,7 +142,7 @@ def detect_beep_onsets(
     floor = float(np.median(amplitudes))
     threshold = max(MIN_BEEP_AMPLITUDE, floor * 4.0)
     active = np.flatnonzero(amplitudes >= threshold).tolist()
-    groups = (group for group in group_indices(active, max_gap=2) if len(group) >= 5)
+    groups = (group for group in group_indices(active, max_gap=2) if len(group) >= 5 and group[0] > 0)
     window_seconds = BEEP_WINDOW_MS / 1_000.0
     return tuple(initial_pts_seconds + group[0] * window_seconds for group in groups)
 

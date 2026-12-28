@@ -79,7 +79,9 @@ class Station:
     def __init__(self, role: Role, port: int, args: argparse.Namespace, log: Log, pool: ThreadPoolExecutor) -> None:
         self.role, self.log, self.pool = role, log, pool
         bframes = 0 if args.encoder == "openh264" else 2
-        self.rig = Rig(f"soak_{role.name}", port, args.encoder, bframes=bframes, record_rtmp=False)
+        self.pairs = args.channels // 2
+        self.rig = Rig(f"soak_{role.name}", port, args.encoder, bframes=bframes,
+                       record_rtmp=False, channels=args.channels)
         self.sender_seconds = args.seconds + 3600
         self.deep_every, self.deep_seconds = args.deep_every, args.deep_seconds
         self.segments = 0
@@ -146,9 +148,13 @@ class Station:
     def _transport_failures(self, path: Path) -> list[str]:
         ts = analyze_transport(path)
         failures = [] if ts.continuity_errors == 0 else [f"{ts.continuity_errors} continuity errors"]
+        if not ts.timed_pes or ts.late_pes:
+            failures.append(f"{ts.late_pes}/{ts.timed_pes} PES behind PCR")
         if ts.max_pcr_gap_ms > 40.5 or ts.pcr_regressions:
             failures.append(f"PCR gap {ts.max_pcr_gap_ms:.1f} ms, {ts.pcr_regressions} regressions")
-        for selector, period_ms in {"v:0": FRAME_MS[False], "a:0": AAC_FRAME_MS}.items():
+        periods = {f"a:{track}": AAC_FRAME_MS for track in range(self.pairs)}
+        periods["v:0"] = FRAME_MS[False]
+        for selector, period_ms in periods.items():
             line = analyze_timeline(path, selector)
             if line.non_monotonic_dts or line.max_gap_ms > period_ms + 1:
                 failures.append(f"{selector} step {line.max_gap_ms:.1f} ms, {line.non_monotonic_dts} regressions")
@@ -164,7 +170,7 @@ class Station:
         if len(offsets) < 3 or max(abs(o) for o in offsets) > MAX_SYNC_ERROR_MS:
             failures.append(f"sync {offsets}")
         expected = sample.with_suffix(".expected.json")
-        expected.write_text(json.dumps(expected_tracks(4)))
+        expected.write_text(json.dumps(expected_tracks(self.pairs)))
         ok, output = run_tool("analyze_channels.py", str(sample), str(expected))
         return failures if ok else [*failures, f"channels: {output}"]
 
@@ -284,6 +290,7 @@ def judge(first: dict[str, dict], last: dict[str, dict], elapsed_s: float, log: 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="nvenc")
+    parser.add_argument("--channels", type=int, choices=(8, 16), default=8)
     parser.add_argument("--seconds", type=float, default=300)
     parser.add_argument("--fault-every", type=float, default=600)
     # Sync and channel identity decode the picture and sound, so they are checked less often.

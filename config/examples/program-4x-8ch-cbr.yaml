@@ -10,7 +10,8 @@ input:
   type: srt
   mode: listener
   port_env: PGM1_SRT_IN_PORT
-  latency_ms: 200
+  passphrase_env: PGM1_SRT_IN_PASSPHRASE
+  latency_ms: 300
   video: { format: 1080p5994, color: bt709-limited }
   audio_map:
     - { track: 0, channel: 0, to: 1 }
@@ -41,7 +42,7 @@ contingency:
   failover_confirm_ms: 1000
   recovery_confirm_ms: 3000
   recovery: automatic
-  audio: silence
+  audio: preserve
 
 video_profiles:
   hd-cbr-6m:
@@ -80,5 +81,4 @@ destinations:
     passphrase_env: PGM1_SRT_OUT_PASSPHRASE
     video_profile: hd-cbr-6m
     audio_format: aac-4x2     # 4 stereo AAC PIDs = 8 discrete channels
-    transport_bitrate_kbps: 8000  # MPEG-TS CBR muxrate (> 6000 video + 768 audio + TS overhead)
     reconnect: { initial_backoff_ms: 1000, max_backoff_ms: 30000 }

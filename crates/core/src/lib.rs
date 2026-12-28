@@ -23,11 +23,14 @@ pub use config::{
 };
 pub use contracts::{
     AudioGainMatrix, ContingencyMode, DestinationAction, DestinationState, DestinationStatus,
-    EngineCommand, EngineStatus, IngestHealth, LivenessMetrics, AAC_FRAME_SAMPLES,
-    CANONICAL_AUDIO_SAMPLE_RATE_HZ, MAX_DISCRETE_CHANNELS,
+    EngineCommand, EngineStatus, IngestHealth, InputSyncStatus, LivenessMetrics,
+    OutputBufferStatus, SyncLevel, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+    MAX_DISCRETE_CHANNELS,
 };
-pub use delay::{validate_delays, DelayConfig, MAX_DELAY_MS};
+pub use delay::{validate_delays, DelayConfig, OutputBufferConfig, MAX_DELAY_MS};
 pub use error::CoreError;
 pub use media::{FrameRate, Resolution, VideoFormat};
 pub use redaction::redact_secrets;
-pub use srt_uri::{validate_rtmp_uri, validate_srt_uri};
+pub use srt_uri::{
+    validate_rtmp_uri, validate_srt_uri, with_default_srt_latency, DEFAULT_SRT_LATENCY_MS,
+};

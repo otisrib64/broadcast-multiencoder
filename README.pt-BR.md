@@ -43,17 +43,9 @@ Este projeto tenta pegar o melhor dos dois mundos: a liberdade do software e a c
 
 ## Aonde queremos chegar
 
-São metas grandes, de propósito. Nada da coluna da direita existe ainda, e nada tem data.
+A prioridade é qualificar **quatro ou oito programas SDI independentes**, cada um com 16 canais de áudio. Com oito programas e um perfil de vídeo por programa, a meta é distribuir oito encodes para 16, 24 ou 32 destinos. O consumo de CPU varia com as trilhas AAC de cada destino.
 
-| | Hoje | O sonho |
-|---|---|---|
-| **Entradas de vídeo** | Uma entrada SRT por programa, com 8 programas testados em um servidor | 8 a 16 entradas por servidor, misturando SDI, SRT, NDI, OMT e ST 2110 |
-| **Áudio** | Até 64 canais por programa no engine, 8 nos testes longos | 16 canais por programa, comprovados por dias em SDI de verdade |
-| **Processamento** | Uma GPU | Várias GPUs, com os programas distribuídos entre elas e transferidos quando uma falhar |
-| **Saídas** | SRT e RTMP | Também NDI, OMT e ST 2110 |
-| **Rede** | A que o sistema oferecer | Várias placas de rede: mídia separada do controle, e dois caminhos para o mesmo sinal |
-| **Operação** | API HTTP e métricas | Um dashboard organizado, com preview, medidores de áudio e alarmes de todos os programas |
-| **Imagem** | 1080p, SDR, 4:2:0 | 4K, HDR, 4:2:2 e 1080i nativo |
+Os testes de 27 horas usaram quatro programas SRT com oito canais cada. A captura DeckLink é experimental. O [piloto de 16 canais](docs/measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) apresentou perdas em 1080p59.94. A [conversão universal de vídeo](docs/video-roadmap.md) orienta a arquitetura de longo prazo.
 
 O que vem primeiro está nos [próximos passos](docs/roadmap.md).
 
@@ -87,7 +79,7 @@ A tela de espera entra cerca de um segundo depois, e os players não desconectam
 flowchart LR
   CAM[SRT sender] --> IN
   subgraph engine [One container per program]
-    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live or slate, never stops]
+    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live, freeze or slate, never stops]
     PGM --> ENC[One video encode<br/>one audio mix per destination]
     ENC --> A[RTMP pipeline]
     ENC --> B[RTMP pipeline]
@@ -101,7 +93,7 @@ flowchart LR
 
 | Quando isto acontece | O público recebe |
 |---|---|
-| Quem envia o sinal cai ou congela | A tela de espera, depois do tempo que você definir, e o ao vivo de volta quando a entrada estabilizar |
+| Quem envia o sinal cai ou congela | Por padrão o último quadro fica no ar e o áudio disponível continua. A demonstração usa cartela e silêncio |
 | Um destino cai | Nada muda nos outros. Ele reconecta sozinho, começando em um keyframe |
 | Um destino está lento demais | Um salto até o próximo keyframe, em vez de imagem quebrada |
 | O relógio de quem envia está desviando | O áudio é reamostrado e a imagem desliza um quadro por vez |
@@ -116,7 +108,7 @@ flowchart LR
   <img src="docs/images/audio-matrix-light.svg" alt="Oito canais do programa alimentando três destinos, cada um com seu mix">
 </picture>
 
-Todos os destinos recebem o mesmo vídeo. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
+Destinos com o mesmo perfil compartilham o vídeo codificado. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
 
 ## Testado na base da pancada
 
@@ -144,7 +136,7 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 | Cenas, overlays, captura de tela | **Sim** | Não: ele entra depois do seu switcher ou do OBS |
 | Roda sem monitor, um container por programa | Precisa de sessão gráfica | **Sim** |
 | Áudio | 6 mixes, até 7.1 | **Até 64 canais discretos, um mix por destino** |
-| Entrada | Quase tudo | Só SRT. SDI está nos [planos](docs/roadmap.md) |
+| Entrada | Quase tudo | SRT e [SDI experimental](docs/hardware.md#decklink-qualification) |
 | Controle | Janela própria, WebSocket | HTTP, WebSocket e Prometheus. Ainda sem tela |
 | Maturidade | **Anos no ar** | Pré-lançamento |
 

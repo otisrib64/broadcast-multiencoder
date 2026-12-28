@@ -2,6 +2,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -22,6 +23,10 @@ const USAGE: &str = "Usage:
   BME_STATE_DIR keeps audio changes made through the API across restarts";
 const DEFAULT_API_BIND: &str = "127.0.0.1:9100";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Beyond the grace period, and within the 10 s that the container runtime waits before it kills.
+const RELEASE_LIMIT: Duration = Duration::from_secs(8);
+/// After a failure the program is off air until the restart, so there is nothing to wait for.
+const RELEASE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(2);
 
 fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
     let profiles: serde_json::Map<String, serde_json::Value> = cfg
@@ -79,6 +84,7 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
             "audio_ms": cfg.delays.audio_ms,
             "net_av_offset_ms": cfg.delays.net_av_offset_ms(),
         },
+        "output_buffer": cfg.output_buffer,
         "video_profiles": profiles,
         "audio_bus": {
             "sample_rate_hz": CANONICAL_AUDIO_SAMPLE_RATE_HZ,
@@ -150,6 +156,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             () = shutdown_signal() => Ok(()),
         }
     });
+    limit_release_time(&outcome);
     engine.stop(SHUTDOWN_GRACE);
     runtime.shutdown_timeout(Duration::from_secs(1));
     log_event(
@@ -160,6 +167,32 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     outcome
 }
 
+/// Releasing a pipeline waits for its threads, and one held inside the GPU driver may never return.
+/// The process must still end, or nothing would restart it.
+fn limit_release_time(outcome: &Result<()>) {
+    let error = outcome
+        .as_ref()
+        .err()
+        .map(|err| redact_secrets(&format!("{err:#}")));
+    let limit = if error.is_some() {
+        RELEASE_LIMIT_AFTER_FAILURE
+    } else {
+        RELEASE_LIMIT
+    };
+    thread::spawn(move || {
+        thread::sleep(limit);
+        log_event(
+            Level::Error,
+            "release_stuck",
+            json!({ "error": error, "limit_ms": limit.as_millis() as u64 }),
+        );
+        flush_logs();
+        // SAFETY: ends the process at once. A normal exit would run the destructors of the very
+        // libraries that are stuck.
+        unsafe { libc::_exit(1) }
+    });
+}
+
 fn dispatch(args: &[String]) -> Result<()> {
     let [command, path, options @ ..] = args else {
         bail!("expected a subcommand and a config path\n{USAGE}");
@@ -167,6 +200,7 @@ fn dispatch(args: &[String]) -> Result<()> {
     let cfg = ProgramConfig::from_file(path)?;
     match (command.as_str(), options) {
         ("validate", []) => {
+            bme_engine::ensure_supported(&cfg)?;
             let summary = json!({
                 "operation": "config_validate",
                 "status": "ok",
@@ -222,10 +256,11 @@ mod tests {
 
     #[test]
     fn summarizes_8ch_cbr_baseline_with_delays_and_separate_transport_bitrate() {
-        let cfg = ProgramConfig::from_yaml_str(include_str!(
-            "../../../config/examples/program-4x-8ch-cbr.yaml"
-        ))
-        .expect("valid 8ch CBR config");
+        let yaml = include_str!("../../../config/examples/program-4x-8ch-cbr.yaml").replace(
+            "audio_format: aac-4x2",
+            "transport_bitrate_kbps: 8000\n    audio_format: aac-4x2",
+        );
+        let cfg = ProgramConfig::from_yaml_str(&yaml).expect("valid 8ch CBR config");
         let summary = summarize_plan(&cfg);
         assert_eq!(summary["audio_bus"]["channel_count"], 8);
         assert_eq!(summary["delays"]["audio_ms"], 40);
