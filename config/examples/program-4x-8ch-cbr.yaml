@@ -11,7 +11,7 @@ input:
   mode: listener
   port_env: PGM1_SRT_IN_PORT
   passphrase_env: PGM1_SRT_IN_PASSPHRASE
-  latency_ms: 200
+  latency_ms: 300
   video: { format: 1080p5994, color: bt709-limited }
   audio_map:
     - { track: 0, channel: 0, to: 1 }

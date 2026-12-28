@@ -9,7 +9,7 @@ input:
   type: srt
   mode: listener
   port_env: DEMO_SRT_IN_PORT
-  latency_ms: 200
+  latency_ms: 300
   video: { format: 720p5994, color: bt709-limited }
   audio_map:
     - { track: 0, channel: 0, to: 1 }

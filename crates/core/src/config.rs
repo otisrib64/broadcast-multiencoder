@@ -93,7 +93,7 @@ pub enum SrtMode {
 }
 
 fn default_latency_ms() -> u32 {
-    200
+    crate::srt_uri::DEFAULT_SRT_LATENCY_MS
 }
 
 fn default_reserve_ms() -> u32 {
@@ -1092,7 +1092,7 @@ mod tests {
             ),
             (
                 "SRT window beyond what the socket accepts",
-                "latency_ms: 200",
+                "latency_ms: 300",
                 "latency_ms: 4294967295",
             ),
             (

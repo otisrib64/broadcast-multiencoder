@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use bme_core::config::{next_backoff_ms, InputType, SrtMode};
 use bme_core::{
-    redact_secrets, validate_rtmp_uri, validate_srt_uri, ChromaSubsampling, CoreError,
-    DestinationConfig, DestinationProtocol, ProgramConfig, ReconnectPolicy, VideoCodec,
-    VideoEncoder,
+    redact_secrets, validate_rtmp_uri, validate_srt_uri, with_default_srt_latency,
+    ChromaSubsampling, CoreError, DestinationConfig, DestinationProtocol, ProgramConfig,
+    ReconnectPolicy, VideoCodec, VideoEncoder,
 };
 
 /// Quick enough that the peer's next attempt lands.
@@ -167,7 +167,7 @@ pub fn destination_endpoint(
         None => None,
     };
     let uri = match (&dest.protocol, &key) {
-        (DestinationProtocol::Srt, _) => validate_srt_uri(&base)?.to_string(),
+        (DestinationProtocol::Srt, _) => with_default_srt_latency(validate_srt_uri(&base)?),
         (_, Some(key)) => format!("{}/{key}", base.trim_end_matches('/')),
         (_, None) => base,
     };
