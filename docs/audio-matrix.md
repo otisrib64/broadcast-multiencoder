@@ -56,7 +56,7 @@ The analyzer inspects TS continuity, PCR and all eight AAC timelines. Deep check
 
 ## Embedded SDI
 
-The experimental input uses GStreamer DeckLink video and embedded audio sources on the same sub-device. Select the profile and connector in Desktop Video before starting the engine. The host needs compatible drivers, runtime libraries, device permissions and a free capture input. A container also needs access to those resources. The plugin alone cannot provide them. Verify the index after hardware or profile changes.
+The experimental input uses GStreamer DeckLink video and embedded audio sources on the same sub-device. Choose the card, the connector and the mode as described in [DeckLink cards](decklink.md). The host needs compatible drivers, runtime libraries, device permissions and a free capture input. A container also needs access to those resources. The plugin alone cannot provide them. Verify the index after hardware or profile changes.
 
 Example input section swapping embedded channels 1 and 16 into program positions 2 and 1. Map all remaining positions explicitly for a full 16-channel bus.
 

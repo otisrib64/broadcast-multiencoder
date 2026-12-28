@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use bme_core::config::{next_backoff_ms, InputType, SrtMode};
+use bme_core::decklink::{DecklinkCard, IndependentInputs};
 use bme_core::{
     redact_secrets, validate_rtmp_uri, validate_srt_uri, with_default_srt_latency,
     ChromaSubsampling, CoreError, DestinationConfig, DestinationProtocol, ProgramConfig,
@@ -127,18 +128,27 @@ fn passphrase(lookup: EnvLookup, name: Option<&String>) -> Result<Option<String>
 
 pub enum InputSource {
     Srt(Endpoint),
-    Decklink(u16),
+    Decklink(DecklinkInput),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecklinkInput {
+    pub device: u16,
+    /// Mode to put the card in. `None` leaves the card as it is.
+    pub mode: Option<IndependentInputs>,
 }
 
 pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSource, CoreError> {
     if cfg.input.input_type == InputType::Decklink {
-        return cfg
+        let device = cfg.input.decklink_device().ok_or_else(|| {
+            CoreError::invalid_field("input.device_number", "required for DeckLink")
+        })?;
+        let mode = cfg
             .input
-            .device_number
-            .map(InputSource::Decklink)
-            .ok_or_else(|| {
-                CoreError::invalid_field("input.device_number", "required for DeckLink")
-            });
+            .card
+            .filter(|_| cfg.input.apply_card_profile)
+            .and_then(DecklinkCard::independent_inputs);
+        return Ok(InputSource::Decklink(DecklinkInput { device, mode }));
     }
     let input = &cfg.input;
     let uri = match input.mode {

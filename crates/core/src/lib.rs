@@ -6,6 +6,7 @@
 pub mod audio_mapping;
 pub mod config;
 pub mod contracts;
+pub mod decklink;
 pub mod delay;
 pub mod error;
 pub mod media;

@@ -11,6 +11,7 @@
 | Know what viewers see when the input fails | [Contingency](contingency.md) |
 | Tune SRT and RTMP outputs | [Outputs](outputs-srt-rtmp.md) |
 | Choose and prepare a server | [Hardware](hardware.md) |
+| Capture SDI with a Blackmagic card | [DeckLink cards](decklink.md) |
 | Plan four or eight SDI programs | [DeckLink qualification](hardware.md#decklink-qualification) |
 | Estimate encoder and network load | [Capacity model](architecture.md#capacity-model) |
 | Qualify video formats and codecs | [Video plan](video-roadmap.md) |

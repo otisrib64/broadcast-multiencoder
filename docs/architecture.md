@@ -43,7 +43,7 @@ flowchart LR
 
 | Part | Source | Responsibility |
 |---|---|---|
-| Ingest | `ingest.rs`, `psi.rs` | DeckLink capture or SRT session, PID order and decode |
+| Ingest | `ingest.rs`, `ingest/decklink.rs`, `psi.rs` | DeckLink capture or SRT session, PID order and decode |
 | Input clock | `input_clock.rs` | Smooths the arrival of the sender's clock (pure, unit tested) |
 | Sync alarm | `av_sync.rs` | Compares internal timing corrections for audio and video |
 | Program | `program.rs`, `encoder.rs`, `mixer.rs` | Compositing, encoders, audio matrix |

@@ -7,7 +7,7 @@
 | NVIDIA RTX 4070 Ti (12 GB) | 8 programs at 1080p59.94 at the same time, and 4 programs for 27 h ([measurements](measurements.md)) |
 | CPU only (OpenH264) | Works: 0.5–0.75 core per program at 1080p59.94 on a laptop |
 | Other NVENC cards | Expected to work, not tested |
-| Blackmagic DeckLink | Experimental GStreamer branches constructed in software. No physical capture results |
+| Blackmagic DeckLink | Experimental GStreamer branches constructed in software. No physical capture results. [Models](decklink.md#models) |
 
 Have another card? [A report](../CONTRIBUTING.md) helps, even when everything works.
 

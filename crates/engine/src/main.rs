@@ -78,6 +78,7 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
             "format": cfg.input.video.format,
             "color": cfg.input.video.color.as_str(),
             "latency_ms": cfg.input.latency_ms,
+            "decklink_device": cfg.input.decklink_device(),
         },
         "delays": {
             "video_ms": cfg.delays.video_ms,

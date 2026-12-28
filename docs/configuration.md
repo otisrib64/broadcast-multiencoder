@@ -22,7 +22,10 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | Field | Values | Meaning |
 |---|---|---|
 | `type` | `srt`, `decklink` | DeckLink is an experimental SDI capture path |
-| `device_number` | zero-based integer | Required for DeckLink. Selects the same sub-device for video and embedded audio. [Routing and requirements](audio-matrix.md#embedded-sdi) |
+| `card` | `duo_2`, `quad_2`, `8k_pro_g2`… | DeckLink model. Checks the connector and the picture format. [All models](decklink.md#models) |
+| `connector` | from 1 | DeckLink: the SDI number on the card, with `card`. Only when it is the single Blackmagic device in the machine |
+| `device_number` | zero-based integer | DeckLink: the device itself, instead of `connector` |
+| `apply_card_profile` | default `false` | DeckLink: puts the card in the mode where every connector is an input. [Read this first](decklink.md#card-mode) |
 | `mode` | `listener` (default), `caller` | Wait for the sender, or call it |
 | `port_env` | variable name | UDP port, for `listener` |
 | `url_env` | variable name | `srt://` address, for `caller` |

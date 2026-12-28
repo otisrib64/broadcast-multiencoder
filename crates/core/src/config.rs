@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
+use crate::decklink::DecklinkCard;
 use crate::delay::{validate_delays, DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 use crate::media::{FrameRate, Resolution, VideoFormat};
@@ -62,6 +63,14 @@ pub struct InputConfig {
     pub input_type: InputType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_number: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<DecklinkCard>,
+    /// SDI number printed on the card, instead of `device_number`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<u8>,
+    /// Puts the card in the mode where every connector is an input. The card keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apply_card_profile: bool,
     #[serde(default)]
     pub mode: SrtMode,
     /// UDP port for `mode: listener`.
@@ -82,6 +91,61 @@ pub struct InputConfig {
     pub video: InputVideoConfig,
     #[serde(default)]
     pub audio_map: Vec<AudioMapEntry>,
+}
+
+impl InputConfig {
+    /// Device number to open, given directly or through the card's connector.
+    pub fn decklink_device(&self) -> Option<u16> {
+        self.device_number
+            .or_else(|| self.card?.device_number(self.connector?))
+    }
+
+    fn has_decklink_fields(&self) -> bool {
+        self.device_number.is_some()
+            || self.card.is_some()
+            || self.connector.is_some()
+            || self.apply_card_profile
+    }
+
+    fn validate_decklink(&self) -> Result<(), CoreError> {
+        let invalid = |field, reason: String| Err(CoreError::invalid_field(field, reason));
+        if self.device_number.is_some() == self.connector.is_some() {
+            return invalid(
+                "input.device_number",
+                "DeckLink needs either device_number or card with connector".into(),
+            );
+        }
+        if self.decklink_device().is_none() {
+            return invalid(
+                "input.connector",
+                "needs card, and an SDI input that this card has".into(),
+            );
+        }
+        if let Some(card) = self.card.filter(|card| !card.supports(&self.video.format)) {
+            return invalid(
+                "input.video.format",
+                format!("{card:?} does not capture {}", self.video.format),
+            );
+        }
+        let has_card_profile = self
+            .card
+            .and_then(DecklinkCard::independent_inputs)
+            .is_some();
+        if self.apply_card_profile && !has_card_profile {
+            return invalid(
+                "input.apply_card_profile",
+                "needs a card with more than one mode".into(),
+            );
+        }
+        let is_embedded = |entry: &AudioMapEntry| entry.track == 0 && entry.channel < 16;
+        if !self.audio_map.iter().all(is_embedded) {
+            return invalid(
+                "input.audio_map",
+                "DeckLink uses track 0 and channels 0..=15".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,26 +614,11 @@ impl ProgramConfig {
     fn validate_input(&self) -> Result<(), CoreError> {
         let input = &self.input;
         if input.input_type == InputType::Decklink {
-            if input.device_number.is_none() {
-                return Err(CoreError::invalid_field(
-                    "input.device_number",
-                    "required for DeckLink",
-                ));
-            }
-            if input
-                .audio_map
-                .iter()
-                .any(|entry| entry.track != 0 || entry.channel >= 16)
-            {
-                return Err(CoreError::invalid_field(
-                    "input.audio_map",
-                    "DeckLink uses track 0 and channels 0..=15",
-                ));
-            }
-        } else if input.device_number.is_some() {
+            input.validate_decklink()?;
+        } else if input.has_decklink_fields() {
             return Err(CoreError::invalid_field(
-                "input.device_number",
-                "requires DeckLink",
+                "input.type",
+                "device_number, card, connector and apply_card_profile require DeckLink",
             ));
         }
         let env_refs = [
@@ -867,6 +916,74 @@ mod tests {
         assert!(cfg.validate_input().is_err());
         cfg.input.audio_map[0].channel = 0;
         cfg.input.audio_map[0].track = 1;
+        assert!(cfg.validate_input().is_err());
+    }
+
+    #[test]
+    fn validates_decklink_card_and_connector() {
+        let check = |fields: &str, format: &str| {
+            let mut cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+            let mut input = serde_json::to_value(&cfg.input).unwrap();
+            input["type"] = "decklink".into();
+            input["video"]["format"] = format.into();
+            input["audio_map"] = serde_json::json!([{ "track": 0, "channel": 0, "to": 1 }]);
+            let extra: serde_json::Value = serde_json::from_str(fields).unwrap();
+            for (name, value) in extra.as_object().unwrap() {
+                input[name] = value.clone();
+            }
+            cfg.input = serde_json::from_value(input).unwrap();
+            cfg.validate_input()
+                .ok()
+                .and_then(|()| cfg.input.decklink_device())
+        };
+        let cases = [
+            (r#"{"device_number": 5}"#, "1080p5994", Some(5)),
+            (r#"{"card": "duo_2", "connector": 2}"#, "1080p5994", Some(2)),
+            (
+                r#"{"card": "quad_2", "connector": 8}"#,
+                "1080i5994",
+                Some(7),
+            ),
+            (
+                r#"{"card": "8k_pro_g2", "device_number": 6}"#,
+                "2160p5994",
+                Some(6),
+            ),
+            (
+                r#"{"card": "duo_2", "connector": 1, "apply_card_profile": true}"#,
+                "1080p50",
+                Some(0),
+            ),
+            (r#"{}"#, "1080p5994", None),
+            (r#"{"connector": 1}"#, "1080p5994", None),
+            (r#"{"card": "duo_2"}"#, "1080p5994", None),
+            (r#"{"card": "duo_2", "connector": 5}"#, "1080p5994", None),
+            (
+                r#"{"card": "duo_2", "connector": 1, "device_number": 0}"#,
+                "1080p5994",
+                None,
+            ),
+            (r#"{"card": "duo_2", "connector": 1}"#, "2160p30", None),
+            (
+                r#"{"device_number": 0, "apply_card_profile": true}"#,
+                "1080p5994",
+                None,
+            ),
+            (
+                r#"{"card": "sdi_4k", "connector": 1, "apply_card_profile": true}"#,
+                "1080p5994",
+                None,
+            ),
+        ];
+        for (fields, format, expected) in cases {
+            assert_eq!(check(fields, format), expected, "{fields} {format}");
+        }
+    }
+
+    #[test]
+    fn rejects_decklink_fields_on_srt() {
+        let mut cfg = ProgramConfig::from_yaml_str(EXAMPLE_YAML).unwrap();
+        cfg.input.card = Some(DecklinkCard::Duo2);
         assert!(cfg.validate_input().is_err());
     }
 
