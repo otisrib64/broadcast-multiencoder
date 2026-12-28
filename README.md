@@ -21,6 +21,14 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 > [!WARNING]
 > **Pre-release.** It has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
 
+## Picture quality, next to OBS
+
+<img src="docs/images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8.">
+
+Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality metric from Netflix, against [OBS Studio](https://obsproject.com) 33.0.3 on one RTX 4070 Ti. [Method and more results](docs/measurements.md#picture-quality-next-to-obs)
+
+These tests are recent, from December 2026. The project changes all the time, and so will the numbers. Questions about them? [Get in touch](#contributing). Ran your own? [Send your numbers](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml): they help the project, whatever they show.
+
 ## Why it exists
 
 Live production has outgrown one picture and one stereo pair. The same show leaves in several languages, for several platforms, for hours or days. Nobody should have to sit and watch the encoder.
@@ -125,7 +133,7 @@ Four programs ran for 27 h on one RTX 4070 Ti. Two of the senders had clocks tha
 | Recovered failures | 162 of 162. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
 | Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
 | Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
-| Picture quality against OBS-like NVENC settings | A tie |
+| Picture quality against OBS Studio | [A tie at 1080p, about 3 VMAF points behind at 720p](docs/measurements.md#picture-quality-next-to-obs) |
 
 CI repeats the failure tests on every change, against the production image itself. [All measurements](docs/measurements.md)
 

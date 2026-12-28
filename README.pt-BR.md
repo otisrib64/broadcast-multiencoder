@@ -21,6 +21,14 @@ O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.o
 > [!WARNING]
 > **Pré-lançamento.** Ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
 
+## Qualidade de imagem, ao lado do OBS
+
+<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8.">
+
+Notas medidas com o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix, contra o [OBS Studio](https://obsproject.com) 33.0.3, em uma RTX 4070 Ti. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
+
+Os testes são recentes, de dezembro de 2026. O projeto está sempre mudando, e os números vão mudar junto. Ficou com alguma dúvida sobre eles? [Entre em contato](#como-ajudar). Fez os seus próprios testes? [Mande os seus números](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml): eles ajudam o projeto, seja qual for o resultado.
+
 ## Por que ele existe
 
 A transmissão ao vivo já não cabe em uma imagem e um par estéreo. O mesmo programa sai em vários idiomas, para várias plataformas, por horas ou dias. Ninguém deveria precisar ficar vigiando o encoder.
@@ -125,7 +133,7 @@ Quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tin
 | Falhas recuperadas | 162 de 162. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
 | Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
 | Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
-| Qualidade de imagem contra NVENC configurado como no OBS | Empate |
+| Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 3 pontos de VMAF atrás em 720p](docs/measurements.md#picture-quality-next-to-obs) |
 
 O CI repete os testes de falha a cada mudança, na própria imagem de produção. [Todas as medições](docs/measurements.md)
 

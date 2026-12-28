@@ -1,4 +1,4 @@
-"""Generate the README cover and the social preview. Text becomes outlines because GitHub loads no web fonts.
+"""Generate the README cover, the quality chart, and the social preview. Text becomes outlines because GitHub loads no web fonts.
 
 uv run --with fonttools --with brotli docs/images/build_cover.py <fonts-dir>
 """
@@ -32,6 +32,29 @@ COPY = {
         "title": "broadcast-multiencoder: várias entradas, muitos canais de áudio, várias saídas. Encoder ao vivo de código aberto para Linux, em Rust e GStreamer, feito com IA.",
         "tagline": "Encoder ao vivo de código aberto para Linux. Rust e GStreamer. Feito com IA.",
         "columns": [("Várias entradas", "SRT hoje, SDI planejado"), ("Muitos canais de áudio", "Mapeados e mixados no ar pela API"), ("Várias saídas", "SRT e RTMP, cada uma isolada")],
+    },
+}
+
+# VMAF of (this project, OBS), from docs/measurements.md.
+QUALITY = [
+    ("1080p59.94", "6 Mbps", [("H.264", "#e0d21a", 81.0, 80.9), ("H.265", "#16c8d2", 81.9, 82.2), ("AV1", "#1fc83c", 82.9, 83.0)]),
+    ("720p59.94", "3 Mbps", [("H.264", "#e0d21a", 68.7, 71.7), ("H.265", "#16c8d2", 69.7, 72.9), ("AV1", "#1fc83c", 70.8, 73.8)]),
+]
+QUALITY_HEIGHT, BAR_LEFT, BAR_WIDTH, BAR_HEIGHT = 540, 92, 392, 32
+QUALITY_COPY = {
+    "": {
+        "title": "Picture quality in VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8.",
+        "heading": "Picture quality, next to OBS",
+        "scale": "VMAF score, from 0 to 100. Higher is better. Same graphics card, video, and settings.",
+        "verdicts": ("A tie: less than 1 point apart", "OBS leads by about 3 points. Next to improve"),
+        "decimal": ".",
+    },
+    ".pt-BR": {
+        "title": "Qualidade de imagem em VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8.",
+        "heading": "Qualidade de imagem, ao lado do OBS",
+        "scale": "Nota VMAF, de 0 a 100. Maior é melhor. Mesma placa de vídeo, mesmo vídeo, mesmos ajustes.",
+        "verdicts": ("Empate: menos de 1 ponto de diferença", "OBS uns 3 pontos à frente. É o próximo a melhorar"),
+        "decimal": ",",
     },
 }
 
@@ -106,8 +129,47 @@ def cover(copy: dict, height: int, animated: bool) -> str:
 '''
 
 
+def score_bar(x: float, y: float, name: str, color: str, score: float, decimal: str) -> str:
+    end, middle = x + BAR_WIDTH * score / 100, y + BAR_HEIGHT / 2
+    flow = f"M{x + 212} {middle}H{end:.1f}"
+    return (f'<rect x="{x}" y="{y}" width="{BAR_WIDTH}" height="{BAR_HEIGHT}" fill="{SLOT}"/>'
+            f'<g class="b"><rect x="{x}" y="{y}" width="{end - x:.1f}" height="{BAR_HEIGHT}" fill="{color}"/>'
+            f'<path class="s" d="{flow}" stroke="{GROUND}" stroke-opacity=".3" stroke-width="{BAR_HEIGHT}"/></g>'
+            f'{text(SANS, x + 12, y + 22, 17, GROUND, name)}'
+            f'{text(CONDENSED, x + BAR_WIDTH + 14, y + 28, 34, WHITE, f"{score:.1f}".replace(".", decimal))}')
+
+
+def quality(copy: dict) -> str:
+    body = ""
+    for left, (raster, bitrate, codecs), verdict in zip((54, 680), QUALITY, copy["verdicts"]):
+        body += text(CONDENSED, left, 188, 34, WHITE, f"{raster.replace('.', copy['decimal'])}, {bitrate}")
+        for row, (codec, color, ours, obs) in enumerate(codecs):
+            y = 212 + row * 88
+            body += (text(CONDENSED, left, y + 45, 34, WHITE, codec)
+                     + score_bar(left + BAR_LEFT, y, "Broadcast Multi-Encoder", color, ours, copy["decimal"])
+                     + score_bar(left + BAR_LEFT, y + BAR_HEIGHT + 4, "OBS Studio", SOFT, obs, copy["decimal"]))
+        body += text(SANS, left, 500, 21, WHITE, verdict)
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {QUALITY_HEIGHT}" role="img" aria-labelledby="t">
+<title id="t">{copy["title"]}</title>
+<style>
+.s{{stroke-dasharray:8 52;animation:flow 2.4s linear infinite}}
+.b{{transform-box:fill-box;transform-origin:left;animation:grow 1.2s ease-out}}
+@keyframes flow{{from{{stroke-dashoffset:60}}to{{stroke-dashoffset:0}}}}
+@keyframes grow{{from{{transform:scaleX(0)}}to{{transform:scaleX(1)}}}}
+@media (prefers-reduced-motion:reduce){{.s,.b{{animation:none}}}}
+</style>
+<rect width="{WIDTH}" height="{QUALITY_HEIGHT}" fill="{GROUND}"/>
+{text(CONDENSED, 50, 84, 66, WHITE, copy["heading"])}
+{text(SANS, 54, 126, 24, SOFT, copy["scale"])}
+{body}
+</svg>
+'''
+
+
 images = Path(__file__).parent
 for language, copy in COPY.items():
     (images / f"cover{language}.svg").write_text(cover(copy, HEIGHT, animated=True), encoding="utf-8")
+for language, copy in QUALITY_COPY.items():
+    (images / f"quality{language}.svg").write_text(quality(copy), encoding="utf-8")
 if len(sys.argv) > 2:  # static 1280x640 page, to be rendered into social-preview.png
     Path(sys.argv[2]).write_text(f'<style>body{{margin:0}}svg{{display:block}}</style>{cover(COPY[""], 640, animated=False)}', encoding="utf-8")

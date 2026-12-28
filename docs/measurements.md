@@ -1,6 +1,6 @@
 # Measurements
 
-December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
+December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Unless a section says otherwise, every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
 
 **Not measured:** a real SRT receiver, any other GPU, and DeckLink.
 
@@ -85,6 +85,26 @@ That run also reported five sync problems, about 12 s each. They came from the t
 | touchdown_pass, 10 Mbps | 96.5 / 34.9 dB | 96.2 / 35.8 dB |
 
 The two metrics disagree, so call it a tie. Multipass, adaptive quantization, and lookahead did not improve both at once, so the encoder settings stay as they are.
+
+## Picture quality, next to OBS
+
+27 December 2026. OBS Studio 33.0.3 and the development image of [#23](https://github.com/otisrib64/broadcast-multiencoder/pull/23) encoded the same video on the same RTX 4070 Ti: CBR, preset `p5`, tune `hq`, two B-frames, a keyframe every 2 s. Mean [VMAF](https://github.com/Netflix/vmaf) (`vmaf_v0.6.1`), this project / OBS:
+
+| Format and bitrate | H.264 | H.265 | AV1 |
+|---|---|---|---|
+| 1080p59.94, 3 Mbps | 68.9 / 67.9 | 72.7 / 73.5 | 74.1 / 74.6 |
+| 1080p59.94, 4.5 Mbps | 76.6 / 76.6 | 78.8 / 79.4 | 79.8 / 80.1 |
+| 1080p59.94, 6 Mbps | 81.0 / 80.9 | 81.9 / 82.2 | 82.9 / 83.0 |
+| 1080p59.94, 8 Mbps | 84.0 / 84.0 | 84.2 / 84.5 | 85.4 / 85.5 |
+| 1080p59.94, 12 Mbps | 87.4 / 87.2 | - | - |
+| 720p59.94, 3 Mbps | 68.7 / 71.7 | 69.7 / 72.9 | 70.8 / 73.8 |
+| 720p59.94, 4.5 Mbps | 74.5 / 77.4 | - | - |
+
+- **1080p is a tie.** Presets `p1` to `p7`, zero to four B-frames, lookahead, and low latency stay within 1 point too, except H.264 with three or four B-frames, where this project is 1.2 points ahead.
+- **At 720p OBS is about 3 points ahead.** The likely cause is the filter that shrinks the picture: bilinear here, bicubic in OBS.
+- With adaptive quantization and multipass on, OBS scored 0.7 to 4.8 points lower in H.264, and moved less than 1 point in H.265 and AV1.
+
+The source has 960 pictures in eight scenes of 2 s: two from Big Buck Bunny, the public test clips RitualDance, TunnelFlag, CrowdRun, and WorldCup, one of generated patterns, and one still. All in 8-bit 4:2:0. Every picture carries a number, so each one was compared with its own original. The 720p outputs were scaled back to 1080p before scoring. The scripts for this test are not in the repository yet. One short source on one card does not settle the matter: [send your own numbers](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml).
 
 ## Network
 
