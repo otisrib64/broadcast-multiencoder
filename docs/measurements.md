@@ -95,6 +95,30 @@ RTX 4070 Ti, 26 December 2026, with the [output buffer](configuration.md#output_
 
 One hour does not show slow leaks, and the receiver was software.
 
+## Twelve hours of everything at once
+
+RTX 4070 Ti, night of 27 to 28 December 2026, with the code of the next version. Five programs sent SRT and RTMP to a receiver in another container, one latency probe ran all the time, and one more slot ran 44 rounds of the short tests. Program 1 had a failure every 5 min; program 5 had a deliberately uneven sender.
+
+| | Result |
+|---|---|
+| Programs restarted | 0 |
+| One-minute recordings of the four programs without failures | 5737, all passed |
+| Failures recovered | 143 of 143, 1.2 s at worst |
+| Total latency, picture, buffer on | 764 ms at the start, 765 ms at the end |
+| Memory, programs without failures | at most 5 MB of growth |
+| Memory, program with failures | 656 MB in the first hour, then 720 to 730 MB |
+| Short tests | 1254 passed, 4 failed |
+
+**Every failed check was traced to the test itself**, and the tests were corrected:
+
+| What failed | Why | How we know |
+|---|---|---|
+| Sound level of program 1, in 3 moments | The engine was catching up after a hang and played 0.25% faster. The test measured only the exact frequency | Every tone of the 6 recordings is there at the right level |
+| Alignment of the audio tracks, 3 times | A recording can start and end in the middle of a group of packets. The test accepted one of the two, not both | Under load, 4 of 105 new connections started that way, with right timestamps and no gap |
+| Packets lost on the bad network, once | The 120 ms SRT window was too short for that network | Plain SRT, without the engine, lost packets in 8 of 10 runs at 120 ms and in 0 of 5 at 300 ms |
+
+The original recordings of the last two were already overwritten, so those causes were reproduced and not read from the failure itself. The night also showed a real limitation: [late sound after a hang](roadmap.md#known-limitations).
+
 ## Memory after reconnections
 
 An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.
