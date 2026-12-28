@@ -23,7 +23,7 @@ O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.o
 
 ## Qualidade de imagem, ao lado do OBS
 
-<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8.">
+<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8. 1080p59,94 a 2 Mbps: H.264 56,2 e 56,7, H.265 65,1 e 65,8, AV1 66,2 e 66,9. 720p59,94 a 1 Mbps: H.264 42,5 e 43,6, H.265 48,0 e 52,1, AV1 49,1 e 52,3.">
 
 Notas medidas com o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix, contra o [OBS Studio](https://obsproject.com) 33.0.3, em uma RTX 4070 Ti. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
 

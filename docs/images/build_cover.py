@@ -39,21 +39,24 @@ COPY = {
 QUALITY = [
     ("1080p59.94", "6 Mbps", [("H.264", "#e0d21a", 81.0, 80.9), ("H.265", "#16c8d2", 81.9, 82.2), ("AV1", "#1fc83c", 82.9, 83.0)]),
     ("720p59.94", "3 Mbps", [("H.264", "#e0d21a", 68.7, 71.7), ("H.265", "#16c8d2", 69.7, 72.9), ("AV1", "#1fc83c", 70.8, 73.8)]),
+    ("1080p59.94", "2 Mbps", [("H.264", "#e0d21a", 56.2, 56.7), ("H.265", "#16c8d2", 65.1, 65.8), ("AV1", "#1fc83c", 66.2, 66.9)]),
+    ("720p59.94", "1 Mbps", [("H.264", "#e0d21a", 42.5, 43.6), ("H.265", "#16c8d2", 48.0, 52.1), ("AV1", "#1fc83c", 49.1, 52.3)]),
 ]
-QUALITY_HEIGHT, BAR_LEFT, BAR_WIDTH, BAR_HEIGHT = 540, 92, 392, 32
+QUALITY_HEIGHT, QUALITY_PITCH = 930, 390
+BAR_LEFT, BAR_WIDTH, BAR_HEIGHT = 92, 392, 32
 QUALITY_COPY = {
     "": {
-        "title": "Picture quality in VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8.",
+        "title": "Picture quality in VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8. 1080p59.94 at 2 Mbps: H.264 56.2 and 56.7, H.265 65.1 and 65.8, AV1 66.2 and 66.9. 720p59.94 at 1 Mbps: H.264 42.5 and 43.6, H.265 48.0 and 52.1, AV1 49.1 and 52.3.",
         "heading": "Picture quality, next to OBS",
         "scale": "VMAF score, from 0 to 100. Higher is better. Same graphics card, video, and settings.",
-        "verdicts": ("A tie: less than 1 point apart", "OBS leads by about 3 points. Next to improve"),
+        "verdicts": ("A tie: less than 1 point apart", "OBS leads by about 3 points. Next to improve", "Still a tie, at a third of the bitrate", "OBS leads by 1 to 4 points"),
         "decimal": ".",
     },
     ".pt-BR": {
-        "title": "Qualidade de imagem em VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8.",
+        "title": "Qualidade de imagem em VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8. 1080p59,94 a 2 Mbps: H.264 56,2 e 56,7, H.265 65,1 e 65,8, AV1 66,2 e 66,9. 720p59,94 a 1 Mbps: H.264 42,5 e 43,6, H.265 48,0 e 52,1, AV1 49,1 e 52,3.",
         "heading": "Qualidade de imagem, ao lado do OBS",
         "scale": "Nota VMAF, de 0 a 100. Maior é melhor. Mesma placa de vídeo, mesmo vídeo, mesmos ajustes.",
-        "verdicts": ("Empate: menos de 1 ponto de diferença", "OBS uns 3 pontos à frente. É o próximo a melhorar"),
+        "verdicts": ("Empate: menos de 1 ponto de diferença", "OBS uns 3 pontos à frente. É o próximo a melhorar", "Continua empatado, com um terço da taxa", "OBS de 1 a 4 pontos à frente"),
         "decimal": ",",
     },
 }
@@ -68,6 +71,11 @@ def text(font: TTFont, x: float, y: float, size: float, fill: str, value: str) -
         glyph.draw(TransformPen(pen, (scale, 0, 0, -scale, x, y)))
         x += glyph.width * scale
     return f'<path fill="{fill}" d="{pen.getCommands()}"/>'
+
+
+def text_width(font: TTFont, size: float, value: str) -> float:
+    glyphs, cmap = font.getGlyphSet(), font.getBestCmap()
+    return sum(glyphs[cmap[ord(char)]].width for char in value) * size / font["head"].unitsPerEm
 
 
 def curve(x1: float, y1: float, x2: float, y2: float) -> str:
@@ -131,24 +139,27 @@ def cover(copy: dict, height: int, animated: bool) -> str:
 
 def score_bar(x: float, y: float, name: str, color: str, score: float, decimal: str) -> str:
     end, middle = x + BAR_WIDTH * score / 100, y + BAR_HEIGHT / 2
-    flow = f"M{x + 212} {middle}H{end:.1f}"
+    flow = f"M{x + 212} {middle}H{end:.1f}" if end > x + 212 else ""
+    fits = x + 12 + text_width(SANS, 17, name) < end - 6
+    label = text(SANS, x + 12, y + 22, 17, GROUND, name) if fits else text(SANS, end + 10, y + 22, 17, WHITE, name)
     return (f'<rect x="{x}" y="{y}" width="{BAR_WIDTH}" height="{BAR_HEIGHT}" fill="{SLOT}"/>'
             f'<g class="b"><rect x="{x}" y="{y}" width="{end - x:.1f}" height="{BAR_HEIGHT}" fill="{color}"/>'
             f'<path class="s" d="{flow}" stroke="{GROUND}" stroke-opacity=".3" stroke-width="{BAR_HEIGHT}"/></g>'
-            f'{text(SANS, x + 12, y + 22, 17, GROUND, name)}'
+            f'{label}'
             f'{text(CONDENSED, x + BAR_WIDTH + 14, y + 28, 34, WHITE, f"{score:.1f}".replace(".", decimal))}')
 
 
 def quality(copy: dict) -> str:
     body = ""
-    for left, (raster, bitrate, codecs), verdict in zip((54, 680), QUALITY, copy["verdicts"]):
-        body += text(CONDENSED, left, 188, 34, WHITE, f"{raster.replace('.', copy['decimal'])}, {bitrate}")
+    for place, ((raster, bitrate, codecs), verdict) in enumerate(zip(QUALITY, copy["verdicts"])):
+        left, top = (54, 680)[place % 2], place // 2 * QUALITY_PITCH
+        body += text(CONDENSED, left, top + 188, 34, WHITE, f"{raster.replace('.', copy['decimal'])}, {bitrate}")
         for row, (codec, color, ours, obs) in enumerate(codecs):
-            y = 212 + row * 88
+            y = top + 212 + row * 88
             body += (text(CONDENSED, left, y + 45, 34, WHITE, codec)
                      + score_bar(left + BAR_LEFT, y, "Broadcast Multi-Encoder", color, ours, copy["decimal"])
                      + score_bar(left + BAR_LEFT, y + BAR_HEIGHT + 4, "OBS Studio", SOFT, obs, copy["decimal"]))
-        body += text(SANS, left, 500, 21, WHITE, verdict)
+        body += text(SANS, left, top + 500, 21, WHITE, verdict)
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {QUALITY_HEIGHT}" role="img" aria-labelledby="t">
 <title id="t">{copy["title"]}</title>
 <style>

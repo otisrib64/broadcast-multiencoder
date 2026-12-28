@@ -163,6 +163,27 @@ The two metrics disagree, so call it a tie. Multipass, adaptive quantization, an
 - **At 720p OBS is about 3 points ahead.** The likely cause is the filter that shrinks the picture: bilinear here, bicubic in OBS.
 - With adaptive quantization and multipass on, OBS scored 0.7 to 4.8 points lower in H.264, and moved less than 1 point in H.265 and AV1.
 
+### Low bitrates
+
+28 December 2026, same video, card, and settings, on the image that became [#23](https://github.com/otisrib64/broadcast-multiencoder/pull/23). VMAF, this project / OBS:
+
+| Format and bitrate | H.264 | H.265 | AV1 |
+|---|---|---|---|
+| 1080p59.94, 0.5 Mbps (not held) | 30.1 / 30.6 | 36.6 / 35.3 | 39.2 / 37.4 |
+| 1080p59.94, 1 Mbps | 33.5 / 33.1 | 47.1 / 48.5 | 47.9 / 48.6 |
+| 1080p59.94, 1.5 Mbps | 44.7 / 48.0 | 58.3 / 59.0 | 59.8 / 59.9 |
+| 1080p59.94, 2 Mbps | 56.2 / 56.7 | 65.1 / 65.8 | 66.2 / 66.9 |
+| 1080p59.94, 3 Mbps | 67.9 / 67.9 | 72.9 / 73.4 | 74.2 / 74.6 |
+| 720p59.94, 0.5 Mbps | 20.0 / 22.0 | 32.4 / 35.0 | 31.5 / 34.2 |
+| 720p59.94, 1 Mbps | 42.5 / 43.6 | 48.0 / 52.1 | 49.1 / 52.3 |
+| 720p59.94, 1.5 Mbps | 54.1 / 55.1 | 56.9 / 58.4 | 58.3 / 61.4 |
+| 720p59.94, 2 Mbps | 60.9 / 64.0 | 63.2 / 66.6 | 64.0 / 67.3 |
+
+- **1080p stays close to a tie**, within 2 points, except H.264 at 1.5 Mbps, where OBS is 3.3 points ahead.
+- **At 720p OBS leads everywhere**, by 1 to 4 points.
+- **The card does not go down to 0.5 Mbps at 1080p.** Both programs spent about 1 Mbps in H.264 and 0.75 Mbps in H.265 and AV1. In H.264 at 1 Mbps this project also went over, to 1.17 Mbps, against 1.06 in OBS. In the other rows both stayed within 9% of the bitrate asked for.
+- Four of these cases were recorded three more times on each side. The score of one case moved by up to 1.2 points.
+
 The source has 960 pictures in eight scenes of 2 s: two from Big Buck Bunny, the public test clips RitualDance, TunnelFlag, CrowdRun, and WorldCup, one of generated patterns, and one still. All in 8-bit 4:2:0. Every picture carries a number, so each one was compared with its own original. The 720p outputs were scaled back to 1080p before scoring. The scripts for this test are not in the repository yet. One short source on one card does not settle the matter: [send your own numbers](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml).
 
 ## Network
