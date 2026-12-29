@@ -6,9 +6,10 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use bme_core::{redact_secrets, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
+use bme_core::{redact_secrets, PreviousRun, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 use bme_engine::api::router;
 use bme_engine::engine::Engine;
+use bme_engine::run_record::RunRecord;
 use bme_service::{check_exposure, flush_logs, log_event, shutdown_signal, ApiToken, Level};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -85,6 +86,7 @@ fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
             "net_av_offset_ms": cfg.delays.net_av_offset_ms(),
         },
         "output_buffer": cfg.output_buffer,
+        "on_restart": cfg.on_restart,
         "video_profiles": profiles,
         "audio_bus": {
             "sample_rate_hz": CANONICAL_AUDIO_SAMPLE_RATE_HZ,
@@ -120,6 +122,27 @@ fn parse_run_options(args: &[String]) -> Result<RunOptions> {
     Ok(options)
 }
 
+fn redacted(err: &anyhow::Error) -> String {
+    redact_secrets(&format!("{err:#}"))
+}
+
+/// A run that follows a failure is worth attention: nobody asked for it.
+fn log_start(cfg: &ProgramConfig, options: &RunOptions, previous_run: &PreviousRun) {
+    let level = match previous_run {
+        PreviousRun::Unknown | PreviousRun::Clean => Level::Info,
+        PreviousRun::Failed { .. } | PreviousRun::Interrupted => Level::Warn,
+    };
+    log_event(
+        level,
+        "engine_started",
+        json!({
+            "program": cfg.program.id,
+            "api": options.api_bind.to_string(),
+            "previous_run": previous_run,
+        }),
+    );
+}
+
 fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     let token = ApiToken::from_env().map_err(|e| anyhow!(e))?;
     check_exposure(options.api_bind, token.as_ref()).map_err(|e| anyhow!(e))?;
@@ -135,12 +158,15 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     let state_dir = env::var_os("BME_STATE_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
-    let engine = Engine::start(cfg, &|name| env::var(name).ok(), state_dir.as_deref())?;
-    log_event(
-        Level::Info,
-        "engine_started",
-        json!({ "program": cfg.program.id, "api": options.api_bind.to_string() }),
-    );
+    let record = RunRecord::begin(state_dir.as_deref(), &cfg.program.id);
+    let engine = Engine::start(
+        cfg,
+        &|name| env::var(name).ok(),
+        state_dir.as_deref(),
+        record.previous().clone(),
+    )
+    .inspect_err(|err| record.end(Some(redacted(err))))?;
+    log_start(cfg, options, record.previous());
     if options.on_air {
         engine.go_on_air();
     }
@@ -157,6 +183,8 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
         }
     });
     limit_release_time(&outcome);
+    // Before the release, which may never end.
+    record.end(outcome.as_ref().err().map(redacted));
     let is_complete = engine.stop(SHUTDOWN_GRACE);
     runtime.shutdown_timeout(Duration::from_secs(1));
     log_event(
@@ -166,8 +194,11 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     );
     if !is_complete {
         if let Err(err) = &outcome {
-            let error = redact_secrets(&format!("{err:#}"));
-            log_event(Level::Error, "bme_engine", json!({ "error": error }));
+            log_event(
+                Level::Error,
+                "bme_engine",
+                json!({ "error": redacted(err) }),
+            );
         }
         exit_without_destructors();
     }
@@ -177,10 +208,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
 /// Releasing a pipeline waits for its threads, and one held inside the GPU driver may never return.
 /// The process must still end, or nothing would restart it.
 fn limit_release_time(outcome: &Result<()>) {
-    let error = outcome
-        .as_ref()
-        .err()
-        .map(|err| redact_secrets(&format!("{err:#}")));
+    let error = outcome.as_ref().err().map(redacted);
     let limit = if error.is_some() {
         RELEASE_LIMIT_AFTER_FAILURE
     } else {
@@ -240,8 +268,11 @@ fn main() -> ExitCode {
     let code = match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let error = redact_secrets(&format!("{err:#}"));
-            log_event(Level::Error, "bme_engine", json!({ "error": error }));
+            log_event(
+                Level::Error,
+                "bme_engine",
+                json!({ "error": redacted(&err) }),
+            );
             ExitCode::FAILURE
         }
     };

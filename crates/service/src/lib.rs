@@ -1,13 +1,15 @@
 //! Process boundary shared by `bme-engine` and `bme-control`: bearer-token auth,
 //! fail-closed bind policy, shutdown signals, and single-line JSON logs.
 
+pub mod events;
+
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
@@ -15,12 +17,16 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+use events::{unix_ms, Event};
 
 pub const TOKEN_ENV: &str = "BME_API_TOKEN";
 const MIN_TOKEN_LEN: usize = 16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum Level {
     Info,
     Warn,
@@ -80,7 +86,8 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
         }
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 {
-            let line = log_line(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
+            let event = new_event(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
+            let line = log_line(&event);
             let _ = writeln!(output, "{line}");
         }
     }
@@ -88,9 +95,11 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
 
 static STDERR: LazyLock<Logger> = LazyLock::new(|| Logger::start(std::io::stderr()));
 
-/// Queues one JSON log line for stderr. Never blocks.
+/// Queues one JSON log line for stderr and keeps it as an event. Never blocks.
 pub fn log_event(level: Level, operation: &str, fields: Value) {
-    STDERR.write(log_line(level, operation, fields));
+    let event = new_event(level, operation, fields);
+    STDERR.write(log_line(&event));
+    events::history().record(event);
 }
 
 /// Call before the process exits, or the last lines are lost.
@@ -98,17 +107,27 @@ pub fn flush_logs() {
     STDERR.flush(Duration::from_secs(1));
 }
 
-fn log_line(level: Level, operation: &str, fields: Value) -> String {
-    let mut line = Map::new();
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    line.insert("ts_ms".into(), json!(ts_ms));
-    line.insert("level".into(), json!(format!("{level:?}").to_uppercase()));
-    line.insert("operation".into(), json!(operation));
-    if let Value::Object(extra) = fields {
-        line.extend(extra);
+fn new_event(level: Level, operation: &str, fields: Value) -> Event {
+    let details = match fields {
+        Value::Object(details) => details,
+        _ => Map::new(),
+    };
+    Event {
+        id: 0,
+        at_ms: unix_ms(),
+        level,
+        kind: operation.to_owned(),
+        program: None,
+        details,
     }
+}
+
+fn log_line(event: &Event) -> String {
+    let mut line = Map::new();
+    line.insert("ts_ms".into(), json!(event.at_ms));
+    line.insert("level".into(), json!(event.level));
+    line.insert("operation".into(), json!(event.kind));
+    line.extend(event.details.clone());
     Value::Object(line).to_string()
 }
 

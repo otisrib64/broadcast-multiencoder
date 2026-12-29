@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio_mapping::{AudioMappingStatus, AudioMappingUpdate};
+use crate::alarms::Alarm;
+use crate::audio_mapping::{AudioMappingStatus, AudioMappingUpdate, MappingStorage};
+use crate::config::RestartPolicy;
 use crate::delay::{DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 
@@ -178,8 +180,21 @@ pub struct OutputBufferStatus {
     pub highest_swing_ms: f64,
 }
 
+/// The SRT connection as our side measures it. Its counters start again with each connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SrtLinkStatus {
+    /// With several receivers on one listener, the worst value of each.
+    pub rtt_ms: f64,
+    /// Agreed with the other side: the higher of the two requests.
+    pub latency_ms: u32,
+    pub packets_lost: u64,
+    pub packets_retransmitted: u64,
+    /// Too late to be of use: heard or seen as a fault.
+    pub packets_dropped: u64,
+}
+
 /// Cumulative destination snapshot; counters never reset on reconnect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DestinationStatus {
     pub id: String,
     pub state: DestinationState,
@@ -187,6 +202,45 @@ pub struct DestinationStatus {
     pub failures_total: u64,
     /// Access units discarded while congested (always whole GOP tails, never mid-GOP holes).
     pub dropped_units_total: u64,
+    /// Absent for RTMP and while nothing is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srt: Option<SrtLinkStatus>,
+}
+
+/// How the previous run of the engine ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PreviousRun {
+    /// The first run, or no `BME_STATE_DIR` to remember it in.
+    #[default]
+    Unknown,
+    Clean,
+    /// The engine gave up and said why.
+    Failed {
+        error: String,
+    },
+    /// It ended without a word: killed, crashed, or the power went out.
+    Interrupted,
+}
+
+/// What a restart does, and what the last one was about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStatus {
+    pub on_restart: RestartPolicy,
+    /// Whether the destinations that the operator stopped are remembered.
+    pub stops: MappingStorage,
+    pub previous_run: PreviousRun,
+}
+
+impl Default for RecoveryStatus {
+    /// An engine that does not report it.
+    fn default() -> Self {
+        Self {
+            on_restart: RestartPolicy::Resume,
+            stops: MappingStorage::Disabled,
+            previous_run: PreviousRun::Unknown,
+        }
+    }
 }
 
 /// Full status served by `bme-engine` at `GET /v1/status`.
@@ -204,6 +258,13 @@ pub struct EngineStatus {
     #[serde(default)]
     pub audio_peak_dbfs: Vec<f32>,
     pub audio_mapping: AudioMappingStatus,
+    #[serde(default)]
+    pub recovery: RecoveryStatus,
+    /// The connection of an SRT input; absent while nobody sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_srt: Option<SrtLinkStatus>,
+    #[serde(default)]
+    pub alarms: Vec<Alarm>,
 }
 
 /// Command accepted by `bme-engine` at `POST /v1/command`.

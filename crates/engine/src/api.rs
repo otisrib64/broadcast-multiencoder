@@ -1,20 +1,44 @@
 //! Local engine API: the engine is the only source of truth for its program.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bme_core::{EngineCommand, EngineStatus};
+use bme_core::{EngineCommand, EngineStatus, ProgramConfig};
+use bme_service::events::{history, EventPage, EventQuery};
 use bme_service::{protect, ApiToken};
-use serde_json::json;
+use serde_json::{json, Value};
+use tokio::time::{sleep, Instant};
 
+use crate::encoder;
 use crate::engine::Engine;
+
+/// Within the time that `bme-control` waits for a command.
+const SAVE_WAIT: Duration = Duration::from_secs(1);
 
 async fn status(State(engine): State<Arc<Engine>>) -> Json<EngineStatus> {
     Json(engine.status())
+}
+
+async fn config(State(engine): State<Arc<Engine>>) -> Json<ProgramConfig> {
+    Json(engine.config().clone())
+}
+
+async fn events(Query(query): Query<EventQuery>) -> Json<EventPage> {
+    Json(query.read(history()))
+}
+
+async fn info(State(engine): State<Arc<Engine>>) -> Json<Value> {
+    Json(json!({
+        "program_id": engine.program_id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "run_id": history().run_id(),
+        "encoders": encoder::available(),
+    }))
 }
 
 async fn command(
@@ -33,7 +57,10 @@ async fn command(
             .into_response();
     }
     match engine.execute(command) {
-        Ok(()) => Json(engine.status()).into_response(),
+        Ok(()) => {
+            wait_for_stops(&engine).await;
+            Json(engine.status()).into_response()
+        }
         Err(err) => {
             let body = Json(json!({ "error": err.to_string() }));
             (StatusCode::UNPROCESSABLE_ENTITY, body).into_response()
@@ -41,9 +68,21 @@ async fn command(
     }
 }
 
+/// The command already took effect. Whoever reads the answer to a stop may trust that a restart
+/// respects it, unless `recovery.stops` says otherwise.
+async fn wait_for_stops(engine: &Engine) {
+    let deadline = Instant::now() + SAVE_WAIT;
+    while engine.is_saving_stops() && Instant::now() < deadline {
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
 pub fn router(engine: Arc<Engine>, token: Option<ApiToken>) -> Router {
     let api = Router::new()
+        .route("/v1/info", get(info))
         .route("/v1/status", get(status))
+        .route("/v1/config", get(config))
+        .route("/v1/events", get(events))
         .route("/v1/command", post(command))
         .with_state(engine);
     // Media health is judged by the supervisor, which exits when the encoder wedges.

@@ -177,7 +177,7 @@ fn write_snapshots(
 }
 
 /// A power cut leaves the old file or the new one, never half of one.
-fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     let partial: PathBuf = path.with_extension("json.partial");
     let mut file = File::create(&partial)?;
     file.write_all(content.as_bytes())?;

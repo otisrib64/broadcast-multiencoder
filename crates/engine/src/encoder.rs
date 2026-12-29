@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bme_core::{RateControlMode, VideoCodec, VideoEncoder, VideoProfile};
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use serde_json::json;
 
 const DEFAULT_VBV_MS: u32 = 1000;
 
@@ -41,6 +42,23 @@ pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static
         .find(|name| gst::ElementFactory::find(name).is_some())
         .copied()
         .ok_or_else(|| anyhow!("no {encoder:?} {codec:?} encoder available (tried {names:?})"))
+}
+
+/// What this machine can encode with, as pairs of `encoder` and `codec`.
+pub fn available() -> Vec<serde_json::Value> {
+    let encoders = [
+        VideoEncoder::Nvenc,
+        VideoEncoder::Openh264,
+        VideoEncoder::X264,
+    ];
+    let codecs = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1];
+    let pairs = encoders
+        .iter()
+        .flat_map(|encoder| codecs.iter().map(move |codec| (*encoder, *codec)));
+    pairs
+        .filter(|(encoder, codec)| find_factory(*encoder, *codec).is_ok())
+        .map(|(encoder, codec)| json!({ "encoder": encoder, "codec": codec }))
+        .collect()
 }
 
 /// Setting a number out of range ends the process without a word, and the range differs between cards.

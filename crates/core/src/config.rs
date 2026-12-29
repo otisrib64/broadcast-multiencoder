@@ -36,6 +36,8 @@ pub struct ProgramConfig {
     #[serde(default)]
     pub output_buffer: OutputBufferConfig,
     pub contingency: ContingencyConfig,
+    #[serde(default)]
+    pub on_restart: RestartPolicy,
     pub video_profiles: BTreeMap<String, VideoProfile>,
     pub destinations: Vec<DestinationConfig>,
 }
@@ -165,6 +167,17 @@ pub struct AudioMapEntry {
 pub enum RecoveryMode {
     Automatic,
     Manual,
+}
+
+/// What the engine does with the destinations when it starts. One that the operator stopped stays
+/// off air under both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    #[default]
+    Resume,
+    /// Waits for the operator, after a failure as after any other start.
+    StayOffAir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

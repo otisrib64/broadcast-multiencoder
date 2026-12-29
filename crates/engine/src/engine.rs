@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use bme_core::{
-    validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
-    EngineCommand, EngineStatus, FrameRate, LivenessMetrics, ProgramConfig, SyncLevel,
+    alarms, validate_delays, AlarmBook, AlarmChange, AudioMapping, AudioMappingStatus, CoreError,
+    DelayConfig, DestinationAction, EngineCommand, EngineStatus, FrameRate, LivenessMetrics,
+    MappingStorage, PreviousRun, ProgramConfig, RecoveryStatus, RestartPolicy, Severity, SyncLevel,
     VideoProfile, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_RAMP_MS,
 };
+use bme_service::events::unix_ms;
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
@@ -31,6 +33,7 @@ use crate::settings::{self, EnvLookup};
 use crate::stop_store::StopStore;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
+const ALARM_INTERVAL_MS: u64 = 250;
 /// The encoder is clock-driven: silence this long means it is wedged.
 const ENCODER_STALL_MS: u64 = 5_000;
 const ENCODER_START_GRACE_MS: u64 = 15_000;
@@ -44,7 +47,8 @@ fn stalled(now: u64, last: i64) -> bool {
 }
 
 pub struct Engine {
-    program_id: String,
+    config: ProgramConfig,
+    previous_run: PreviousRun,
     clock: ProgramClock,
     program: Arc<ProgramPipeline>,
     on_air: Mutex<OnAir>,
@@ -57,6 +61,8 @@ pub struct Engine {
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
     stop_store: StopStore,
+    alarms: Mutex<AlarmBook>,
+    alarms_checked_ms: AtomicU64,
     fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
@@ -66,6 +72,28 @@ pub struct Engine {
     overflow: Arc<AtomicBool>,
     slate_switches: AtomicU64,
     shutdown: Arc<AtomicBool>,
+}
+
+fn log_alarm(change: AlarmChange) {
+    match change {
+        AlarmChange::Raised(alarm) => {
+            let level = match alarm.severity {
+                Severity::Warning => Level::Warn,
+                Severity::Critical => Level::Error,
+            };
+            log_event(level, "alarm_raised", json!(alarm));
+        }
+        AlarmChange::Cleared { alarm, duration_ms } => log_event(
+            Level::Info,
+            "alarm_cleared",
+            json!({
+                "code": alarm.code,
+                "destination": alarm.destination,
+                "since_ms": alarm.since_ms,
+                "duration_ms": duration_ms,
+            }),
+        ),
+    }
 }
 
 fn frame_ns(rate: FrameRate) -> i64 {
@@ -101,6 +129,7 @@ impl Engine {
         cfg: &ProgramConfig,
         lookup: EnvLookup,
         state_dir: Option<&Path>,
+        previous_run: PreviousRun,
     ) -> Result<Arc<Self>> {
         settings::ensure_supported(cfg)?;
         gst::init().context("initialize GStreamer")?;
@@ -111,7 +140,8 @@ impl Engine {
         let (specs, tracks) = plan_destinations(cfg, &profiles, lookup)?;
         let (mapping_store, audio_mapping) =
             MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
-        let stop_store = StopStore::open(state_dir, &cfg.program.id)?;
+        let ids: Vec<String> = cfg.destinations.iter().map(|d| d.id.clone()).collect();
+        let stop_store = StopStore::open(state_dir, &cfg.program.id, &ids)?;
 
         let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
@@ -181,7 +211,8 @@ impl Engine {
         .spawn(shutdown.clone())?;
 
         let engine = Arc::new(Self {
-            program_id: cfg.program.id.clone(),
+            config: cfg.clone(),
+            previous_run,
             clock,
             program,
             on_air: Mutex::new(OnAir::Slate),
@@ -192,6 +223,8 @@ impl Engine {
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
             stop_store,
+            alarms: Mutex::default(),
+            alarms_checked_ms: AtomicU64::new(0),
             fanout: Mutex::new(sender),
             ingest: monitor,
             ingest_thread,
@@ -214,6 +247,7 @@ impl Engine {
             self.update_contingency();
             self.update_sync_alarm();
             self.update_sound_alarm();
+            self.update_alarms();
             self.check_encoder_progress()?;
         }
         Ok(())
@@ -278,6 +312,20 @@ impl Engine {
         *known = missing;
     }
 
+    fn update_alarms(&self) {
+        let now = self.clock.now_ms();
+        if now.saturating_sub(self.alarms_checked_ms.load(Ordering::Relaxed)) < ALARM_INTERVAL_MS {
+            return;
+        }
+        self.alarms_checked_ms.store(now, Ordering::Relaxed);
+        let now_ms = unix_ms();
+        let conditions = alarms::conditions(&self.status(), now_ms);
+        let changes = lock(&self.alarms).update(now_ms, conditions);
+        for change in changes {
+            log_alarm(change);
+        }
+    }
+
     fn encoded_age_ms(&self) -> Option<u64> {
         let last = u64::try_from(
             self.progress
@@ -304,7 +352,16 @@ impl Engine {
     }
 
     pub fn program_id(&self) -> &str {
-        &self.program_id
+        &self.config.program.id
+    }
+
+    /// The program file as loaded: it names the variables that hold secrets, never their values.
+    pub fn config(&self) -> &ProgramConfig {
+        &self.config
+    }
+
+    pub fn is_saving_stops(&self) -> bool {
+        self.stop_store.storage() == MappingStorage::Saving
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -312,7 +369,7 @@ impl Engine {
         let air = *lock(&self.on_air);
         let (open_fds, rss_bytes) = process_usage();
         EngineStatus {
-            program_id: self.program_id.clone(),
+            program_id: self.config.program.id.clone(),
             uptime_ms: now,
             delays: *lock(&self.delays),
             output_buffer: self.output_meter.status(),
@@ -345,11 +402,22 @@ impl Engine {
                 storage: self.mapping_store.storage(),
                 destinations: lock(&self.audio_mapping).destinations().to_vec(),
             },
+            recovery: RecoveryStatus {
+                on_restart: self.config.on_restart,
+                stops: self.stop_store.storage(),
+                previous_run: self.previous_run.clone(),
+            },
+            input_srt: self.ingest.srt_link(),
+            alarms: lock(&self.alarms).active(),
         }
     }
 
     /// Starts every destination, except those that the operator had stopped before the restart.
     pub fn go_on_air(&self) {
+        if self.config.on_restart == RestartPolicy::StayOffAir {
+            log_event(Level::Warn, "waiting_for_operator", json!({}));
+            return;
+        }
         let ids = self.destinations.iter().map(|d| d.inlet.status().id);
         let (held, wanted): (Vec<_>, Vec<_>) = ids.partition(|id| self.stop_store.is_stopped(id));
         if !held.is_empty() {
@@ -359,7 +427,10 @@ impl Engine {
                 json!({ "destinations": held }),
             );
         }
-        self.command_destinations(&wanted, DestinationAction::Start);
+        // Nothing to start is no decision of the operator: a damaged file must stay as it is.
+        if !wanted.is_empty() {
+            self.command_destinations(&wanted, DestinationAction::Start);
+        }
     }
 
     /// Applies one operator command, or explains why it cannot.

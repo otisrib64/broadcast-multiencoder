@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bme_core::{
     DestinationAction, DestinationProtocol, DestinationState, DestinationStatus, ReconnectPolicy,
-    VideoCodec,
+    SrtLinkStatus, VideoCodec,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -25,8 +25,10 @@ use crate::enhanced_flv;
 use crate::fanout::UnitConsumer;
 use crate::program::{describe_error, lock, AccessUnit, StreamKey};
 use crate::settings::Endpoint;
+use crate::srt_link::{self, Side};
 use crate::timeline::{Gate, UnitKind};
 
+const LINK_INTERVAL: Duration = Duration::from_secs(1);
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connected but no byte accepted by the peer for this long.
@@ -105,6 +107,7 @@ pub struct Inlet {
     bytes_this_session: AtomicU64,
     failures: AtomicU64,
     dropped_units: AtomicU64,
+    srt: Mutex<Option<SrtLinkStatus>>,
 }
 
 impl Inlet {
@@ -116,6 +119,7 @@ impl Inlet {
             bytes_sent_total: finished + self.bytes_this_session.load(Ordering::Relaxed),
             failures_total: self.failures.load(Ordering::Relaxed),
             dropped_units_total: self.dropped_units.load(Ordering::Relaxed),
+            srt: *lock(&self.srt),
         }
     }
 
@@ -241,6 +245,7 @@ fn waits_for_the_next_keyframe_after_a_refused_one() {
         bytes_this_session: AtomicU64::new(0),
         failures: AtomicU64::new(0),
         dropped_units: AtomicU64::new(0),
+        srt: Mutex::default(),
     };
     let unit = |stream, is_keyframe| AccessUnit {
         stream,
@@ -348,6 +353,7 @@ pub fn spawn(
         bytes_this_session: AtomicU64::new(0),
         failures: AtomicU64::new(0),
         dropped_units: AtomicU64::new(0),
+        srt: Mutex::default(),
     });
     let (sender, commands) = std::sync::mpsc::channel();
     let worker = Destination {
@@ -481,6 +487,7 @@ impl Destination {
             ),
         };
         self.inlet.close();
+        *lock(&self.inlet.srt) = None;
         if let SessionEnd::Command(_) = &end {
             self.inlet.set_state(DestinationState::Stopping);
             finish_stream(&pipeline, &sources);
@@ -526,6 +533,7 @@ impl Destination {
         let mut streaming_since: Option<Instant> = None;
         let mut last_bytes = 0;
         let mut last_progress = Instant::now();
+        let mut link_read_at = Instant::now();
         loop {
             match self.commands.try_recv() {
                 // Already on air: a repeated Start is idempotent.
@@ -554,6 +562,13 @@ impl Destination {
             if progress.bytes_sent > last_bytes || session.is_starved(&self.inlet) {
                 last_bytes = progress.bytes_sent;
                 last_progress = Instant::now();
+            }
+            if progress.is_connected
+                && self.spec.protocol == DestinationProtocol::Srt
+                && link_read_at.elapsed() > LINK_INTERVAL
+            {
+                link_read_at = Instant::now();
+                *lock(&self.inlet.srt) = srt_link::read(session.sink, Side::Sender);
             }
             match streaming_since {
                 None if progress.is_connected => {

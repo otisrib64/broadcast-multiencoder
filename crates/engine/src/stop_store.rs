@@ -9,10 +9,11 @@ use std::thread;
 
 use anyhow::Result;
 use bme_core::MappingStorage;
+use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::mapping_store::{file_name, warn, Writer, FILE_VERSION};
+use crate::mapping_store::{file_name, Writer, FILE_VERSION};
 use crate::program::lock;
 
 #[derive(Serialize, Deserialize)]
@@ -23,29 +24,61 @@ struct SavedStops {
 
 pub struct StopStore {
     stopped: Mutex<BTreeSet<String>>,
+    storage: Arc<Mutex<MappingStorage>>,
     writer: Mutex<Option<Writer>>,
 }
 
 impl StopStore {
-    /// A bad file never keeps the program off air.
-    pub fn open(state_dir: Option<&Path>, program_id: &str) -> Result<Self> {
+    /// A file that cannot be read holds every destination off air: nobody knows which of them the
+    /// operator had stopped, and one of those must never come back by itself.
+    pub fn open(state_dir: Option<&Path>, program_id: &str, ids: &[String]) -> Result<Self> {
         let Some(dir) = state_dir else {
             return Ok(Self {
                 stopped: Mutex::default(),
+                storage: Arc::new(Mutex::new(MappingStorage::Disabled)),
                 writer: Mutex::new(None),
             });
         };
         let path = dir.join(file_name(program_id, "stopped"));
-        let stopped = read(&path).unwrap_or_else(|err| {
-            warn("stopped_destinations_ignored", &path, &format!("{err:#}"));
-            BTreeSet::new()
+        let saved = read(&path).inspect_err(|err| {
+            log_event(
+                Level::Error,
+                "stopped_destinations_unreadable",
+                json!({ "file": path.display().to_string(), "error": format!("{err:#}") }),
+            );
         });
-        let storage = Arc::new(Mutex::new(MappingStorage::Saving));
-        let writer = Writer::spawn(path, "stopped_destinations_not_saved", storage)?;
-        Ok(Self {
-            stopped: Mutex::new(stopped),
+        let is_readable = saved.is_ok();
+        let storage = Arc::new(Mutex::new(MappingStorage::Failed));
+        let writer = Writer::spawn(path, "stopped_destinations_not_saved", storage.clone())?;
+        let store = Self {
+            stopped: Mutex::new(saved.unwrap_or_else(|_| ids.iter().cloned().collect())),
+            storage,
             writer: Mutex::new(Some(writer)),
-        })
+        };
+        // Shows at once, and not at the first stop, that the directory cannot be written. A file
+        // that could not be read stays as evidence until the operator decides.
+        if is_readable {
+            store.save(&lock(&store.stopped));
+        }
+        Ok(store)
+    }
+
+    pub fn storage(&self) -> MappingStorage {
+        *lock(&self.storage)
+    }
+
+    fn save(&self, stopped: &BTreeSet<String>) {
+        let writer = lock(&self.writer);
+        let Some(writer) = writer.as_ref() else {
+            return;
+        };
+        let snapshot = SavedStops {
+            version: FILE_VERSION,
+            stopped: stopped.clone(),
+        };
+        let mut storage = lock(&self.storage);
+        *storage = MappingStorage::Saving;
+        writer.send(json!(snapshot).to_string());
     }
 
     pub fn is_stopped(&self, id: &str) -> bool {
@@ -69,15 +102,9 @@ impl StopStore {
                 stopped.remove(id);
             }
         }
-        if *stopped == before {
-            return;
-        }
-        if let Some(writer) = lock(&self.writer).as_ref() {
-            let snapshot = SavedStops {
-                version: FILE_VERSION,
-                stopped: stopped.clone(),
-            };
-            writer.send(json!(snapshot).to_string());
+        // A command that changes nothing still retries a file that failed.
+        if *stopped != before || self.storage() == MappingStorage::Failed {
+            self.save(&stopped);
         }
     }
 
@@ -113,6 +140,14 @@ mod tests {
         dir
     }
 
+    fn ids() -> Vec<String> {
+        vec!["srt".into(), "rtmp".into()]
+    }
+
+    fn open(dir: &Path) -> StopStore {
+        StopStore::open(Some(dir), "pgm1", &ids()).unwrap()
+    }
+
     fn finish(store: &StopStore) {
         store.close().expect("open store").join().unwrap();
     }
@@ -120,33 +155,53 @@ mod tests {
     #[test]
     fn remembers_the_last_command_of_each_destination() {
         let dir = state_dir("restart");
-        let store = StopStore::open(Some(&dir), "pgm1").unwrap();
+        let store = open(&dir);
         assert!(!store.is_stopped("srt"));
         store.record(["srt", "rtmp"].into_iter(), true, || {});
         store.record(["rtmp"].into_iter(), false, || {});
         finish(&store);
-        let store = StopStore::open(Some(&dir), "pgm1").unwrap();
+        let store = open(&dir);
         assert!(store.is_stopped("srt") && !store.is_stopped("rtmp"));
         store.record(["srt"].into_iter(), false, || {});
         finish(&store);
-        assert!(!StopStore::open(Some(&dir), "pgm1")
-            .unwrap()
-            .is_stopped("srt"));
+        assert!(!open(&dir).is_stopped("srt"));
     }
 
     #[test]
-    fn goes_on_air_when_the_file_is_unusable() {
+    fn stays_off_air_when_the_file_is_unusable_until_the_operator_decides() {
         let dir = state_dir("broken");
+        let path = dir.join("pgm1.stopped.json");
         for content in ["", "[]", r#"{"version":2,"stopped":["srt"]}"#] {
-            fs::write(dir.join("pgm1.stopped.json"), content).unwrap();
-            let store = StopStore::open(Some(&dir), "pgm1").unwrap();
-            assert!(!store.is_stopped("srt"), "{content}");
+            fs::write(&path, content).unwrap();
+            let store = open(&dir);
+            assert!(
+                store.is_stopped("srt") && store.is_stopped("rtmp"),
+                "{content}"
+            );
+            assert_eq!(store.storage(), MappingStorage::Failed);
+            finish(&store);
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+
+            let store = open(&dir);
+            store.record(["rtmp"].into_iter(), false, || {});
+            finish(&store);
+            let store = open(&dir);
+            assert!(store.is_stopped("srt") && !store.is_stopped("rtmp"));
+            finish(&store);
         }
     }
 
     #[test]
+    fn says_when_a_stop_would_be_lost() {
+        let store = StopStore::open(Some(Path::new("/nonexistent")), "pgm1", &ids()).unwrap();
+        assert!(!store.is_stopped("srt"));
+        finish(&store);
+        assert_eq!(store.storage(), MappingStorage::Failed);
+    }
+
+    #[test]
     fn works_without_a_directory() {
-        let store = StopStore::open(None, "pgm1").unwrap();
+        let store = StopStore::open(None, "pgm1", &ids()).unwrap();
         store.record(["srt"].into_iter(), true, || {});
         assert!(store.is_stopped("srt"));
         assert!(store.close().is_none());

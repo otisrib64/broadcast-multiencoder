@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bme_core::config::AudioMapEntry;
-use bme_core::{IngestHealth, ProgramConfig, ReconnectPolicy};
+use bme_core::{IngestHealth, ProgramConfig, ReconnectPolicy, SrtLinkStatus};
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -25,9 +25,12 @@ use crate::program::{describe_error, lock, read_f32, ProgramFeed};
 use crate::psi::ProgramMapReader;
 use crate::servo::ClockServo;
 use crate::settings::{Endpoint, InputSource};
+use crate::srt_link::{self, Side};
 use crate::stamp_guard::StampGuard;
 
 const NEVER: i64 = -1;
+const SRT_SOURCE: &str = "srt";
+const LINK_INTERVAL_MS: i64 = 1_000;
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 /// Data flowing but no decoded video for this long: rebuild the session.
 const NO_VIDEO_TIMEOUT_MS: i64 = 8_000;
@@ -73,6 +76,7 @@ pub struct IngestMonitor {
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
     format_error: Mutex<Option<String>>,
+    srt: Mutex<Option<SrtLinkStatus>>,
 }
 
 impl IngestMonitor {
@@ -94,11 +98,16 @@ impl IngestMonitor {
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
             format_error: Mutex::new(None),
+            srt: Mutex::default(),
         }
     }
 
     pub fn last_frame_ms(&self) -> Option<u64> {
         u64::try_from(self.last_frame_ms.load(Ordering::Relaxed)).ok()
+    }
+
+    pub fn srt_link(&self) -> Option<SrtLinkStatus> {
+        *lock(&self.srt)
     }
 
     pub fn sessions(&self) -> u64 {
@@ -301,6 +310,7 @@ impl Ingest {
         self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.client_since_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.set_degraded(None);
+        *lock(&self.monitor.srt) = None;
         let pipeline = match &self.endpoint {
             InputSource::Srt(peer) => self.build_session(peer)?,
             InputSource::Decklink(device) => self.build_decklink(*device)?,
@@ -316,6 +326,7 @@ impl Ingest {
             gst::MessageType::Eos,
         ];
         let mut first_bytes_ms = None;
+        let mut link_read_ms = 0;
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 return Ok(());
@@ -342,6 +353,12 @@ impl Ingest {
                 bail!("sender silent for {NO_BYTES_TIMEOUT_MS} ms");
             }
             let connected_ms = *first_bytes_ms.get_or_insert(now);
+            if now - link_read_ms > LINK_INTERVAL_MS {
+                link_read_ms = now;
+                *lock(&self.monitor.srt) = pipeline
+                    .by_name(SRT_SOURCE)
+                    .and_then(|source| srt_link::read(&source, Side::Receiver));
+            }
             let last_frame = self.monitor.last_frame_ms.load(Ordering::Relaxed);
             if now - last_frame.max(connected_ms) > NO_VIDEO_TIMEOUT_MS {
                 bail!("connected but no decodable video for {NO_VIDEO_TIMEOUT_MS} ms");
@@ -400,6 +417,7 @@ impl Ingest {
         let pipeline = gst::Pipeline::with_name("ingest");
         self.clock.attach(&pipeline);
         let source = gst::ElementFactory::make("srtsrc")
+            .name(SRT_SOURCE)
             .property("uri", &peer.uri)
             .property("latency", self.latency_ms as i32)
             .property("auto-reconnect", false)
