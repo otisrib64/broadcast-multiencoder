@@ -136,7 +136,26 @@ The original recordings of the last two were already overwritten, so those cause
 
 `slow_catch_up` and `lasting_delay` in `tests/e2e/run.py` repeat two of the cases. A sender that sends everything it owes at once, as in `long_stall`, does not show the fault.
 
-On the RTX 4070 Ti, 1080p59.94 with NVENC, a sender kept its pace while its clock stepped back by 0.2, 0.5, or 0.9 s without announcing it. Before, the sound was up to 101 ms away and up to 10 s silent; now it stays within 7 ms, with no silence. One run of each.
+### Overnight on the GPU
+
+28 to 29 December 2026, RTX 4070 Ti, 1080p59.94 with NVENC, both engines in random order. Twenty cases: senders that hang, slow down, or lose sound frames, and clocks that jump.
+
+| | Before | After |
+|---|---|---|
+| Runs with sound and picture together, card with room to spare | 233 of 523 | 523 of 523 |
+| The same, with four other programs on air | 90 of 199 | 199 of 199 |
+| Worst distance between sound and picture | 103 ms | 13 ms |
+| Longest silence | 9.8 s | 1.8 s |
+
+Before, the same 11 cases failed in every run, and the other 9 never did. The silence that remains is the hang itself.
+
+The new engine alone, in the same night:
+
+- Five programs for 5 h 44 min, checked by another machine, with a fault every 5 min: 68 of 68 recovered within 1 s, no problem found.
+- Senders with clocks 100 ppm fast and slow for 2 h 52 min: sound and picture stayed within 18 ms.
+- The short scenarios of `tests/e2e/run.py`, ten rounds: 310 of 311 runs passed.
+
+**The one failure** was `bad_network`, with one missing SRT packet. It comes from the end of the test, not from the change: a packet lost just before the engine is told to stop has nobody left to send it again. With 6% loss, both engines failed 1 of 16 runs, and every gap was in the last 0.1 s of the recording.
 
 Not measured: long clock drift of real equipment.
 
