@@ -9,6 +9,17 @@ export AUTH="Authorization: Bearer $BME_API_TOKEN"
 curl -H "$AUTH" $API/programs
 ```
 
+The encoder needs no screen: everything here works without one, and any dashboard, Companion, or script is a separate program that uses these addresses. The full description for tools is in OpenAPI format at `GET /api/v1/openapi.yaml` ([source](../crates/control/openapi.yaml)).
+
+| To know | Ask |
+|---|---|
+| What is happening now | `GET /programs` |
+| [What is wrong now](#alarms) | `GET /alarms` |
+| [What happened, and when](#events) | `GET /events/history`, or `GET /events/stream` to receive it live |
+| Numbers over time | [`GET /metrics`](#prometheus) |
+| The configuration in use | `GET /programs/{id}/config`. It names the variables that hold addresses and keys, never their values |
+| Versions, and what the machine can encode | `GET /info`, `GET /programs/{id}/info` |
+
 ## Commands
 
 Every command answers with the new state of the program.
@@ -77,6 +88,19 @@ The state of each program has `output_buffer` ([what it does](configuration.md#o
 
 Like the delays, it goes back to the program file after a restart.
 
+## SRT connections
+
+`input_srt`, and `srt` in each SRT destination, show the health of the connection, measured once per second. They are absent while nothing is connected.
+
+| Field | Meaning |
+|---|---|
+| `rtt_ms` | Time for a packet to go and come back |
+| `latency_ms` | The SRT window agreed by both sides |
+| `packets_lost`, `packets_retransmitted` | Lost on the way and asked for again. Normal on the internet |
+| `packets_dropped` | Came too late, or never: a visible or audible fault |
+
+The counters start again with each connection.
+
 ## Audio mapping
 
 Any program channel can go to any position of any destination, and one command changes them all. Here channel 8 goes to position 1, and channel 3 to position 2:
@@ -107,13 +131,76 @@ This covers the changes of single gains too. Delays and the slate still go back 
 
 ## After a restart
 
-With `BME_STATE_DIR`, a destination that was stopped through the API stays stopped when the engine restarts, for whatever reason, and the log says `still_stopped`. `start` puts it back on air and is remembered too. **Before an event, check that the destinations are `streaming`.** Without the directory, or if the file cannot be read, every destination goes on air. `--off-air` always starts with everything stopped.
+**What the operator stopped never comes back by itself.** This is fixed. Only `start` puts it back on air, after a crash as after a normal restart. The answer to a stop comes after the stop is on disk, so not even a crash right after it undoes it.
 
-The stop is written to disk right after it takes effect, usually within milliseconds. A power cut in that instant can lose it.
+**What was on air comes back by itself** when the engine crashes, fails, or the machine restarts. [`on_restart: stay_off_air`](configuration.md#on_restart) in the program file makes it wait for the operator instead. `--off-air` does the same for one start.
+
+`recovery`, in the state of each program, says how this stands:
+
+| Field | Meaning |
+|---|---|
+| `on_restart` | The setting in use |
+| `stops` | `saved`: the stops survive a restart. `failed` or `disabled`: they would not, and there is an [alarm](#alarms) |
+| `previous_run.result` | How the last run ended: `clean`, `failed` (with the `error`), `interrupted` (killed, crashed, or no power), or `unknown` for the first one |
+
+- The container image keeps this in `/app/state`. Without a volume there, it survives restarts of the same container, but not a new container.
+- If the file exists and cannot be read, **every destination stays off air** until the operator decides, because nobody knows which ones were stopped. The log says `stopped_destinations_unreadable`.
+- Something outside must restart the process: `restart: unless-stopped`, as in the Compose example.
+
+## Alarms
+
+`GET /alarms` lists everything that is wrong now, in every program, and an empty list means that all is well. Each alarm has its `code`, `severity`, `reason`, `since_ms`, and the `destination` when it is about one. The same list is in the state of each program and in the metric `bme_alarm_active`.
+
+| `code` | Severity | Meaning |
+|---|---|---|
+| `engine_unreachable` | critical | The engine does not answer |
+| `input_lost` | critical | No pictures arrive |
+| `not_live` | critical | The outputs show the slate or a frozen picture. `warning` when the operator asked for the slate |
+| `destination_down` | critical | Off for more than 3 s, although nobody stopped it |
+| `input_degraded` | warning | Sound is missing under a live picture, or the format is wrong |
+| `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart |
+| `state_not_saved` | warning | A restart would lose the stops or the audio mapping |
+
+An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred.
+
+## Events
+
+Everything that the engines log is also an event: alarms that begin and end, changes of destinations, commands, sessions of the input.
+
+```json
+{"id": 318, "at_ms": 1798575257125, "level": "ERROR", "type": "alarm_raised", "program": "pgm1",
+ "details": {"code": "destination_down", "severity": "critical", "destination": "rtmp-a",
+             "reason": "connection refused", "since_ms": 1798575254001}}
+```
+
+| `type` | When |
+|---|---|
+| `alarm_raised`, `alarm_cleared` | An [alarm](#alarms) begins or ends. The end has `duration_ms` |
+| `destination_state` | A destination connects, streams, reconnects, or stops |
+| `contingency` | The outputs change between live, frozen picture, and slate |
+| `input_sound`, `input_sync` | Tracks without sound, distance between sound and picture |
+| `ingest_session_ended` | The sender left, and why |
+| `command`, `command_forwarded` | An operator command, at the engine and at this service |
+| `engine_started`, `engine_stopped` | With `previous_run` at the start |
+| `engine_online`, `engine_unreachable` | This service gained or lost an engine |
+
+Others exist and may be added: ignore the ones you do not know.
+
+**History.** `GET /events/history?after=0&limit=200` gives a page, oldest first. For the next one, send back its `next_after` as `after`, and its `run_id`. The last 2,000 events are kept in memory; `missed` says how many are gone. They outlive a crash of the engine, but not of this service. When it returns it reads again what the running engines still have.
+
+**Live.** `GET /events/stream` sends the same events as they happen, as server-sent events:
+
+```bash
+curl -N -H "$AUTH" $API/events/stream
+```
+
+After a disconnection, send the last `id` in the header `Last-Event-ID` and nothing in between is lost. Browsers do that by themselves.
+
+**This service warns nobody.** It says what is wrong; a separate program decides who hears about it. That program must also notice when this one stops answering.
 
 ## Live state
 
-`GET /api/v1/events` is a WebSocket. It sends the complete state at connection and coalesces changes over 500 ms. Each connection has a five-second send deadline and a 64 KiB inbound message limit. The service allows 64 concurrent sockets and returns HTTP 429 when full. Snapshots may skip transitions. They provide no replay or delivery acknowledgement. Bearer-protected browser clients need a trusted backend that supplies the header. Keep tokens out of URLs.
+`GET /api/v1/events` is a WebSocket with the complete state, at the connection and after changes, at most twice per second. It may skip short states: use the events for those. Together with the event stream it allows 64 readers and then answers 429. Browsers cannot send the token to a WebSocket, so they need a server in between. Never put the token in an address.
 
 ## Bitfocus Companion
 
@@ -127,6 +214,7 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 |---|---|
 | `bme_engine_up` | 0 |
 | `bme_program_ingest_locked` | 0: no healthy input |
+| `bme_alarm_active` | present, with `alarm`, `severity`, and `destination`: one rule covers all the [alarms](#alarms) |
 | `bme_contingency_freeze_active` | 1 during confirmed freeze |
 | `bme_audio_encoder_drops_total` | Audio blocks dropped in pre-AAC queues |
 | `bme_contingency_slate_active` | 1: viewers see the slate |
@@ -136,11 +224,13 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 | `bme_output_late_units_total` | increasing: the output buffer is too short |
 | `bme_input_sync_level` | 2: sound and picture are drifting apart |
 
+`bme_input_srt_packets_dropped` and `bme_destination_srt_packets_dropped` count packets that the network lost for good since the connection began. If they grow, use a longer SRT `latency`: about four times `rtt_ms`.
+
 `bme_ingest_frames_dropped_total` counts frames that arrived too late or did not fit the queue. It does not count the single frames skipped to follow a sender whose clock runs fast.
 
 ## The engine's own API
 
-Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1/status`, `POST /v1/command`, and `GET /healthz`. Beyond the local machine, both services refuse to start without `BME_API_TOKEN`. Only `/healthz` is open.
+Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1/status`, `GET /v1/config`, `GET /v1/info`, `GET /v1/events`, `POST /v1/command`, and `GET /healthz`. Beyond the local machine, both services refuse to start without `BME_API_TOKEN`. Only `/healthz` is open.
 
 ## Integration and failure contract
 
@@ -162,4 +252,4 @@ The second command releases manual recovery when pictures are available. In auto
 | 502 / 503 | Check engine address, identity and availability. Read back actual state before retrying |
 | 429 on upgrade | Back off and consolidate subscribers |
 
-Use REST to reconcile after timeouts or websocket reconnects. Neither log output nor snapshots guarantee delivery of critical alarms. Design a separate supervisor with durable event IDs, acknowledgement, deduplication and an external heartbeat before depending on GPU-loss notifications. Track affected program and stream IDs, retain the last fault across restart, and never silently switch to CPU. OpenAPI generation and compatibility tests against a previous release are pending.
+After a timeout, read the state before you try again: the command may have worked. Within v1, fields, event types, and alarm codes may be added, and are never renamed or removed. A test checks that every operation of the OpenAPI document exists.

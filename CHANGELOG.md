@@ -19,7 +19,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - When a thread does not end in time, the process leaves without running the destructors that could crash it.
 - **A European AC-3 track (or E-AC-3, DTS, Opus, SMPTE 302M) put the next languages in the wrong channels.** DVB announces these as private data, so the track was not counted, and every later one moved up one place. Now it takes its number and stays silent, because the engine does not decode it. **If your `audio_map` was written around this, count those tracks too.**
 - **Sound that stops under a live picture now raises an alarm.** The input becomes `degraded`, naming the tracks, and the log has `input_sound` (before, everything stayed green). Coded silence is not a loss.
-- **What the operator stopped stays off air after a restart**, with `BME_STATE_DIR`: the whole program or one destination, until the next start. The log says `still_stopped`. Before, a restart put everything back on air.
+- **What the operator stopped never comes back by itself**, the whole program or one destination, until the next `start`. Before, a restart put everything back on air. The stop is on disk before the command is answered, the image remembers it without any setting, and a damaged file holds everything off air instead of putting everything on ([details](docs/api.md#after-a-restart)).
 - A lost audio track that still sends a block now and then no longer makes the program wait for each one (285 to 300 ms uneven before, 43 to 55 ms now).
 - The same now goes for a live track that thins out, two to three seconds after it does.
 - **A track in LATM, the AAC form of ISDB-T and DVB-T2, ended the whole input over and over, picture included.** Now it is decoded.
@@ -36,6 +36,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
 
 ### Added
+- **Alarms** (`GET /alarms`): what is wrong now in every program, since when, and why. Also in the state and in Prometheus ([list](docs/api.md#alarms)).
+- **Events** (`GET /events/history` and `/events/stream`): everything that happened, with a reader able to continue where it stopped. The control service keeps the history when an engine crashes ([details](docs/api.md#events)).
+- `on_restart` in the program file: come back by itself after a failure (default) or wait for the operator. The state also says how the previous run ended.
+- Health of each SRT connection, in and out: round trip time and packets lost, retransmitted, and given up.
+- `GET /programs/{id}/config` and `/info`: the configuration in use, without secrets, the version, and the encoders of the machine.
+- OpenAPI description of the whole API, at `GET /api/v1/openapi.yaml`.
 - **Free audio mapping on air.** One command sends any channel to any position of any destination, all in the same instant, and the API shows the mapping in use (`GET`, `PUT`, and `DELETE …/audio/mapping`).
 - Audio changes made through the API come back after a restart, with `BME_STATE_DIR`. An edited program file wins over them.
 - **A missing audio track no longer delays the program.** A track that was configured but never arrived added about 200 ms to everything. Now it is silent after one second, and comes back 0.2 s after it returns.

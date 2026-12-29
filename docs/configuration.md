@@ -71,6 +71,17 @@ Migration from 0.2.0 requires `freeze: null` and `audio: silence` to keep the or
 
 Program and destination IDs accept ASCII letters, digits, underscores and hyphens. Choose either tracks or audio_format for a destination. The four-program example requires distinct PGM1_SRT_IN_PASSPHRASE through PGM4_SRT_IN_PASSPHRASE values in the environment. Match each sender and use 10–79 characters.
 
+## `on_restart`
+
+What the engine does with the destinations when it starts, after a failure or not.
+
+| Value | Meaning |
+|---|---|
+| `resume` (default) | What was on air comes back by itself |
+| `stay_off_air` | Everything waits for `start` |
+
+A destination that the operator stopped stays off air under both ([how](api.md#after-a-restart)).
+
 ## `video_profiles`
 
 Each profile is encoded **once**, however many destinations use it.
@@ -111,4 +122,4 @@ Without `tracks` or `audio_format`, a destination receives channels 1 and 2.
 |---|---|
 | `BME_API_TOKEN` | At least 16 characters. Required to open the API beyond the local machine |
 | `BME_REQUIRE_GPU=1` | The container refuses to start without a working NVENC |
-| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) and the [stopped destinations](api.md#after-a-restart) across restarts. In a container it needs a volume, as in the Compose example |
+| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) and the [stopped destinations](api.md#after-a-restart) and how the last run ended, across restarts. The image uses `/app/state`, which needs a volume to outlive the container, as in the Compose example |
