@@ -28,6 +28,7 @@ use crate::mapping_store::MappingStore;
 use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
+use crate::stop_store::StopStore;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// The encoder is clock-driven: silence this long means it is wedged.
@@ -48,13 +49,14 @@ pub struct Engine {
     program: Arc<ProgramPipeline>,
     on_air: Mutex<OnAir>,
     sync_alarm: Mutex<SyncAlarm>,
-    delays: Mutex<DelayConfig>,
     /// Input tracks that the log last named as missing.
     missing_tracks: Mutex<Vec<usize>>,
+    delays: Mutex<DelayConfig>,
     output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
+    stop_store: StopStore,
     fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
@@ -109,6 +111,7 @@ impl Engine {
         let (specs, tracks) = plan_destinations(cfg, &profiles, lookup)?;
         let (mapping_store, audio_mapping) =
             MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
+        let stop_store = StopStore::open(state_dir, &cfg.program.id)?;
 
         let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
@@ -183,11 +186,12 @@ impl Engine {
             program,
             on_air: Mutex::new(OnAir::Slate),
             sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
+            missing_tracks: Mutex::default(),
             delays: Mutex::new(cfg.delays),
             output_meter,
             audio_mapping: Mutex::new(audio_mapping),
-            missing_tracks: Mutex::default(),
             mapping_store,
+            stop_store,
             fanout: Mutex::new(sender),
             ingest: monitor,
             ingest_thread,
@@ -209,11 +213,11 @@ impl Engine {
             }
             self.update_contingency();
             self.update_sync_alarm();
+            self.update_sound_alarm();
             self.check_encoder_progress()?;
         }
         Ok(())
     }
-            self.update_sound_alarm();
 
     fn update_contingency(&self) {
         let mut previous = lock(&self.on_air);
@@ -253,10 +257,6 @@ impl Engine {
         log_event(severity, "input_sync", json!(meter.status(level)));
     }
 
-    fn encoded_age_ms(&self) -> Option<u64> {
-        let last = u64::try_from(
-            self.progress
-                .iter()
     fn update_sound_alarm(&self) {
         let Some(missing) = self.ingest.tracks_without_sound() else {
             return;
@@ -278,6 +278,10 @@ impl Engine {
         *known = missing;
     }
 
+    fn encoded_age_ms(&self) -> Option<u64> {
+        let last = u64::try_from(
+            self.progress
+                .iter()
                 .filter(|(key, _)| matches!(key, StreamKey::Video(_)))
                 .map(|(_, at)| at.load(Ordering::Relaxed))
                 .min()?,
@@ -344,6 +348,20 @@ impl Engine {
         }
     }
 
+    /// Starts every destination, except those that the operator had stopped before the restart.
+    pub fn go_on_air(&self) {
+        let ids = self.destinations.iter().map(|d| d.inlet.status().id);
+        let (held, wanted): (Vec<_>, Vec<_>) = ids.partition(|id| self.stop_store.is_stopped(id));
+        if !held.is_empty() {
+            log_event(
+                Level::Warn,
+                "still_stopped",
+                json!({ "destinations": held }),
+            );
+        }
+        self.command_destinations(&wanted, DestinationAction::Start);
+    }
+
     /// Applies one operator command, or explains why it cannot.
     pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
         log_event(Level::Info, "command", json!({ "request": command }));
@@ -390,25 +408,37 @@ impl Engine {
                 self.mapping_store.save(&mapping);
             }
             EngineCommand::Destination { id, action } => {
-                let target = self.destinations.iter().find(|d| d.inlet.status().id == id);
-                let Some(target) = target else {
+                if !self.destinations.iter().any(|d| d.inlet.status().id == id) {
                     return Err(CoreError::invalid_field(
                         "destination",
                         format!("unknown '{id}'"),
                     ));
-                };
-                let _ = target.commands.send(DestinationCommand::Action(action));
+                }
+                self.command_destinations(&[id], action);
             }
         }
         Ok(())
     }
 
     fn command_all(&self, action: DestinationAction) {
-        for destination in &self.destinations {
-            let _ = destination
-                .commands
-                .send(DestinationCommand::Action(action));
-        }
+        let ids: Vec<String> = self
+            .destinations
+            .iter()
+            .map(|d| d.inlet.status().id)
+            .collect();
+        self.command_destinations(&ids, action);
+    }
+
+    fn command_destinations(&self, ids: &[String], action: DestinationAction) {
+        let is_stopped = action == DestinationAction::Stop;
+        let send = || {
+            let targets = self.destinations.iter();
+            for target in targets.filter(|d| ids.contains(&d.inlet.status().id)) {
+                let _ = target.commands.send(DestinationCommand::Action(action));
+            }
+        };
+        self.stop_store
+            .record(ids.iter().map(String::as_str), is_stopped, send);
     }
 
     /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
@@ -418,13 +448,13 @@ impl Engine {
         for destination in &self.destinations {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }
-        let saver = self.mapping_store.close();
+        let savers = [self.mapping_store.close(), self.stop_store.close()];
         let worker = lock(&self.fanout_thread).take();
         let _ = lock(&self.fanout).try_send(FanoutInput::Shutdown);
         let has_finished = || {
             self.has_finished()
                 && worker.as_ref().is_none_or(|t| t.is_finished())
-                && saver.as_ref().is_none_or(|thread| thread.is_finished())
+                && savers.iter().flatten().all(|thread| thread.is_finished())
         };
         let deadline = std::time::Instant::now() + grace;
         while !has_finished() && std::time::Instant::now() < deadline {
