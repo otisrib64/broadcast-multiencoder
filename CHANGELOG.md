@@ -13,6 +13,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **One picture dated far into the future could end the program.** Its time is now ignored and the picture stays on air (`stray_timestamp` in the log).
 - **An encoder stuck for good kept the engine from ending, so nothing restarted it.** The process now ends about 7 s after the encoder stops (`release_stuck` in the log).
 - After a sender hung for one to two seconds, the sound was up to 90 ms away from the picture and took up to 30 s to come back. Usually it is now right again as soon as the clock settles, but [not always](docs/roadmap.md#known-limitations).
+- **A 1080i signal with 10-bit SDI never came on air** from a DeckLink card. The deinterlacer takes 8-bit pictures only, so the picture is now converted first.
 - A destination that waits for a long picture delay is no longer reconnected.
 - An edited program file no longer makes the storage of the audio mapping report `failed`.
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
