@@ -32,7 +32,7 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
-| `audio_map` | list | `track` (audio PIDs in ascending order, from 0), `channel` (inside the track, from 0), `to` (program channel, from 1) |
+| `audio_map` | list | `track` (audio PIDs in ascending order, from 0, including tracks that the engine cannot decode), `channel` (inside the track, from 0), `to` (program channel, from 1) |
 
 ## `channels`
 
@@ -111,4 +111,4 @@ Without `tracks` or `audio_format`, a destination receives channels 1 and 2.
 |---|---|
 | `BME_API_TOKEN` | At least 16 characters. Required to open the API beyond the local machine |
 | `BME_REQUIRE_GPU=1` | The container refuses to start without a working NVENC |
-| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) across restarts. In a container it needs a volume, as in the Compose example |
+| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) and the [stopped destinations](api.md#after-a-restart) across restarts. In a container it needs a volume, as in the Compose example |

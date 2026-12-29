@@ -17,6 +17,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **A destination that kept reconnecting cost the others picture quality.** Every attempt asked all encoders for an extra keyframe. Now it asks only its own.
 - A picture that Enhanced RTMP cannot carry is logged once, not once per frame, and the destination waits for the next keyframe.
 - When a thread does not end in time, the process leaves without running the destructors that could crash it.
+- **A European AC-3 track (or E-AC-3, DTS, Opus, SMPTE 302M) put the next languages in the wrong channels.** DVB announces these as private data, so the track was not counted, and every later one moved up one place. Now it takes its number and stays silent, because the engine does not decode it. **If your `audio_map` was written around this, count those tracks too.**
+- **Sound that stops under a live picture now raises an alarm.** The input becomes `degraded`, naming the tracks, and the log has `input_sound` (before, everything stayed green). Coded silence is not a loss.
+- **What the operator stopped stays off air after a restart**, with `BME_STATE_DIR`: the whole program or one destination, until the next start. The log says `still_stopped`. Before, a restart put everything back on air.
+- A lost audio track that still sends a block now and then no longer makes the program wait for each one (285 to 300 ms uneven before, 43 to 55 ms now).
+- `clock_jumps_total` now also counts a clock of the sender that moved by more than 1 s.
 - Packets marked as damaged, and impossible clock values, are ignored when reading the input. A few late packets of a lost audio track no longer count as its return.
 - A program file that names a channel twice is refused when the two gains add up to more than +24 dB, as the API already did.
 - An edited program file no longer makes the storage of the audio mapping report `failed`.
