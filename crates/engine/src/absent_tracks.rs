@@ -9,12 +9,15 @@ const ABSENT_AFTER_MS: u64 = 1_000;
 /// The demuxer hands over the last packet of a track seconds after the track ended. Taking that
 /// for a return would make the mixer wait all over again.
 const RETURN_CONFIRM_MS: u64 = 200;
+/// A few leftovers spread over that time are no return either. An AAC track sends 47 blocks per second.
+const RETURN_CONFIRM_BLOCKS: u32 = 8;
 
 pub struct AbsentTracks {
     /// When each track last delivered, or when the wait for it began.
     last_ms: Vec<Option<u64>>,
     is_absent: Vec<bool>,
-    returning_since_ms: Vec<Option<u64>>,
+    /// Since when, and with how many blocks, an absent track is delivering again.
+    returning: Vec<Option<(u64, u32)>>,
 }
 
 /// What to do besides pushing the block that arrived.
@@ -33,7 +36,7 @@ impl AbsentTracks {
         Self {
             last_ms: vec![None; tracks],
             is_absent: vec![false; tracks],
-            returning_since_ms: vec![None; tracks],
+            returning: vec![None; tracks],
         }
     }
 
@@ -44,7 +47,7 @@ impl AbsentTracks {
             // The whole input was away: every track gets the same chance to come back.
             self.last_ms.fill(Some(now_ms));
             self.is_absent.fill(false);
-            self.returning_since_ms.fill(None);
+            self.returning.fill(None);
         }
         let was_away = is_overdue(&self.last_ms[track]);
         self.last_ms[track] = Some(now_ms);
@@ -69,15 +72,11 @@ impl AbsentTracks {
     }
 
     fn confirm_return(&mut self, track: usize, was_away: bool, now_ms: u64) -> bool {
-        let since = &mut self.returning_since_ms[track];
-        if was_away {
-            *since = None;
-        }
-        let since_ms = *since.get_or_insert(now_ms);
-        let is_confirmed = now_ms.saturating_sub(since_ms) >= RETURN_CONFIRM_MS;
-        if is_confirmed {
-            *since = None;
-        }
+        let returning = &mut self.returning[track];
+        let (since_ms, blocks) = returning.filter(|_| !was_away).unwrap_or((now_ms, 0));
+        let is_confirmed = blocks + 1 >= RETURN_CONFIRM_BLOCKS
+            && now_ms.saturating_sub(since_ms) >= RETURN_CONFIRM_MS;
+        *returning = (!is_confirmed).then_some((since_ms, blocks + 1));
         is_confirmed
     }
 
@@ -141,6 +140,27 @@ mod tests {
             assert_eq!(tracks.delivered(0, leftover_ms).fill, [1]);
             run(&mut tracks, leftover_ms, leftover_ms + 2_900, &[0]);
         }
+    }
+
+    #[test]
+    fn keeps_filling_when_leftovers_are_spread_over_the_confirmation_time() {
+        let mut tracks = AbsentTracks::new(2);
+        run(&mut tracks, 0, 1_000, &[0, 1]);
+        run(&mut tracks, 1_000, 4_000, &[0]);
+        for leftover_ms in [4_000, 4_300, 4_600] {
+            assert!(tracks.delivered(1, leftover_ms).is_unconfirmed);
+            tracks.delivered(0, leftover_ms);
+        }
+    }
+
+    #[test]
+    fn takes_back_a_track_that_arrives_in_bursts() {
+        let mut tracks = AbsentTracks::new(2);
+        run(&mut tracks, 0, 1_000, &[0, 1]);
+        run(&mut tracks, 1_000, 4_000, &[0]);
+        let bursts = [4_000, 4_300].into_iter().flat_map(|at| [at; 14]);
+        let returns = bursts.filter(|&at| tracks.delivered(1, at).has_returned);
+        assert_eq!(returns.count(), 1);
     }
 
     #[test]
