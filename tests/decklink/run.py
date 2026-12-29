@@ -345,6 +345,7 @@ SCENARIOS: Final[dict[str, Scenario]] = {
     "single_input_card": (baseline, {"card": "sdi_4k"}),
     "reversed_ids": (baseline, {"connector": 2, "ids": "reversed"}),
     "interlaced": (baseline, {"video": "1080i5994"}),
+    "interlaced_10bit": (baseline, {"video": "1080i5994", "cable": "1080i5994 ok 10bit"}),
     "ten_bit": (baseline, {"cable": "720p5994 ok 10bit"}),
     "stereo_card": (stereo_card, {"embedded": 8}),
     "eight_channel_card": (baseline, {"embedded": 8}),

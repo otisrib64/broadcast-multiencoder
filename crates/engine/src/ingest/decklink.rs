@@ -243,8 +243,9 @@ fn decklink_sources(
         Some(IndependentInputs::TwoSubDevicesHalf) => "two-sub-devices-half",
         Some(IndependentInputs::FourSubDevicesHalf) => "four-sub-devices-half",
     };
+    // `deinterlace` refuses 10-bit SDI (v210), and the program is 8-bit anyway.
     let fields = if deinterlace {
-        "deinterlace fields=all !"
+        "videoconvert ! video/x-raw,format=UYVY ! deinterlace fields=all !"
     } else {
         ""
     };
