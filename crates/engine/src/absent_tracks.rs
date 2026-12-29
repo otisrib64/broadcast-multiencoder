@@ -11,6 +11,10 @@ const ABSENT_AFTER_MS: u64 = 1_000;
 const RETURN_CONFIRM_MS: u64 = 200;
 /// A few leftovers spread over that time are no return either. An AAC track sends 47 blocks per second.
 const RETURN_CONFIRM_BLOCKS: u32 = 8;
+/// A third of what AAC sends. A trickle below that would keep the mixer waiting for every block.
+const RETURN_BLOCKS_PER_S: u64 = 16;
+/// Counts start over, so that a long trickle does not hold back the real return.
+const RETURN_WINDOW_MS: u64 = 1_000;
 
 pub struct AbsentTracks {
     /// When each track last delivered, or when the wait for it began.
@@ -73,10 +77,16 @@ impl AbsentTracks {
 
     fn confirm_return(&mut self, track: usize, was_away: bool, now_ms: u64) -> bool {
         let returning = &mut self.returning[track];
-        let (since_ms, blocks) = returning.filter(|_| !was_away).unwrap_or((now_ms, 0));
-        let is_confirmed = blocks + 1 >= RETURN_CONFIRM_BLOCKS
-            && now_ms.saturating_sub(since_ms) >= RETURN_CONFIRM_MS;
-        *returning = (!is_confirmed).then_some((since_ms, blocks + 1));
+        let (since_ms, blocks) = returning
+            .filter(|(since_ms, _)| {
+                !was_away && now_ms.saturating_sub(*since_ms) <= RETURN_WINDOW_MS
+            })
+            .map_or((now_ms, 1), |(since_ms, blocks)| (since_ms, blocks + 1));
+        let elapsed_ms = now_ms.saturating_sub(since_ms);
+        let is_confirmed = elapsed_ms >= RETURN_CONFIRM_MS
+            && blocks >= RETURN_CONFIRM_BLOCKS
+            && u64::from(blocks) * 1_000 >= RETURN_BLOCKS_PER_S * elapsed_ms;
+        *returning = (!is_confirmed).then_some((since_ms, blocks));
         is_confirmed
     }
 
@@ -150,6 +160,27 @@ mod tests {
         for leftover_ms in [4_000, 4_300, 4_600] {
             assert!(tracks.delivered(1, leftover_ms).is_unconfirmed);
             tracks.delivered(0, leftover_ms);
+        }
+    }
+
+    #[test]
+    fn keeps_filling_through_a_trickle_and_takes_back_what_follows_it() {
+        for every_ms in [100, 300, 620] {
+            let mut tracks = AbsentTracks::new(2);
+            run(&mut tracks, 0, 1_000, &[0, 1]);
+            run(&mut tracks, 1_000, 4_000, &[0]);
+            for now_ms in (4_000..12_000).step_by(20) {
+                tracks.delivered(0, now_ms);
+                if (now_ms - 4_000) % every_ms == 0 {
+                    let trickle = tracks.delivered(1, now_ms);
+                    assert!(trickle.is_unconfirmed, "{every_ms} ms, at {now_ms}");
+                }
+            }
+            let back = (12_000..13_500).step_by(20).filter(|&at| {
+                tracks.delivered(0, at);
+                tracks.delivered(1, at).has_returned
+            });
+            assert_eq!(back.count(), 1, "{every_ms} ms");
         }
     }
 
