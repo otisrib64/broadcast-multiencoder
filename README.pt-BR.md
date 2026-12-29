@@ -27,7 +27,21 @@ O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.o
 
 Notas medidas com o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix, contra o [OBS Studio](https://obsproject.com) 33.0.3, em uma RTX 4070 Ti. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
 
-**Veja com os seus olhos:** [a mesma imagem em 1080p nos dois, inteira e ampliada](docs/picture-comparison.md), a 2 e a 1 Mbps (em inglês).
+### Veja com os seus olhos
+
+A mesma imagem em 1080p nos dois, em AV1. Essas taxas estão muito abaixo do que 1080p60 precisa, para o estrago ficar fácil de ver: a 2 Mbps os dois ficam parecidos, e a 1 Mbps os dois se quebram em blocos.
+
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-whole.pt-BR.webp" width="100%" alt="Torcida com uma bandeira: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
+
+Ampliado, sem suavizar:
+
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-zoom-shirt.pt-BR.webp" width="100%" alt="Desenho em uma camiseta, ampliado: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
+
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-zoom-face.pt-BR.webp" width="100%" alt="Pelo e olho, ampliados: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
+
+[Imagens em tamanho real, mais áreas e a nota de cada cena](docs/picture-comparison.md) (em inglês). No desenho animado, o OBS está na frente.
+
+<sub>Imagens: "World Cup", © James Leslie Skinner, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) · Big Buck Bunny, © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)</sub>
 
 Os testes são recentes, de dezembro de 2026. O projeto está sempre mudando, e os números vão mudar junto. Ficou com alguma dúvida sobre eles? [Entre em contato](#como-ajudar). Fez os seus próprios testes? [Mande os seus números](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml): eles ajudam o projeto, seja qual for o resultado.
 
