@@ -117,7 +117,47 @@ RTX 4070 Ti, night of 27 to 28 December 2026, with the code of the next version.
 | Alignment of the audio tracks, 3 times | A recording can start and end in the middle of a group of packets. The test accepted one of the two, not both | Under load, 4 of 105 new connections started that way, with right timestamps and no gap |
 | Packets lost on the bad network, once | The 120 ms SRT window was too short for that network | Plain SRT, without the engine, lost packets in 8 of 10 runs at 120 ms and in 0 of 5 at 300 ms |
 
-The original recordings of the last two were already overwritten, so those causes were reproduced and not read from the failure itself. The night also showed a real limitation: [late sound after a hang](roadmap.md#known-limitations).
+The original recordings of the last two were already overwritten, so those causes were reproduced and not read from the failure itself. The night also showed a real fault: after 11 of 47 hangs of 1.5 s the sound stayed more than 40 ms late, 77 ms at worst, for up to 49 s. It is corrected in the next section.
+
+## Late sender
+
+28 December 2026, 720p59.94 with OpenH264 in an ARM virtual machine, not on the GPU. A flash and a beep were compared in the recorded SRT output, from 2 s after the sender had caught up. Three runs of each case per engine; the worst mark of the three is shown.
+
+| Sender | Before | After |
+|---|---|---|
+| Hangs 1.5 s, catches up at 1.6 times real time | 58 ms | 9 ms |
+| Hangs 1.5 s, catches up at 2 times | 101 ms | 8 ms |
+| Hangs 1.5 s, catches up at 2.5 times | 89 ms | 10 ms |
+| Hangs 0.9 s, catches up at 1.3 times | 97 ms | 9 ms |
+| Becomes 0.6 s late for good | 96 ms | 9 ms |
+| Longest silence in that last case | 8.1 s | 1.4 s |
+
+**Cause:** the engine smooths the arrival of the sender's clock, and the demuxer smoothed the result once more, over 125 references. While that second filter followed a correction, sound and picture were timed by different clocks. The demuxer now gets the sender's own even clock, and the correction is added to each unit when it leaves the demuxer.
+
+`slow_catch_up` and `lasting_delay` in `tests/e2e/run.py` repeat two of the cases. A sender that sends everything it owes at once, as in `long_stall`, does not show the fault.
+
+### Overnight on the GPU
+
+28 to 29 December 2026, RTX 4070 Ti, 1080p59.94 with NVENC, both engines in random order. Twenty cases: senders that hang, slow down, or lose sound frames, and clocks that jump.
+
+| | Before | After |
+|---|---|---|
+| Runs with sound and picture together, card with room to spare | 233 of 523 | 523 of 523 |
+| The same, with four other programs on air | 90 of 199 | 199 of 199 |
+| Worst distance between sound and picture | 103 ms | 13 ms |
+| Longest silence | 9.8 s | 1.8 s |
+
+Before, the same 11 cases failed in every run, and the other 9 never did. The silence that remains is the hang itself.
+
+The new engine alone, in the same night:
+
+- Five programs for 5 h 44 min, checked by another machine, with a fault every 5 min: 68 of 68 recovered within 1 s, no problem found.
+- Senders with clocks 100 ppm fast and slow for 2 h 52 min: sound and picture stayed within 18 ms.
+- The short scenarios of `tests/e2e/run.py`, ten rounds: 310 of 311 runs passed.
+
+**The one failure** was `bad_network`, with one missing SRT packet. It comes from the end of the test, not from the change: a packet lost just before the engine is told to stop has nobody left to send it again. With 6% loss, both engines failed 1 of 16 runs, and every gap was in the last 0.1 s of the recording.
+
+Not measured: long clock drift of real equipment.
 
 ## Memory after reconnections
 

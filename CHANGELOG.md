@@ -12,8 +12,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **A sound delay more than 2 s above the picture stopped every destination.** Now the picture goes on, over silence, until the delayed sound arrives.
 - **One picture dated far into the future could end the program.** Its time is now ignored and the picture stays on air (`stray_timestamp` in the log).
 - **An encoder stuck for good kept the engine from ending, so nothing restarted it.** The process now ends about 7 s after the encoder stops (`release_stuck` in the log).
-- After a sender hung for one to two seconds, the sound was up to 90 ms away from the picture and took up to 30 s to come back. Usually it is now right again as soon as the clock settles, but [not always](docs/roadmap.md#known-limitations).
+- **After a sender hung or its delay changed, the sound could stay up to 100 ms away from the picture for tens of seconds, and a lasting delay of 0.6 s could silence it for 8 s.** The arrival of the input was smoothed twice, here and in the demuxer. A clock that stepped back by less than 1 s had the same effect. Now sound and picture stay within 10 ms of each other in the same tests ([measurements](docs/measurements.md#late-sender)).
 - A destination that waits for a long picture delay is no longer reconnected.
+- **A destination that kept reconnecting cost the others picture quality.** Every attempt asked all encoders for an extra keyframe. Now it asks only its own.
+- A picture that Enhanced RTMP cannot carry is logged once, not once per frame, and the destination waits for the next keyframe.
+- When a thread does not end in time, the process leaves without running the destructors that could crash it.
+- **A European AC-3 track (or E-AC-3, DTS, Opus, SMPTE 302M) put the next languages in the wrong channels.** DVB announces these as private data, so the track was not counted, and every later one moved up one place. Now it takes its number and stays silent, because the engine does not decode it. **If your `audio_map` was written around this, count those tracks too.**
+- **Sound that stops under a live picture now raises an alarm.** The input becomes `degraded`, naming the tracks, and the log has `input_sound` (before, everything stayed green). Coded silence is not a loss.
+- **What the operator stopped stays off air after a restart**, with `BME_STATE_DIR`: the whole program or one destination, until the next start. The log says `still_stopped`. Before, a restart put everything back on air.
+- A lost audio track that still sends a block now and then no longer makes the program wait for each one (285 to 300 ms uneven before, 43 to 55 ms now).
+- The same now goes for a live track that thins out, two to three seconds after it does.
+- **A track in LATM, the AAC form of ISDB-T and DVB-T2, ended the whole input over and over, picture included.** Now it is decoded.
+- **A track that the audio map leaves out no longer touches the program.** When it hung, the picture became up to 263 ms uneven.
+- **`reconnect` no longer puts a stopped destination on air.** Use `start`.
+- A listener whose port is taken no longer asks for extra keyframes, which cost picture quality to the destinations with the same profile.
+- A new audio mapping for one destination no longer cuts short a fade of another.
+- **`bframes` or `lookahead` beyond what the encoder takes ended the engine without a message.** `validate` now refuses those, unknown `preset` and `tune` values, and `cqp`, which ignored `bitrate_kbps`.
+- `clock_jumps_total` now also counts a clock of the sender that moved by more than 1 s.
+- Packets marked as damaged, and impossible clock values, are ignored when reading the input. A few late packets of a lost audio track no longer count as its return.
+- A program file that names a channel twice is refused when the two gains add up to more than +24 dB, as the API already did.
+- **A stream key with a query (`key?ds=1`) could appear in the state and the log** when the server quoted it without the query. It is now hidden, like tokens in the address.
 - An edited program file no longer makes the storage of the audio mapping report `failed`.
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
 

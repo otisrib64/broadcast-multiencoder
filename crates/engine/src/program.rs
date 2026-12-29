@@ -4,7 +4,7 @@
 //! It touches no network. `compositor` and `audiomixer` run with `force-live`,
 //! so output cadence depends only on the clock and never on the input.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -109,7 +109,8 @@ impl VideoInput {
 pub struct ProgramFeed {
     clock: ProgramClock,
     video: gst_app::AppSrc,
-    audio: Vec<gst_app::AppSrc>,
+    /// One per input track that the audio map uses, with its number.
+    audio: Vec<(usize, gst_app::AppSrc)>,
     latency_ns: i64,
     late_frames: AtomicU64,
     late_audio_blocks: AtomicU64,
@@ -178,20 +179,21 @@ impl ProgramFeed {
         next
     }
 
-    pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
-        let Some(source) = self.audio.get(track) else {
-            return;
+    /// Returns whether the track counts as present: a few leftovers of a lost one do not.
+    pub fn push_audio(&self, track: usize, bus_block: ServoBlock) -> bool {
+        let Some(slot) = self.audio.iter().position(|(used, _)| *used == track) else {
+            return false;
         };
-        let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
-        for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
+        let attendance = lock(&self.absent_tracks).delivered(slot, self.clock.now_ms());
+        if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+            return !attendance.is_unconfirmed;
+        }
+        for (_, silent) in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
             push_silence(silent, &bus_block);
         }
         if attendance.is_unconfirmed {
-            return;
-        }
-        if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
-            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         self.sync.audio_shifted(bus_block.shift_ns);
         if self.is_late(bus_block.at_ns) {
@@ -205,7 +207,8 @@ impl ProgramFeed {
             // Otherwise the mixer waits a second before it accepts the new position.
             writable.set_flags(gst::BufferFlags::RESYNC);
         }
-        push_stamped(source, buffer, bus_block.at_ns);
+        push_stamped(&self.audio[slot].1, buffer, bus_block.at_ns);
+        true
     }
 
     pub fn late_audio_blocks(&self) -> u64 {
@@ -252,7 +255,8 @@ fn push_silence(source: &gst_app::AppSrc, block: &ServoBlock) {
     let writable = gap.make_mut();
     writable.set_pts(gst::ClockTime::from_nseconds(at_ns));
     writable.set_duration(gst::ClockTime::from_nseconds(duration_ns));
-    writable.set_flags(gst::BufferFlags::GAP);
+    // Without RESYNC the mixer waits a second before it accepts a position that jumped.
+    writable.set_flags(gst::BufferFlags::GAP | gst::BufferFlags::RESYNC);
     let _ = source.push_buffer(gap);
 }
 
@@ -279,11 +283,26 @@ pub struct ProgramPipeline {
     mixers: Mixers,
     clipped_samples: Arc<AtomicU64>,
     peaks: Arc<Mutex<Vec<f32>>>,
-    last_keyframe_request_ms: AtomicU64,
+    /// Per video profile.
+    last_keyframe_request_ms: Vec<AtomicU64>,
     clock: ProgramClock,
 }
 
 const MIN_KEYFRAME_REQUEST_INTERVAL_MS: u64 = 500;
+
+const NEVER_REQUESTED: u64 = u64::MAX;
+
+/// Whether this encoder may be asked again. Destinations ask from their own threads.
+fn claim_keyframe(last_ms: &AtomicU64, now_ms: u64) -> bool {
+    let claim = |last| {
+        let is_due = last == NEVER_REQUESTED
+            || now_ms.saturating_sub(last) >= MIN_KEYFRAME_REQUEST_INTERVAL_MS;
+        is_due.then_some(now_ms)
+    };
+    last_ms
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, claim)
+        .is_ok()
+}
 
 fn canvas_caps(cfg: &ProgramConfig, format: &str) -> gst::Caps {
     let resolution = cfg.input.video.format.resolution;
@@ -433,14 +452,11 @@ impl ProgramPipeline {
         let mixers: Mixers = Arc::new(Mutex::new(mapping.tracks().map(TrackMixer::new).collect()));
         let clipped_samples = Arc::new(AtomicU64::new(0));
         let channels = cfg.declared_channel_count();
-        let input_tracks = cfg
-            .input
-            .audio_map
-            .iter()
-            .map(|e| usize::from(e.track) + 1)
-            .max();
+        let map = cfg.input.audio_map.iter();
+        // A track that nobody uses gets no place in the mixer, which would wait for its blocks.
+        let input_tracks: BTreeSet<usize> = map.map(|e| usize::from(e.track)).collect();
         let (live_audio, live_audio_pads, bus_sink) =
-            build_audio_bus(&pipeline, channels, input_tracks.unwrap_or(0), latency_ns)?;
+            build_audio_bus(&pipeline, channels, input_tracks.len(), latency_ns)?;
         let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
         follow_switch(&[live_video_pad], Medium::Video, &air_switch, false);
         follow_switch(
@@ -462,13 +478,13 @@ impl ProgramPipeline {
         let feed = Arc::new(ProgramFeed {
             clock: clock.clone(),
             video: live_video,
-            audio: live_audio,
+            absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.len())),
+            audio: input_tracks.into_iter().zip(live_audio).collect(),
             latency_ns,
             late_frames: AtomicU64::new(0),
             late_audio_blocks: AtomicU64::new(0),
             video_input: Mutex::new(VideoInput::new(cfg)),
             sync: SyncMeter::default(),
-            absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.unwrap_or(0))),
         });
         Ok(Self {
             pipeline,
@@ -479,7 +495,10 @@ impl ProgramPipeline {
             mixers,
             clipped_samples,
             peaks,
-            last_keyframe_request_ms: AtomicU64::new(0),
+            last_keyframe_request_ms: profiles
+                .iter()
+                .map(|_| AtomicU64::new(NEVER_REQUESTED))
+                .collect(),
             clock,
         })
     }
@@ -509,15 +528,15 @@ impl ProgramPipeline {
         lock(&self.air_switch).request(on_air);
     }
 
-    /// Asks every encoder for an IDR. Rate limited: simultaneous reconnects must not break CBR.
-    pub fn request_keyframe(&self) {
+    /// Asks one encoder, or all of them, for an IDR. Rate limited: simultaneous reconnects must not
+    /// break CBR. One destination that keeps reconnecting must not cost the others quality either.
+    pub fn request_keyframe(&self, profile: Option<usize>) {
         let now = self.clock.now_ms();
-        let last = self.last_keyframe_request_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < MIN_KEYFRAME_REQUEST_INTERVAL_MS {
-            return;
-        }
-        self.last_keyframe_request_ms.store(now, Ordering::Relaxed);
-        for sink in &self.video_sinks {
+        let encoders = self.video_sinks.iter().zip(&self.last_keyframe_request_ms);
+        for (index, (sink, last)) in encoders.enumerate() {
+            if profile.is_some_and(|wanted| wanted != index) || !claim_keyframe(last, now) {
+                continue;
+            }
             let event = gst_video::UpstreamForceKeyUnitEvent::builder()
                 .all_headers(true)
                 .build();
@@ -535,9 +554,19 @@ impl ProgramPipeline {
         }
     }
 
-    pub fn apply_mapping(&self, mapping: &AudioMapping, ramp_ms: u32) {
-        for (mixer, track) in lock(&self.mixers).iter_mut().zip(mapping.tracks()) {
-            mixer.remap(track, ramp_ms);
+    /// Leaves the destinations that `is_changed` rejects alone, with any fade they are in.
+    pub fn apply_mapping(
+        &self,
+        mapping: &AudioMapping,
+        ramp_ms: u32,
+        is_changed: impl Fn(&str) -> bool,
+    ) {
+        let mut mixers = lock(&self.mixers);
+        let tracks = self.tracks.iter().zip(mixers.iter_mut());
+        for ((chain, mixer), track) in tracks.zip(mapping.tracks()) {
+            if is_changed(&chain.destination_id) {
+                mixer.remap(track, ramp_ms);
+            }
         }
     }
 
@@ -910,6 +939,20 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
 mod tests {
     use super::*;
     use bme_core::config::{FreezeConfig, FREEZE_HISTORY};
+
+    #[test]
+    fn asks_each_encoder_for_a_keyframe_at_its_own_pace() {
+        let encoders = [AtomicU64::new(0), AtomicU64::new(0)];
+        let asks = [
+            (0, 1_000, true),
+            (0, 1_400, false),
+            (1, 1_400, true),
+            (0, 1_500, true),
+        ];
+        for (encoder, now_ms, is_granted) in asks {
+            assert_eq!(claim_keyframe(&encoders[encoder], now_ms), is_granted);
+        }
+    }
 
     #[test]
     fn enqueues_missing_audio_with_a_full_block_duration() {

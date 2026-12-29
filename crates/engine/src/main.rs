@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use bme_core::{redact_secrets, EngineCommand, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
+use bme_core::{redact_secrets, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 use bme_engine::api::router;
 use bme_engine::engine::Engine;
 use bme_service::{check_exposure, flush_logs, log_event, shutdown_signal, ApiToken, Level};
@@ -20,7 +20,7 @@ const USAGE: &str = "Usage:
 
   --off-air   start with every destination stopped, waiting for an API command
   BME_API_TOKEN is required to bind the API beyond loopback
-  BME_STATE_DIR keeps audio changes made through the API across restarts";
+  BME_STATE_DIR keeps audio changes and stopped destinations across restarts";
 const DEFAULT_API_BIND: &str = "127.0.0.1:9100";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Beyond the grace period, and within the 10 s that the container runtime waits before it kills.
@@ -142,7 +142,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
         json!({ "program": cfg.program.id, "api": options.api_bind.to_string() }),
     );
     if options.on_air {
-        engine.execute(EngineCommand::Start)?;
+        engine.go_on_air();
     }
     let app = router(engine.clone(), token);
     let supervised = engine.clone();
@@ -157,13 +157,20 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
         }
     });
     limit_release_time(&outcome);
-    engine.stop(SHUTDOWN_GRACE);
+    let is_complete = engine.stop(SHUTDOWN_GRACE);
     runtime.shutdown_timeout(Duration::from_secs(1));
     log_event(
         Level::Info,
         "engine_stopped",
-        json!({ "program": cfg.program.id }),
+        json!({ "program": cfg.program.id, "is_complete": is_complete }),
     );
+    if !is_complete {
+        if let Err(err) = &outcome {
+            let error = redact_secrets(&format!("{err:#}"));
+            log_event(Level::Error, "bme_engine", json!({ "error": error }));
+        }
+        exit_without_destructors();
+    }
     outcome
 }
 
@@ -186,11 +193,15 @@ fn limit_release_time(outcome: &Result<()>) {
             "release_stuck",
             json!({ "error": error, "limit_ms": limit.as_millis() as u64 }),
         );
-        flush_logs();
-        // SAFETY: ends the process at once. A normal exit would run the destructors of the very
-        // libraries that are stuck.
-        unsafe { libc::_exit(1) }
+        exit_without_destructors();
     });
+}
+
+fn exit_without_destructors() -> ! {
+    flush_logs();
+    // SAFETY: ends the process at once. A normal exit would run the destructors of the very
+    // libraries that are stuck.
+    unsafe { libc::_exit(1) }
 }
 
 fn dispatch(args: &[String]) -> Result<()> {

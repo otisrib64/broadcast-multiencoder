@@ -43,6 +43,15 @@ pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static
         .ok_or_else(|| anyhow!("no {encoder:?} {codec:?} encoder available (tried {names:?})"))
 }
 
+/// Setting a number out of range ends the process without a word, and the range differs between cards.
+fn is_in_range(pspec: &gst::glib::ParamSpec, value: &str) -> bool {
+    let range = pspec.downcast_ref::<gst::glib::ParamSpecUInt>();
+    let number = value.parse::<u32>().ok();
+    range
+        .zip(number)
+        .is_none_or(|(range, number)| (range.minimum()..=range.maximum()).contains(&number))
+}
+
 /// Sets the first property that exists; property names differ across encoder generations.
 fn set_any(element: &gst::Element, names: &[&str], value: &str) -> Result<()> {
     let name = names
@@ -51,7 +60,9 @@ fn set_any(element: &gst::Element, names: &[&str], value: &str) -> Result<()> {
         .with_context(|| format!("{} has none of {names:?}", element.name()))?;
     let pspec = element.find_property(name).context("property vanished")?;
     gst::glib::Value::deserialize_with_pspec(value, &pspec)
-        .map_err(|_| anyhow!("{}: '{value}' is invalid for {name}", element.name()))?;
+        .ok()
+        .filter(|_| is_in_range(&pspec, value))
+        .with_context(|| format!("{}: '{value}' is invalid for {name}", element.name()))?;
     element.set_property_from_str(name, value);
     Ok(())
 }

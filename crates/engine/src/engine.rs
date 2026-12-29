@@ -28,6 +28,7 @@ use crate::mapping_store::MappingStore;
 use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
+use crate::stop_store::StopStore;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// The encoder is clock-driven: silence this long means it is wedged.
@@ -48,11 +49,14 @@ pub struct Engine {
     program: Arc<ProgramPipeline>,
     on_air: Mutex<OnAir>,
     sync_alarm: Mutex<SyncAlarm>,
+    /// Input tracks that the log last named as missing.
+    missing_tracks: Mutex<Vec<usize>>,
     delays: Mutex<DelayConfig>,
     output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
+    stop_store: StopStore,
     fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
@@ -107,6 +111,7 @@ impl Engine {
         let (specs, tracks) = plan_destinations(cfg, &profiles, lookup)?;
         let (mapping_store, audio_mapping) =
             MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
+        let stop_store = StopStore::open(state_dir, &cfg.program.id)?;
 
         let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
@@ -135,7 +140,10 @@ impl Engine {
 
         let destinations = specs
             .into_iter()
-            .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
+            .map(|spec| {
+                let requester = keyframe_requester(&program, Some(spec.video));
+                destination::spawn(spec, requester)
+            })
             .collect::<Result<Vec<_>>>()?;
         let output_meter = Arc::new(OutputMeter::new(cfg.output_buffer));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -154,7 +162,7 @@ impl Engine {
                 .iter()
                 .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
                 .collect(),
-            request_keyframe: keyframe_requester(&program),
+            request_keyframe: keyframe_requester(&program, None),
             progress: progress.clone(),
         };
         let fanout_thread = thread::Builder::new()
@@ -162,7 +170,7 @@ impl Engine {
             .spawn(move || fanout.run(receiver))?;
 
         program.play()?;
-        let monitor = Arc::new(IngestMonitor::new(clock.clone()));
+        let monitor = Arc::new(IngestMonitor::new(clock.clone(), &cfg.input.audio_map));
         let ingest_thread = Ingest::new(
             cfg,
             input,
@@ -178,10 +186,12 @@ impl Engine {
             program,
             on_air: Mutex::new(OnAir::Slate),
             sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
+            missing_tracks: Mutex::default(),
             delays: Mutex::new(cfg.delays),
             output_meter,
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
+            stop_store,
             fanout: Mutex::new(sender),
             ingest: monitor,
             ingest_thread,
@@ -203,6 +213,7 @@ impl Engine {
             }
             self.update_contingency();
             self.update_sync_alarm();
+            self.update_sound_alarm();
             self.check_encoder_progress()?;
         }
         Ok(())
@@ -244,6 +255,27 @@ impl Engine {
             Level::Warn
         };
         log_event(severity, "input_sync", json!(meter.status(level)));
+    }
+
+    fn update_sound_alarm(&self) {
+        let Some(missing) = self.ingest.tracks_without_sound() else {
+            return;
+        };
+        let mut known = lock(&self.missing_tracks);
+        if *known == missing {
+            return;
+        }
+        let severity = if missing.is_empty() {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        log_event(
+            severity,
+            "input_sound",
+            json!({ "missing_tracks": missing }),
+        );
+        *known = missing;
     }
 
     fn encoded_age_ms(&self) -> Option<u64> {
@@ -316,6 +348,20 @@ impl Engine {
         }
     }
 
+    /// Starts every destination, except those that the operator had stopped before the restart.
+    pub fn go_on_air(&self) {
+        let ids = self.destinations.iter().map(|d| d.inlet.status().id);
+        let (held, wanted): (Vec<_>, Vec<_>) = ids.partition(|id| self.stop_store.is_stopped(id));
+        if !held.is_empty() {
+            log_event(
+                Level::Warn,
+                "still_stopped",
+                json!({ "destinations": held }),
+            );
+        }
+        self.command_destinations(&wanted, DestinationAction::Start);
+    }
+
     /// Applies one operator command, or explains why it cannot.
     pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
         log_event(Level::Info, "command", json!({ "request": command }));
@@ -352,57 +398,78 @@ impl Engine {
             EngineCommand::SetAudioMapping { update } => {
                 let mut mapping = lock(&self.audio_mapping);
                 *mapping = mapping.updated(&update)?;
-                self.program.apply_mapping(&mapping, update.ramp_ms);
+                let is_changed = |id: &str| update.destinations.iter().any(|d| d.id == id);
+                self.program
+                    .apply_mapping(&mapping, update.ramp_ms, is_changed);
                 self.mapping_store.save(&mapping);
             }
             EngineCommand::ResetAudioMapping => {
                 let mut mapping = lock(&self.audio_mapping);
                 mapping.clone_from(self.mapping_store.configured());
-                self.program.apply_mapping(&mapping, DEFAULT_RAMP_MS);
+                self.program
+                    .apply_mapping(&mapping, DEFAULT_RAMP_MS, |_| true);
                 self.mapping_store.save(&mapping);
             }
             EngineCommand::Destination { id, action } => {
-                let target = self.destinations.iter().find(|d| d.inlet.status().id == id);
-                let Some(target) = target else {
+                if !self.destinations.iter().any(|d| d.inlet.status().id == id) {
                     return Err(CoreError::invalid_field(
                         "destination",
                         format!("unknown '{id}'"),
                     ));
-                };
-                let _ = target.commands.send(DestinationCommand::Action(action));
+                }
+                self.command_destinations(&[id], action);
             }
         }
         Ok(())
     }
 
     fn command_all(&self, action: DestinationAction) {
-        for destination in &self.destinations {
-            let _ = destination
-                .commands
-                .send(DestinationCommand::Action(action));
-        }
+        let ids: Vec<String> = self
+            .destinations
+            .iter()
+            .map(|d| d.inlet.status().id)
+            .collect();
+        self.command_destinations(&ids, action);
     }
 
-    /// Ends every destination cleanly, then releases the pipelines.
-    pub fn stop(&self, grace: Duration) {
+    fn command_destinations(&self, ids: &[String], action: DestinationAction) {
+        let send = || {
+            let targets = self.destinations.iter();
+            for target in targets.filter(|d| ids.contains(&d.inlet.status().id)) {
+                let _ = target.commands.send(DestinationCommand::Action(action));
+            }
+        };
+        let is_stopped = match action {
+            DestinationAction::Start => false,
+            DestinationAction::Stop => true,
+            // Neither puts a stopped destination on air nor takes one off.
+            DestinationAction::Reconnect => return send(),
+        };
+        self.stop_store
+            .record(ids.iter().map(String::as_str), is_stopped, send);
+    }
+
+    /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
+    /// ended: with one left behind, a normal exit would race the destructors of its libraries.
+    pub fn stop(&self, grace: Duration) -> bool {
         self.shutdown.store(true, Ordering::Relaxed);
         for destination in &self.destinations {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }
-        let saver = self.mapping_store.close();
+        let savers = [self.mapping_store.close(), self.stop_store.close()];
         let worker = lock(&self.fanout_thread).take();
         let _ = lock(&self.fanout).try_send(FanoutInput::Shutdown);
         let has_finished = || {
             self.has_finished()
                 && worker.as_ref().is_none_or(|t| t.is_finished())
-                && saver.as_ref().is_none_or(|thread| thread.is_finished())
+                && savers.iter().flatten().all(|thread| thread.is_finished())
         };
         let deadline = std::time::Instant::now() + grace;
-        // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
         while !has_finished() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if !has_finished() {
+        let is_complete = has_finished();
+        if !is_complete {
             let grace_ms = grace.as_millis() as u64;
             log_event(
                 Level::Warn,
@@ -416,6 +483,7 @@ impl Engine {
             }
         }
         self.program.stop();
+        is_complete
     }
 
     fn has_finished(&self) -> bool {
@@ -423,11 +491,19 @@ impl Engine {
     }
 }
 
-fn keyframe_requester(program: &Arc<ProgramPipeline>) -> Box<dyn Fn() + Send> {
+/// `None` asks the encoders of every video stream.
+fn keyframe_requester(
+    program: &Arc<ProgramPipeline>,
+    video: Option<StreamKey>,
+) -> Box<dyn Fn() + Send> {
     let program = Arc::downgrade(program);
+    let profile = video.and_then(|stream| match stream {
+        StreamKey::Video(index) => Some(index),
+        StreamKey::Audio(_) => None,
+    });
     Box::new(move || {
         if let Some(program) = program.upgrade() {
-            program.request_keyframe();
+            program.request_keyframe(profile);
         }
     })
 }

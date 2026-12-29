@@ -164,6 +164,7 @@ impl UnitConsumer for Inlet {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let previous_origin = session.origin_ns;
         let origin = if self.is_rebased {
             *session.origin_ns.get_or_insert(unit.stamp.dts)
         } else {
@@ -178,6 +179,10 @@ impl UnitConsumer for Inlet {
         let (mut buffer, caps) = match session.muxable(unit, self.enhanced) {
             Ok(muxable) => muxable,
             Err(err) => {
+                // Nothing can follow a refused picture until the next keyframe. An open gate would
+                // log every frame, and queue sound for a muxer that waits for the picture.
+                session.gate = Gate::AwaitingKeyframe;
+                session.origin_ns = previous_origin;
                 self.dropped_units.fetch_add(1, Ordering::Relaxed);
                 let reason = format!("{err:#}");
                 log_event(
@@ -212,6 +217,44 @@ fn closes_a_congested_gate_even_without_video_duration() {
     assert_ne!(gate, Gate::Open);
     assert!(!gate.admit(&UnitKind::Audio, 0));
     assert!(gate.admit(&UnitKind::Keyframe, 0));
+}
+
+#[test]
+fn waits_for_the_next_keyframe_after_a_refused_one() {
+    gst::init().unwrap();
+    let audio = gst_app::AppSrc::builder().build();
+    let inlet = Inlet {
+        id: "web".into(),
+        video: StreamKey::Video(0),
+        audio: vec![StreamKey::Audio(0)],
+        enhanced: Some(VideoCodec::Av1),
+        is_rebased: true,
+        session: Mutex::new(Some(Session {
+            video: gst_app::AppSrc::builder().build(),
+            audio: vec![audio.clone()],
+            gate: Gate::AwaitingKeyframe,
+            origin_ns: None,
+            enhanced_caps: None,
+        })),
+        state: Mutex::new(DestinationState::Streaming),
+        bytes_finished_sessions: AtomicU64::new(0),
+        bytes_this_session: AtomicU64::new(0),
+        failures: AtomicU64::new(0),
+        dropped_units: AtomicU64::new(0),
+    };
+    let unit = |stream, is_keyframe| AccessUnit {
+        stream,
+        caps: gst::Caps::new_empty_simple("video/x-av1"),
+        buffer: gst::Buffer::from_slice([0u8; 4]),
+        stamp: crate::timeline::Stamp { pts: 7, dts: 7 },
+        is_keyframe,
+    };
+    inlet.deliver(&unit(StreamKey::Video(0), true));
+    inlet.deliver(&unit(StreamKey::Video(0), false));
+    inlet.deliver(&unit(StreamKey::Audio(0), false));
+    assert_eq!(audio.current_level_buffers(), 0);
+    assert_eq!(inlet.status().dropped_units_total, 3);
+    assert_eq!(lock(&inlet.session).as_ref().unwrap().origin_ns, None);
 }
 
 /// What the supervisor thread watches while a session runs.
@@ -335,8 +378,10 @@ impl Destination {
     fn run(self) {
         while let Ok(command) = self.commands.recv() {
             match command {
-                DestinationCommand::Action(DestinationAction::Stop) => {}
-                DestinationCommand::Action(_) => {
+                DestinationCommand::Action(
+                    DestinationAction::Stop | DestinationAction::Reconnect,
+                ) => {}
+                DestinationCommand::Action(DestinationAction::Start) => {
                     if self.stay_on_air().is_err() {
                         return;
                     }
@@ -414,7 +459,11 @@ impl Destination {
             self.open_inlet(&mut waiting);
         }
         let started = pipeline.set_state(gst::State::Playing);
-        (self.request_keyframe)();
+        // A listener asks when a receiver comes. Asking at every attempt to open a taken port would
+        // cost quality to the destinations that share the encoder.
+        if started.is_ok() && receivers.is_none() {
+            (self.request_keyframe)();
+        }
         let end = match started {
             Ok(_) => {
                 let mut session = Monitored {

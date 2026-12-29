@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_mapping::TrackMapping;
 use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
 use crate::delay::{validate_delays, DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
@@ -838,6 +839,11 @@ impl ProgramConfig {
                 }
                 validate_gain_db(&field, contrib.gain_db)?;
             }
+            // A channel named twice adds up, and the API refuses the sum it would then show.
+            let summed = TrackMapping::from(track);
+            for contrib in summed.left.iter().chain(&summed.right) {
+                validate_gain_db(&field, contrib.gain_db)?;
+            }
         }
         Ok(())
     }
@@ -1070,6 +1076,11 @@ mod tests {
                 "channel: 9, gain_db: -3",
             ),
             ("absurd gain", "gain_db: -3", "gain_db: 90"),
+            (
+                "repeated channel whose sum is too loud",
+                "channel: 5, gain_db: -3",
+                "channel: 1, gain_db: 20 }, { channel: 1, gain_db: 20",
+            ),
             (
                 "multitrack over RTMP",
                 "video_profile: hd-cbr-6m\n    tracks:",

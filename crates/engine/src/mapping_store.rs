@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::program::lock;
 
-const FILE_VERSION: u32 = 1;
+pub(crate) const FILE_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct SavedMapping {
@@ -31,12 +31,38 @@ struct SavedDestination {
     tracks: Vec<TrackMapping>,
 }
 
-struct Writer {
+/// Saves on its own thread: a slow disk delays the file, never a command or the program.
+pub(crate) struct Writer {
     snapshots: Sender<String>,
     thread: thread::JoinHandle<()>,
 }
 
-/// Saves on its own thread: a slow disk delays the file, never a command or the program.
+impl Writer {
+    /// `failure` names the log line for a file that cannot be written.
+    pub(crate) fn spawn(
+        path: PathBuf,
+        failure: &'static str,
+        storage: Arc<Mutex<MappingStorage>>,
+    ) -> Result<Self> {
+        let (snapshots, receiver) = channel();
+        let thread = thread::Builder::new()
+            .name("state-writer".into())
+            .spawn(move || write_snapshots(&path, failure, &receiver, &storage))
+            .context("start the state writer")?;
+        Ok(Self { snapshots, thread })
+    }
+
+    pub(crate) fn send(&self, snapshot: String) {
+        // The receiver lives until this sender is dropped.
+        let _ = self.snapshots.send(snapshot);
+    }
+
+    /// Accepts nothing more; the returned thread ends after the last snapshot is on disk.
+    pub(crate) fn close(self) -> thread::JoinHandle<()> {
+        self.thread
+    }
+}
+
 pub struct MappingStore {
     configured: AudioMapping,
     storage: Arc<Mutex<MappingStorage>>,
@@ -58,19 +84,14 @@ impl MappingStore {
             };
             return Ok((store, configured));
         };
-        let path = dir.join(file_name(program_id));
+        let path = dir.join(file_name(program_id, "audio-mapping"));
         let (current, can_save) = restore(&path, &configured);
         let storage = Arc::new(Mutex::new(MappingStorage::Saving));
-        let (snapshots, receiver) = channel();
-        let outcome = storage.clone();
-        let thread = thread::Builder::new()
-            .name("mapping-store".into())
-            .spawn(move || write_snapshots(&path, &receiver, &outcome))
-            .context("start the mapping store")?;
+        let writer = Writer::spawn(path, "audio_mapping_not_saved", storage.clone())?;
         let store = Self {
             configured,
             storage,
-            writer: Mutex::new(Some(Writer { snapshots, thread })),
+            writer: Mutex::new(Some(writer)),
         };
         // Shows at once, and not at the first change, that the directory cannot be written.
         if can_save {
@@ -97,21 +118,20 @@ impl MappingStore {
         let snapshot = json!(snapshot(&self.configured, mapping)).to_string();
         let mut storage = lock(&self.storage);
         *storage = MappingStorage::Saving;
-        // The receiver lives until this sender is dropped.
-        let _ = writer.snapshots.send(snapshot);
+        writer.send(snapshot);
     }
 
     /// Accepts no more changes; the returned thread ends after the last one is on disk.
     pub fn close(&self) -> Option<thread::JoinHandle<()>> {
-        lock(&self.writer).take().map(|writer| writer.thread)
+        lock(&self.writer).take().map(Writer::close)
     }
 }
 
 /// An id may hold any character, and a path must not leave the directory.
-fn file_name(program_id: &str) -> String {
+pub(crate) fn file_name(program_id: &str, kind: &str) -> String {
     let is_safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     let id = program_id.replace(|c| !is_safe(c), "_");
-    format!("{id}.audio-mapping.json")
+    format!("{id}.{kind}.json")
 }
 
 fn snapshot(configured: &AudioMapping, mapping: &AudioMapping) -> SavedMapping {
@@ -129,7 +149,12 @@ fn snapshot(configured: &AudioMapping, mapping: &AudioMapping) -> SavedMapping {
     }
 }
 
-fn write_snapshots(path: &Path, snapshots: &Receiver<String>, storage: &Mutex<MappingStorage>) {
+fn write_snapshots(
+    path: &Path,
+    failure: &str,
+    snapshots: &Receiver<String>,
+    storage: &Mutex<MappingStorage>,
+) {
     while let Ok(mut latest) = snapshots.recv() {
         loop {
             latest = snapshots.try_iter().last().unwrap_or(latest);
@@ -142,7 +167,7 @@ fn write_snapshots(path: &Path, snapshots: &Receiver<String>, storage: &Mutex<Ma
             *storage = match result {
                 Ok(()) => MappingStorage::Saved,
                 Err(err) => {
-                    warn("audio_mapping_not_saved", path, &err.to_string());
+                    warn(failure, path, &err.to_string());
                     MappingStorage::Failed
                 }
             };
@@ -221,7 +246,7 @@ fn restore_destination(mapping: &mut AudioMapping, saved: SavedDestination) -> R
     mapping.replace(&wanted).map_err(|err| err.to_string())
 }
 
-fn warn(operation: &str, path: &Path, error: &str) {
+pub(crate) fn warn(operation: &str, path: &Path, error: &str) {
     log_event(
         Level::Warn,
         operation,
@@ -323,8 +348,14 @@ mod tests {
 
     #[test]
     fn stays_inside_the_state_directory() {
-        assert_eq!(file_name("pgm-1_b"), "pgm-1_b.audio-mapping.json");
-        assert_eq!(file_name("../a/b"), "___a_b.audio-mapping.json");
+        assert_eq!(
+            file_name("pgm-1_b", "audio-mapping"),
+            "pgm-1_b.audio-mapping.json"
+        );
+        assert_eq!(
+            file_name("../a/b", "audio-mapping"),
+            "___a_b.audio-mapping.json"
+        );
     }
 
     #[test]

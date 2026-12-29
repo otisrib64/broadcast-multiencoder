@@ -38,7 +38,7 @@ x-engine-env: &engine-env
   NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
   BME_REQUIRE_GPU: "1"
   BME_API_TOKEN: ${BME_API_TOKEN:?set BME_API_TOKEN in .env}
-  # Audio changes made through the API survive a restart (from 0.3.0 on).
+  # Audio changes and stopped destinations survive a restart (from 0.3.0 on).
   BME_STATE_DIR: /app/state
 
 services:

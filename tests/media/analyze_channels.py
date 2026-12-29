@@ -14,6 +14,8 @@ from typing import Final, Literal, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from channels import CHANNEL_FREQUENCIES_HZ
+
 FFPROBE_TIMEOUT_SECONDS: Final[float] = 30.0
 FFMPEG_TIMEOUT_SECONDS: Final[float] = 120.0
 INITIAL_SKIP_SECONDS: Final[float] = 0.5
@@ -332,7 +334,8 @@ def bytes_to_samples(content: bytes, track: MediaTrack) -> TrackSamples:
 
 
 def identification_frequencies(expected: Expected) -> tuple[int, ...]:
-    frequencies = {
+    """Every tone of the test signal, not only the expected ones: a channel that leaks must show."""
+    frequencies = set(CHANNEL_FREQUENCIES_HZ) | {
         contribution.freq_hz
         for track in expected.tracks
         for channel in track.channels

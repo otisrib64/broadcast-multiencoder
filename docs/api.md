@@ -16,11 +16,11 @@ Every command answers with the new state of the program.
 | Method and path | Body | Effect |
 |---|---|---|
 | `GET /programs`, `GET /programs/{id}` | | State |
-| `POST /programs/{id}/start`, `/stop` | | All destinations on or off air. Input and encoder keep running |
+| `POST /programs/{id}/start`, `/stop` | | All destinations on or off air. Input and encoder keep running. A stop [survives a restart](#after-a-restart) |
 | `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto` |
 | `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | A missing field becomes 0 |
 | `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 50}` | Turns the [output buffer](#output-buffer) on or off. Without `ms` it is 50 |
-| `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination |
+| `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination. `reconnect` does nothing to one that is stopped |
 | `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
 | `GET /programs/{id}/audio/mapping` | | The mapping on air ([below](#audio-mapping)) |
 | `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings at once |
@@ -57,6 +57,8 @@ The state of each program has `input_sync`, which says how well the input keeps 
 | `level` | `attention` from 20 ms apart (or one frame, if longer) or with arrivals 50 ms uneven, `alert` from twice that distance. It returns to `steady` after 5 calm seconds, and every change is in the log |
 | `frames_skipped_total`, `frames_repeated_total` | Single frames skipped or shown twice to follow the clock of the sender |
 | `clock_jumps_total` | Corrections too large to spread over time: each one is a visible skip |
+
+When sound stops arriving for one second under a live picture, `ingest_health` becomes `degraded` and names the input tracks, from 0, as in the `audio_map`. The log has an `input_sound` line for each change. Only missing packets count: a track that sends silence is healthy, and `audio_peak_dbfs` shows it.
 
 **It cannot see an error that is already in the signal.** For that, send a flash with a beep and measure the output.
 
@@ -102,6 +104,12 @@ curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/au
 This covers the changes of single gains too. Delays and the slate still go back to the program file.
 
 **If you edit the audio of a destination in the program file, the file wins** and the conflicting destination is ignored with a warning. Invalid or incompatible snapshots survive startup unchanged. Storage reports failed until an explicit edit saves the active mapping.
+
+## After a restart
+
+With `BME_STATE_DIR`, a destination that was stopped through the API stays stopped when the engine restarts, for whatever reason, and the log says `still_stopped`. `start` puts it back on air and is remembered too. **Before an event, check that the destinations are `streaming`.** Without the directory, or if the file cannot be read, every destination goes on air. `--off-air` always starts with everything stopped.
+
+The stop is written to disk right after it takes effect, usually within milliseconds. A power cut in that instant can lose it.
 
 ## Live state
 

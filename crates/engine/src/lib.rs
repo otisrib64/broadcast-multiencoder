@@ -22,5 +22,6 @@ mod psi;
 mod servo;
 mod settings;
 mod stamp_guard;
+mod stop_store;
 pub use settings::ensure_supported;
 mod timeline;
