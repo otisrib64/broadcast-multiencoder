@@ -139,13 +139,13 @@ def stray_picture_feed() -> Path:
     return path
 
 
-def stalled_track_feed() -> Path:
+def stalled_track_feed(index: int = 3) -> Path:
     source = feed(interlaced=False)
-    path = source.with_name(f"{source.stem}-stalled-track.ts")
+    path = source.with_name(f"{source.stem}-stalled-track-{index}.ts")
     if not path.exists():
         partial = path.with_suffix(".partial")
         # The sound is sent 125 ms ahead of its time: a shorter stall would not be heard.
-        partial.write_bytes(stall_sound_track(source.read_bytes(), index=3, every_s=1.25, stall_s=0.25))
+        partial.write_bytes(stall_sound_track(source.read_bytes(), index=index, every_s=1.25, stall_s=0.25))
         partial.rename(path)
     return path
 
@@ -165,14 +165,22 @@ def feed_without_sound(name: str, *losses: dict[str, float | int]) -> Path:
 
 def private_sound_feed() -> Path:
     """The second track is AC-3 the European way: private data that only a descriptor calls sound."""
+    return recoded_sound_feed("private-sound", "-c:a", "copy", "-c:a:1", "ac3", "-b:a:1", "192k", "-mpegts_flags", "+system_b")
+
+
+def latm_sound_feed() -> Path:
+    """AAC in the form that ISDB-T and DVB-T2 use."""
+    return recoded_sound_feed("latm-sound", "-c:a", "aac", "-b:a", "128k", "-mpegts_flags", "+latm")
+
+
+def recoded_sound_feed(name: str, *options: str) -> Path:
     source = feed(interlaced=False)
-    path = source.with_name(f"{source.stem}-private-sound.ts")
+    path = source.with_name(f"{source.stem}-{name}.ts")
     if not path.exists():
         partial = path.with_suffix(".partial")
         subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source), "-t", "20", "-map", "0:v:0", "-map", "0:a:0",
-             "-map", "0:a:1", "-map", "0:a:2", "-map", "0:a:3", "-c", "copy", "-c:a:1", "ac3", "-b:a:1", "192k",
-             "-mpegts_flags", "+system_b", "-f", "mpegts", str(partial)], check=True, timeout=60)
+             "-map", "0:a:1", "-map", "0:a:2", "-map", "0:a:3", "-c:v", "copy", *options, "-f", "mpegts", str(partial)], check=True, timeout=60)
         partial.rename(path)
     return path
 

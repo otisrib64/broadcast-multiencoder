@@ -11,6 +11,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,7 +23,7 @@ from typing import Final
 
 from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_positions,
                  expected_tracks, feed, feed_without_sound,
-                 full_range_feed, private_sound_feed, run_tool, stalled_track_feed, stray_picture_feed)
+                 full_range_feed, latm_sound_feed, private_sound_feed, run_tool, stalled_track_feed, stray_picture_feed)
 from stall_thread import stall, threads
 from transport import aligned_audio, analyze_timeline, analyze_transport
 
@@ -38,7 +39,7 @@ STUCK_S: Final[float] = 20
 LONG_STALL_S: Final[float] = 1.5
 # 5 s to notice, 2 s to release what still answers.
 MAX_STUCK_EXIT_S: Final[float] = 10
-MUXRATE_KBPS: Final[int] = 8000
+MUXRATE_KBPS: Final[dict[int, int]] = {8: 8000, 16: 9000}
 MAX_PCR_GAP_MS: Final[float] = 100.0
 # Past one GOP, so a keyframe-aligned cut never includes the switch itself.
 SETTLE_S: Final[float] = 1.2
@@ -66,7 +67,7 @@ class Report:
         self.lines.append(f"  [info] {label}: {detail}")
 
 
-def check_transport(report: Report, capture: Path) -> None:
+def check_transport(report: Report, capture: Path, channels: int = 8) -> None:
     ts = analyze_transport(capture)
     report.check("SRT: continuity counters", ts.continuity_errors == 0, f"{ts.continuity_errors} errors")
     pcr_ok = ts.pcr_regressions == 0 and ts.max_pcr_gap_ms <= MAX_PCR_GAP_MS
@@ -74,7 +75,7 @@ def check_transport(report: Report, capture: Path) -> None:
     report.check("SRT: DTS or PTS at or after PCR", ts.timed_pes > 0 and ts.late_pes == 0, f"{ts.late_pes}/{ts.timed_pes} late")
     if os.getenv("BME_TEST_FIXED_RATE") != "1":
         return
-    rate_ok = abs(ts.muxrate_kbps - MUXRATE_KBPS) < MUXRATE_KBPS * 0.001
+    rate_ok = abs(ts.muxrate_kbps - MUXRATE_KBPS[channels]) < MUXRATE_KBPS[channels] * 0.001
     report.check("SRT: CBR muxrate", rate_ok, f"{ts.muxrate_kbps:.1f} kbps, {ts.null_ratio:.1%} null")
 
 
@@ -300,7 +301,7 @@ def freeze_16ch(rig: Rig, report: Report) -> None:
     rig.wait_for(lambda: not rig.status()["liveness"]["contingency_freeze_active"], 10, "live after freeze")
     rig.wait_exit("sender", 20)
     finish(report, rig)
-    check_transport(report, capture)
+    check_transport(report, capture, channels=16)
     check_continuous(report, "SRT", capture, pairs=8)
     duration = float(subprocess.check_output(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(capture)], timeout=30))
@@ -720,10 +721,10 @@ def lost_sound(rig: Rig, report: Report) -> None:
     check_continuous(report, "SRT", capture)
 
 
-def trickling_sound(rig: Rig, report: Report) -> None:
-    """A lost track that still sends a block now and then must not make the program wait for it."""
-    signal_feed = feed_without_sound("trickling-sound", {"start_s": 5, "end_s": 8, "index": 2},
-                                     {"start_s": 8, "end_s": 20, "index": 2, "keep_every_s": 0.3})
+def trickling_sound(rig: Rig, report: Report, silent_s: float) -> None:
+    """A track that only sends a block now and then must not make the program wait for it."""
+    signal_feed = feed_without_sound(f"trickling-sound-{silent_s}", {"start_s": 5, "end_s": 5 + silent_s, "index": 2},
+                                     {"start_s": 5 + silent_s, "end_s": 20, "index": 2, "keep_every_s": 0.3})
     rig.start_rtmp_server()
     rig.start_pace_receiver()
     time.sleep(0.5)
@@ -733,11 +734,13 @@ def trickling_sound(rig: Rig, report: Report) -> None:
     rig.wait_live()
     rig.wait_for(lambda: rig.events("input_sound"), 12, "track missed")
     time.sleep(2)
+    late_before = rig.status()["liveness"]["ingest_audio_late_total"]
     uneven = pace_through(rig, leave_alone)
     report.check("steady pace through the trickle", uneven < MAX_TRICKLE_PACE_MS, f"{uneven:.0f} ms uneven")
     report.check("the track stays reported as missing", rig.status()["ingest_health"]["status"] == "degraded")
     rig.wait_for(lambda: rig.status()["ingest_health"]["status"] == "locked", 14, "track back")
-    report.check("nothing else was lost", rig.status()["liveness"]["ingest_audio_late_total"] == 0)
+    late = rig.status()["liveness"]["ingest_audio_late_total"] - late_before
+    report.check("nothing else was lost", late == 0, f"{late} blocks late")
     finish(report, rig)
 
 
@@ -758,6 +761,79 @@ def private_sound(rig: Rig, report: Report) -> None:
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(live_at + SETTLE_S + 1), "-i", str(capture), "-t", "3",
                         "-map", f"0:a:{track}", "-c", "copy", str(alone)], check=True, timeout=30)
         check_channels(report, f"SRT track {track + 1}", alone, expected_positions(pair))
+
+
+def latm_sound(rig: Rig, report: Report) -> None:
+    """AAC in LATM is decoded. It used to end the whole input, picture included, over and over."""
+    signal_feed = latm_sound_feed()
+    capture = on_air(rig)
+    rig.start_sender(16, signal_feed)
+    rig.wait_live()
+    time.sleep(9)
+    report.check("one input session", rig.status()["liveness"]["ingest_sessions_total"] == 1 and not rig.events("ingest_session_ended"))
+    finish(report, rig)
+    live_at, _ = live_spans(report, "SRT", capture)[0]
+    check_channels(report, "SRT", cut(capture, live_at + SETTLE_S, 5, "live.ts"), expected_tracks(4))
+
+
+def unmapped_sound(rig: Rig, report: Report) -> None:
+    """A track that the audio map leaves out can hang without the program noticing."""
+    config = re.sub(r"\{ track: (\d), channel", lambda found: f"{{ track: {int(found[1]) + 1}, channel", rig.config.read_text())
+    rig.config.write_text(config)
+    signal_feed = stalled_track_feed(index=0)
+    rig.start_rtmp_server()
+    rig.start_pace_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp")
+    rig.start_sender(20, signal_feed)
+    rig.wait_live()
+    time.sleep(3)
+    uneven = pace_through(rig, leave_alone)
+    report.check("steady pace", uneven < MAX_UNEVEN_PACE_MS, f"{uneven:.0f} ms uneven")
+    report.check("no alarm", not rig.events("input_sound"))
+    finish(report, rig)
+
+
+def failing_neighbour(rig: Rig, report: Report) -> None:
+    """A listener whose port is taken must not cost the other destination its regular keyframes."""
+    # Longer than the time between two attempts, or the extra keyframes would hide among the regular ones.
+    rig.config.write_text(rig.config.read_text().replace("gop_frames: 60", "gop_frames: 120"))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+        taken.bind(("0.0.0.0", rig.srt_port))
+        rig.start_rtmp_server()
+        rig.start_engine()
+        rig.wait_streaming("rtmp")
+        rig.start_sender(14)
+        rig.wait_live()
+        time.sleep(9)
+        failures = rig.destination("srt")["failures_total"]
+        report.check("the listener keeps failing", failures > 5, failures)
+        finish(report, rig)
+    check_keyframe_pace(report, "RTMP", rig.rtmp_recordings()[0])
+
+
+def fade_through_mapping(rig: Rig, report: Report) -> None:
+    """A new mapping for one destination leaves a fade of another alone."""
+    fade_s = 4.0
+    capture = on_air(rig)
+    rig.start_sender(20)
+    rig.wait_live()
+    time.sleep(SETTLE_S)
+    for channel in (1, 2):
+        rig.command("set_gain", update={"destination_id": "srt", "track": 0, "input_channel": channel, "output_channel": channel,
+                                        "gain_db": 0, "muted": True, "ramp_ms": round(fade_s * 1000)})
+    time.sleep(0.4)
+    rig.command("set_audio_mapping", update={"ramp_ms": 0, "destinations": [position_mapping("rtmp", (2, 1))]})
+    time.sleep(fade_s + 1)
+    finish(report, rig)
+    levels = _levels(capture, "0:a:0", "-af",
+                     "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level", "RMS_level")
+    loudest = max(level for _, level in levels)
+    # A linear fade is 1 dB down after a tenth of its time.
+    last_full = max(at for at, level in levels if level > loudest - 1)
+    silent = min(at for at, level in levels if at > last_full and level < SILENCE_DB)
+    report.check("the fade takes its time", abs(silent - last_full - 0.9 * fade_s) < 0.3, f"{silent - last_full:.2f} s")
 
 
 def kept_off_air(rig: Rig, report: Report) -> None:
@@ -784,6 +860,9 @@ def kept_off_air(rig: Rig, report: Report) -> None:
     time.sleep(3)
     sent = [rig.destination(name)["bytes_sent_total"] for name in ("srt", "rtmp")]
     report.check("the whole program stays off air", states() == ("stopped", "stopped") and sent == [0, 0], (states(), sent))
+    rig.command("destination", id="srt", action="reconnect")
+    time.sleep(2)
+    report.check("reconnect is not start", states() == ("stopped", "stopped"), states())
     rig.command("start")
     rig.wait_streaming("srt", "rtmp")
     restart()
@@ -876,7 +955,12 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "hanging_encoder": (functools.partial(steady_pace, disturb=hang_encoder), {}),
         "stuck_encoder": (stuck_encoder, {}),
         "lost_sound": (lost_sound, {}),
-        "trickling_sound": (trickling_sound, {}),
+        "trickling_sound": (functools.partial(trickling_sound, silent_s=3), {}),
+        "thinning_sound": (functools.partial(trickling_sound, silent_s=0), {}),
+        "latm_sound": (latm_sound, {}),
+        "unmapped_sound": (unmapped_sound, {}),
+        "failing_neighbour": (failing_neighbour, {"is_output_listener": True}),
+        "fade_through_mapping": (fade_through_mapping, {}),
         "private_sound": (private_sound, {}),
         "kept_off_air": (kept_off_air, {"keeps_state": True}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
