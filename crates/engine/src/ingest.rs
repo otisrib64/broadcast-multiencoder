@@ -36,6 +36,8 @@ const NO_VIDEO_TIMEOUT_MS: i64 = 8_000;
 const NO_BYTES_TIMEOUT_MS: i64 = 2_000;
 /// Input considered lost for health reporting.
 const LOST_AFTER_MS: u64 = 500;
+/// The mixer calls a track absent after the same time.
+const SOUND_LOST_AFTER_MS: u64 = 1_000;
 /// A connected client that never sent anything: it holds the only place of a listener.
 const FIRST_BYTES_TIMEOUT_MS: i64 = 5_000;
 /// The slate is on air meanwhile, so a longer wait would only prolong the outage.
@@ -58,6 +60,10 @@ const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 pub struct IngestMonitor {
     clock: ProgramClock,
     last_frame_ms: AtomicI64,
+    /// When the picture last came back: sound needs time to follow it.
+    picture_since_ms: AtomicI64,
+    /// When each input track last delivered sound; `None` for a track that nobody uses.
+    last_sound_ms: Vec<Option<AtomicI64>>,
     last_bytes_ms: AtomicI64,
     client_since_ms: AtomicI64,
     /// When the clock of the sender last jumped freely.
@@ -70,10 +76,17 @@ pub struct IngestMonitor {
 }
 
 impl IngestMonitor {
-    pub fn new(clock: ProgramClock) -> Self {
+    pub fn new(clock: ProgramClock, audio_map: &[AudioMapEntry]) -> Self {
+        let routes = group_routes(audio_map);
+        let is_used = |routes: &Vec<Route>| !routes.is_empty();
         Self {
             clock,
             last_frame_ms: AtomicI64::new(NEVER),
+            picture_since_ms: AtomicI64::new(NEVER),
+            last_sound_ms: routes
+                .iter()
+                .map(|routes| is_used(routes).then(|| AtomicI64::new(NEVER)))
+                .collect(),
             last_bytes_ms: AtomicI64::new(NEVER),
             client_since_ms: AtomicI64::new(NEVER),
             clock_young_ms: AtomicI64::new(NEVER),
@@ -103,9 +116,56 @@ impl IngestMonitor {
         if age >= LOST_AFTER_MS || self.last_frame_ms().is_none() {
             return IngestHealth::Lost { since_ms: age };
         }
-        match lock(&self.degraded).clone() {
-            Some(reason) => IngestHealth::Degraded { reason },
-            None => IngestHealth::Locked,
+        let missing = self.tracks_without_sound().unwrap_or_default();
+        let no_sound =
+            (!missing.is_empty()).then(|| format!("no sound arrives on input tracks {missing:?}"));
+        let reasons: Vec<String> = no_sound
+            .into_iter()
+            .chain(lock(&self.degraded).clone())
+            .collect();
+        if reasons.is_empty() {
+            return IngestHealth::Locked;
+        }
+        IngestHealth::Degraded {
+            reason: reasons.join("; "),
+        }
+    }
+
+    /// Mapped input tracks, from 0, that deliver nothing while the picture goes on. `None` without
+    /// a picture: then the whole input is away. Coded silence is sound.
+    pub fn tracks_without_sound(&self) -> Option<Vec<usize>> {
+        let now = self.clock.now_ms();
+        let is_picture_live = self
+            .last_frame_ms()
+            .is_some_and(|at| now.saturating_sub(at) < LOST_AFTER_MS);
+        let picture_since = self.picture_since_ms.load(Ordering::Relaxed);
+        is_picture_live.then(|| {
+            let is_missing = |last: &AtomicI64| {
+                let since = last.load(Ordering::Relaxed).max(picture_since);
+                now.saturating_sub(since.max(0) as u64) > SOUND_LOST_AFTER_MS
+            };
+            let tracks = self.last_sound_ms.iter().enumerate();
+            tracks
+                .filter(|(_, last)| last.as_ref().is_some_and(is_missing))
+                .map(|(track, _)| track)
+                .collect()
+        })
+    }
+
+    fn mark_frame(&self) {
+        let now = self.clock.now_ms();
+        let is_back = self
+            .last_frame_ms()
+            .is_none_or(|at| now.saturating_sub(at) >= LOST_AFTER_MS);
+        if is_back {
+            self.mark(&self.picture_since_ms);
+        }
+        self.mark(&self.last_frame_ms);
+    }
+
+    fn mark_sound(&self, track: usize) {
+        if let Some(Some(last)) = self.last_sound_ms.get(track) {
+            self.mark(last);
         }
     }
 
@@ -594,7 +654,7 @@ impl Ingest {
             };
             if let Some(at) = running_time_ns(sample, pts) {
                 if ingest.feed.push_video(buffer, at) {
-                    ingest.monitor.mark(&ingest.monitor.last_frame_ms);
+                    ingest.monitor.mark_frame();
                 }
             }
         })
@@ -676,7 +736,9 @@ impl Ingest {
                     return;
                 };
                 block.samples = route_to_bus(&block.samples, channels, routes, ingest.bus_channels);
-                ingest.feed.push_audio(track, block);
+                if ingest.feed.push_audio(track, block) {
+                    ingest.monitor.mark_sound(track);
+                }
             }
         })
     }
@@ -1004,6 +1066,30 @@ mod tests {
         assert_eq!(picked("high").as_deref(), Some("openh264dec"));
         assert_eq!(picked("high-4:2:2").as_deref(), Some("avdec_h264"));
         assert_eq!(picked("high-10").as_deref(), Some("avdec_h264"));
+    }
+
+    #[test]
+    fn reports_only_the_used_tracks_that_went_quiet_under_a_live_picture() {
+        gst::init().unwrap();
+        let entry = |track, to| AudioMapEntry {
+            track,
+            channel: 0,
+            to,
+        };
+        let monitor = IngestMonitor::new(ProgramClock::start(), &[entry(0, 1), entry(2, 2)]);
+        assert_eq!(monitor.tracks_without_sound(), None);
+        thread::sleep(Duration::from_millis(1_200));
+        monitor.mark_frame();
+        assert_eq!(monitor.tracks_without_sound(), Some(vec![]));
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(100));
+            monitor.mark_frame();
+            monitor.mark_sound(2);
+        }
+        assert_eq!(monitor.tracks_without_sound(), Some(vec![0]));
+        assert!(matches!(monitor.health(), IngestHealth::Degraded { .. }));
+        monitor.mark_sound(0);
+        assert_eq!(monitor.health(), IngestHealth::Locked);
     }
 
     #[test]

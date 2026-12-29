@@ -178,20 +178,21 @@ impl ProgramFeed {
         next
     }
 
-    pub fn push_audio(&self, track: usize, bus_block: ServoBlock) {
+    /// Returns whether the track counts as present: a few leftovers of a lost one do not.
+    pub fn push_audio(&self, track: usize, bus_block: ServoBlock) -> bool {
         let Some(source) = self.audio.get(track) else {
-            return;
+            return false;
         };
         let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
         for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
             push_silence(silent, &bus_block);
         }
         if attendance.is_unconfirmed {
-            return;
+            return false;
         }
         if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
             self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
-            return;
+            return true;
         }
         self.sync.audio_shifted(bus_block.shift_ns);
         if self.is_late(bus_block.at_ns) {
@@ -206,6 +207,7 @@ impl ProgramFeed {
             writable.set_flags(gst::BufferFlags::RESYNC);
         }
         push_stamped(source, buffer, bus_block.at_ns);
+        true
     }
 
     pub fn late_audio_blocks(&self) -> u64 {

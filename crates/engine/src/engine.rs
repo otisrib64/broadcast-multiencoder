@@ -49,6 +49,8 @@ pub struct Engine {
     on_air: Mutex<OnAir>,
     sync_alarm: Mutex<SyncAlarm>,
     delays: Mutex<DelayConfig>,
+    /// Input tracks that the log last named as missing.
+    missing_tracks: Mutex<Vec<usize>>,
     output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
@@ -165,7 +167,7 @@ impl Engine {
             .spawn(move || fanout.run(receiver))?;
 
         program.play()?;
-        let monitor = Arc::new(IngestMonitor::new(clock.clone()));
+        let monitor = Arc::new(IngestMonitor::new(clock.clone(), &cfg.input.audio_map));
         let ingest_thread = Ingest::new(
             cfg,
             input,
@@ -184,6 +186,7 @@ impl Engine {
             delays: Mutex::new(cfg.delays),
             output_meter,
             audio_mapping: Mutex::new(audio_mapping),
+            missing_tracks: Mutex::default(),
             mapping_store,
             fanout: Mutex::new(sender),
             ingest: monitor,
@@ -210,6 +213,7 @@ impl Engine {
         }
         Ok(())
     }
+            self.update_sound_alarm();
 
     fn update_contingency(&self) {
         let mut previous = lock(&self.on_air);
@@ -253,6 +257,27 @@ impl Engine {
         let last = u64::try_from(
             self.progress
                 .iter()
+    fn update_sound_alarm(&self) {
+        let Some(missing) = self.ingest.tracks_without_sound() else {
+            return;
+        };
+        let mut known = lock(&self.missing_tracks);
+        if *known == missing {
+            return;
+        }
+        let severity = if missing.is_empty() {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        log_event(
+            severity,
+            "input_sound",
+            json!({ "missing_tracks": missing }),
+        );
+        *known = missing;
+    }
+
                 .filter(|(key, _)| matches!(key, StreamKey::Video(_)))
                 .map(|(_, at)| at.load(Ordering::Relaxed))
                 .min()?,
