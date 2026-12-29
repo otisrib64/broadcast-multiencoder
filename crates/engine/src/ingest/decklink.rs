@@ -21,6 +21,7 @@ pub(super) const STOPPED_CAPTURE_MS: i64 = 3_000;
 /// One input as the driver lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ListedInput {
+    number: u32,
     model: String,
     persistent_id: i64,
     max_channels: u32,
@@ -33,7 +34,12 @@ impl Ingest {
         log_event(
             Level::Info,
             "sdi_input_opening",
-            json!({ "model": chosen.model, "persistent_id": chosen.persistent_id }),
+            json!({
+                "model": chosen.model,
+                "device_number": chosen.number,
+                "persistent_id": chosen.persistent_id,
+                "channels": chosen.channels(),
+            }),
         );
         let pipeline = gst::Pipeline::with_name("decklink");
         self.clock.attach(&pipeline);
@@ -99,57 +105,106 @@ impl Ingest {
 fn listed_inputs() -> Result<Vec<ListedInput>> {
     let provider = gst::DeviceProviderFactory::by_name("decklinkdeviceprovider")
         .context("the GStreamer DeckLink plugin is missing")?;
-    let mut found: Vec<gst::Structure> = provider
+    let mut inputs = provider
         .devices()
         .into_iter()
         .filter(|device| device.has_classes("Video/Source"))
-        .filter_map(|device| device.properties())
-        .collect();
-    // The plugin sorts its list by ID, but the connectors follow the order of the driver.
-    found.sort_by_key(|input| input.get::<u32>("device-number").unwrap_or(u32::MAX));
-    Ok(found
-        .iter()
-        .map(|found| ListedInput {
-            model: found.get("model-name").unwrap_or_default(),
-            // Left out when the driver gives none; the plugin then looks for 0.
-            persistent_id: found.get("persistent-id").unwrap_or(0),
-            max_channels: found.get("max-channels").unwrap_or(2),
+        .map(|device| {
+            let props = device.properties().context("missing DeckLink properties")?;
+            Ok(ListedInput {
+                number: props.get("device-number")?,
+                model: props.get("model-name").unwrap_or_default(),
+                // GStreamer omits the property for ID zero.
+                persistent_id: props.get_optional("persistent-id")?.unwrap_or(0),
+                max_channels: props.get("max-channels")?,
+            })
         })
-        .collect())
+        .collect::<Result<Vec<_>>>()?;
+    inputs.sort_by_key(|input| input.number);
+    Ok(inputs)
 }
 
-/// Finds the input by what the driver lists: the plugin's own numbers follow another order.
+impl ListedInput {
+    fn channels(&self) -> u32 {
+        match self.max_channels {
+            16.. => 16,
+            8.. => 8,
+            _ => 2,
+        }
+    }
+}
+
 fn choose_input(listed: &[ListedInput], device: DecklinkDevice) -> Result<&ListedInput> {
     if listed.is_empty() {
         bail!("no DeckLink found: check the card and Blackmagic's driver, then restart the engine");
     }
+    let chosen = resolve_device(listed, device)?;
+    let id = chosen.persistent_id;
+    let number = chosen.number;
+    let matching_ids = listed.iter().filter(|input| input.persistent_id == id);
+    if id < 0 || matching_ids.count() != 1 {
+        bail!("invalid or ambiguous DeckLink persistent ID {id} for device {number}");
+    }
+    if listed.iter().filter(|input| input.number == number).count() != 1 {
+        bail!("duplicate DeckLink device number {number}");
+    }
+    if chosen.max_channels < 2 {
+        bail!(
+            "DeckLink device {} reports fewer than two audio channels",
+            chosen.number
+        );
+    }
+    Ok(chosen)
+}
+
+fn resolve_device(listed: &[ListedInput], device: DecklinkDevice) -> Result<&ListedInput> {
     let models = || {
-        let names: Vec<&str> = listed.iter().map(|input| input.model.as_str()).collect();
-        names.join(", ")
+        listed
+            .iter()
+            .map(|input| format!("{}: {}", input.number, input.model))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     match device {
-        DecklinkDevice::Number(number) => listed.get(usize::from(number)).with_context(|| {
-            format!(
-                "no DeckLink device {number}; the driver lists, from 0: {}",
-                models()
-            )
-        }),
+        DecklinkDevice::Number {
+            number,
+            profile_card,
+        } => {
+            let input = listed
+                .iter()
+                .find(|input| input.number == u32::from(number))
+                .with_context(|| {
+                    format!(
+                        "no DeckLink device {number}; available inputs: {}",
+                        models()
+                    )
+                })?;
+            if let Some(card) = profile_card {
+                if !input.model.starts_with(card.model_family()) {
+                    bail!(
+                        "refusing to apply {} profile to device {number} ({})",
+                        card.model_family(),
+                        input.model
+                    );
+                }
+            }
+            Ok(input)
+        }
         DecklinkDevice::Connector { card, connector } => {
-            let of_card: Vec<&ListedInput> = listed
+            let of_card: Vec<_> = listed
                 .iter()
                 .filter(|input| input.model.starts_with(card.model_family()))
                 .collect();
-            let index = card.device_number(connector).map(usize::from);
             if of_card.len() != card.input_count() {
                 bail!(
-                    "expected one {} with {} inputs; the driver lists, from 0: {}. Use device_number",
+                    "expected one {} with {} inputs; available inputs: {}. Use device_number",
                     card.model_family(),
                     card.input_count(),
                     models()
                 );
             }
-            index
-                .and_then(|index| of_card.get(index).copied())
+            card.device_number(connector)
+                .and_then(|index| of_card.get(usize::from(index)).copied())
                 .with_context(|| format!("{} has no SDI {connector}", card.model_family()))
         }
     }
@@ -182,7 +237,7 @@ fn decklink_sources(
     deinterlace: bool,
 ) -> Result<(gst::Bin, gst::Bin)> {
     let id = input.persistent_id;
-    let channels = if input.max_channels >= 16 { 16 } else { 8 };
+    let channels = input.channels();
     let profile = match mode {
         None => "default",
         Some(IndependentInputs::TwoSubDevicesHalf) => "two-sub-devices-half",
@@ -216,13 +271,64 @@ mod tests {
     fn listed(models: &[&str]) -> Vec<ListedInput> {
         models
             .iter()
-            .zip(100..)
-            .map(|(model, persistent_id)| ListedInput {
+            .zip(0..)
+            .map(|(model, number)| ListedInput {
+                number,
                 model: (*model).into(),
-                persistent_id,
+                persistent_id: 100 + i64::from(number),
                 max_channels: 16,
             })
             .collect()
+    }
+
+    fn numbered(number: u16) -> DecklinkDevice {
+        DecklinkDevice::Number {
+            number,
+            profile_card: None,
+        }
+    }
+
+    #[test]
+    fn preserves_gaps_and_zero_id_in_driver_numbering() {
+        let mut inputs = listed(&["DeckLink Duo 2"; 3]);
+        inputs.remove(1);
+        inputs[1].persistent_id = 0;
+        assert!(choose_input(&inputs, numbered(1)).is_err());
+        assert_eq!(choose_input(&inputs, numbered(2)).unwrap().persistent_id, 0);
+    }
+
+    #[test]
+    fn refuses_ambiguous_or_invalid_identifiers() {
+        for (number, id) in [(1, 100), (1, -1), (0, 101)] {
+            let mut inputs = listed(&["DeckLink Duo 2"; 2]);
+            inputs[1].number = u32::from(number);
+            inputs[1].persistent_id = id;
+            assert!(choose_input(&inputs, numbered(number)).is_err());
+        }
+    }
+
+    #[test]
+    fn checks_the_model_before_applying_a_profile_by_number() {
+        let inputs = listed(&["DeckLink Duo 2"]);
+        for (card, ok) in [(DecklinkCard::Duo2, true), (DecklinkCard::EightKPro, false)] {
+            let device = DecklinkDevice::Number {
+                number: 0,
+                profile_card: Some(card),
+            };
+            assert_eq!(choose_input(&inputs, device).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn limits_capture_to_supported_channel_counts() {
+        let mut inputs = listed(&["DeckLink Duo 2"]);
+        for (max, expected) in [(0, None), (2, Some(2)), (8, Some(8)), (32, Some(16))] {
+            inputs[0].max_channels = max;
+            let actual = choose_input(&inputs, numbered(0))
+                .ok()
+                .map(ListedInput::channels);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
@@ -259,8 +365,8 @@ mod tests {
         let cases = [
             (&duo[..], sdi(2), Some(102)),
             (&mixed, sdi(2), Some(103)),
-            (&mixed, DecklinkDevice::Number(0), Some(100)),
-            (&mixed, DecklinkDevice::Number(5), None),
+            (&mixed, numbered(0), Some(100)),
+            (&mixed, numbered(5), None),
             (&duo[..2], sdi(1), None),
             (&[], sdi(1), None),
         ];

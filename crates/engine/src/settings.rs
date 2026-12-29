@@ -133,8 +133,11 @@ pub enum InputSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecklinkDevice {
-    /// Place in the driver's list, from 0.
-    Number(u16),
+    /// Driver number, including gaps left by output-only devices.
+    Number {
+        number: u16,
+        profile_card: Option<DecklinkCard>,
+    },
     Connector {
         card: DecklinkCard,
         connector: u8,
@@ -150,8 +153,12 @@ pub struct DecklinkInput {
 
 pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSource, CoreError> {
     if cfg.input.input_type == InputType::Decklink {
+        let profile_card = cfg.input.card.filter(|_| cfg.input.apply_card_profile);
         let device = match (cfg.input.device_number, cfg.input.card, cfg.input.connector) {
-            (Some(number), _, _) => DecklinkDevice::Number(number),
+            (Some(number), _, _) => DecklinkDevice::Number {
+                number,
+                profile_card,
+            },
             (None, Some(card), Some(connector)) => DecklinkDevice::Connector { card, connector },
             _ => {
                 return Err(CoreError::invalid_field(
@@ -160,11 +167,7 @@ pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSou
                 ))
             }
         };
-        let mode = cfg
-            .input
-            .card
-            .filter(|_| cfg.input.apply_card_profile)
-            .and_then(DecklinkCard::independent_inputs);
+        let mode = profile_card.and_then(DecklinkCard::independent_inputs);
         return Ok(InputSource::Decklink(DecklinkInput { device, mode }));
     }
     let input = &cfg.input;

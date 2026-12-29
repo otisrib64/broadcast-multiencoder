@@ -43,7 +43,13 @@ One program uses one connector. The [embedded audio](audio-matrix.md#embedded-sd
 
 `connector` finds the card by its model name, so other Blackmagic models may be in the same machine. With two cards of the same model, or if the driver uses a name we did not expect, use `device_number` instead: `gst-device-monitor-1.0 Video/Source`, from the GStreamer tools, shows it as `device-number`. `card` stays useful there: it still checks the picture format.
 
-`bme-engine plan` shows the place of the connector in the card as `decklink_device`. When the input opens, the log line `sdi_input_opening` shows the model and permanent ID that were chosen.
+`bme-engine plan` shows the place of the connector in the card as `decklink_device`. The log line `sdi_input_opening` shows the model, driver number, persistent ID and audio channel count chosen for each attempt. Confirm the picture and sound before going live.
+
+### Checking the selected source
+
+The driver can list an output-only device between two inputs. If the inputs have numbers 0 and 2, asking for 1 must leave the program on contingency. Use 2 for the second input. Check existing configurations against `gst-device-monitor-1.0` before upgrading, since older builds counted only inputs.
+
+The engine selects the connector in driver order, then opens both sources by the same persistent ID. A unique ID of zero is valid. Negative or duplicate IDs on the selected input stop the attempt. Check the driver and card mode before retrying. A different device number cannot disambiguate a shared persistent ID.
 
 ## Card mode
 
@@ -56,7 +62,7 @@ Duo 2, Quad 2 and 8K Pro can join connectors, for example one for input and one 
 
 Set it once in Blackmagic Desktop Video Setup. The card remembers it after a restart.
 
-`apply_card_profile: true` makes the engine set it instead. It is off by default because **changing the mode stops whatever is running on the connectors that change together**, including another program or another application. The engine asks for the mode every time it opens the input, also after an error. Asking for a mode that is already active should change nothing, but that has not been tested.
+`apply_card_profile: true` makes the engine set it instead. It is off by default because **changing the mode stops whatever is running on the connectors that change together**, including another program or another application. With `device_number`, the engine checks the reported model family against `card` before requesting a profile. If the name is unexpected, set the mode manually and leave `apply_card_profile` off. The engine asks for the mode every time it opens the input, also after an error. Asking for a mode that is already active should change nothing, but that has not been tested.
 
 ## When something goes wrong
 
@@ -66,10 +72,10 @@ The program goes to its [contingency](contingency.md) in every case below.
 |---|---|
 | No signal, or the cable comes out | Reports `lost` and waits. The picture returns with its sound when the signal does |
 | Another format arrives, or HDR | Keeps it off air. The health is `degraded` and says what arrived |
-| The card stops delivering without an error, for example after someone changes its mode | Reopens the input after 3 s, then every few seconds |
+| The card stops delivering pictures, even while sending warnings | Reports `lost` after 500 ms without pictures, including after a format mismatch. Ends the session after 3 s and retries 2 s later |
 | Another program is using the input | Says so in the log and keeps trying |
 | Card or driver missing when the engine starts | Says so in the log. **Restart the engine after fixing it**: GStreamer looks for cards only once |
-| The card has only 8 audio channels | Opens 8. Channels 9 to 16 of the map stay silent |
+| The card reports 2 or 8 audio channels | Opens that many. Mapped channels above the limit stay silent |
 
 ## Simulated card
 

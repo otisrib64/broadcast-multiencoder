@@ -214,6 +214,17 @@ def dead_capture(rig: SdiRig, report: e2e.Report) -> None:
     e2e.finish(report, rig)
 
 
+def stopped_after_mismatch(rig: SdiRig, report: e2e.Report) -> None:
+    """An old format warning must not hide a stalled capture."""
+    on_air(rig)
+    rig.wait_for(lambda: "1080" in rig.health(), 5, "unexpected signal format")
+    rig.plug("1080p5994 dead")
+    rig.wait_for(lambda: "lost" in rig.health().lower(), 2, "capture lost before reopening")
+    rig.plug("720p5994 ok")
+    rig.wait_live(15)
+    e2e.finish(report, rig)
+
+
 def neighbour_changes_mode(rig: SdiRig, report: e2e.Report) -> None:
     """Someone joins the connectors and separates them again. The SDK says this stops both streams."""
     on_air(rig)
@@ -278,6 +289,16 @@ def refused_input(rig: SdiRig, report: e2e.Report, reason: str) -> None:
     e2e.finish(report, rig)
 
 
+def stereo_card(rig: SdiRig, report: e2e.Report) -> None:
+    """Capture stereo while the program retains its eight-channel output layout."""
+    rig.card_env["FAKE_DECKLINK_CHANNELS"] = "2"
+    on_air(rig)
+    rig.wait_live()
+    opened = rig.events("sdi_input_opening")
+    report.check("opens only two channels", bool(opened) and opened[-1]["channels"] == 2, opened)
+    e2e.finish(report, rig)
+
+
 def busy_input(rig: SdiRig, report: e2e.Report) -> None:
     """Another program holds the connector, and lets it go later."""
     other = SdiRig(f"{rig.dir.name}_other", rig.in_port + 5)
@@ -325,6 +346,7 @@ SCENARIOS: Final[dict[str, Scenario]] = {
     "reversed_ids": (baseline, {"connector": 2, "ids": "reversed"}),
     "interlaced": (baseline, {"video": "1080i5994"}),
     "ten_bit": (baseline, {"cable": "720p5994 ok 10bit"}),
+    "stereo_card": (stereo_card, {"embedded": 8}),
     "eight_channel_card": (baseline, {"embedded": 8}),
     "reversed_audio": (lambda rig, report: baseline(rig, report, REVERSED), {"reversed_audio": True}),
     "fast_signal_clock": (lambda rig, report: baseline(rig, report, seconds=25), {"ppm": 100}),
@@ -332,6 +354,7 @@ SCENARIOS: Final[dict[str, Scenario]] = {
     "short_gaps": (short_gaps, {}),
     "signal_loss": (signal_loss, {}),
     "late_signal": (late_signal, {"cable": "720p5994 none"}),
+    "stopped_after_mismatch": (stopped_after_mismatch, {"cable": "1080p5994 ok"}),
     "dead_capture": (dead_capture, {}),
     "neighbour_changes_mode": (neighbour_changes_mode, {}),
     "applies_mode": (applies_mode, {"connector": 2, "fields": "card: duo_2, connector: 2, apply_card_profile: true"}),
@@ -339,6 +362,8 @@ SCENARIOS: Final[dict[str, Scenario]] = {
     "mute_input": (mute_input, {}),
     "busy_input": (busy_input, {}),
     "no_driver": (lambda rig, report: refused_input(rig, report, "driver"), {"has_driver": False}),
+    "wrong_profile": (lambda rig, report: refused_input(rig, report, "refusing to apply"),
+                      {"fields": "card: 8k_pro, device_number: 0, apply_card_profile: true"}),
     "missing_device": (lambda rig, report: refused_input(rig, report, "device 6"), {"fields": "device_number: 6"}),
     "many_reopenings": (many_reopenings, {}),
 }

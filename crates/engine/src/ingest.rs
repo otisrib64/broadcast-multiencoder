@@ -92,14 +92,20 @@ impl IngestMonitor {
     }
 
     pub fn health(&self) -> IngestHealth {
-        if let Some(reason) = lock(&self.format_error).clone() {
-            return IngestHealth::Degraded { reason };
+        self.health_at(self.clock.now_ms())
+    }
+
+    fn health_at(&self, now: u64) -> IngestHealth {
+        // A format mismatch is meaningful only while the card still sends pictures.
+        let last_bytes = self.last_bytes_ms.load(Ordering::Relaxed);
+        if u64::try_from(last_bytes).is_ok_and(|at| now.saturating_sub(at) < LOST_AFTER_MS) {
+            if let Some(reason) = lock(&self.format_error).clone() {
+                return IngestHealth::Degraded { reason };
+            }
         }
-        let now = self.clock.now_ms();
-        let age = self
-            .last_frame_ms()
-            .map_or(now, |at| now.saturating_sub(at));
-        if age >= LOST_AFTER_MS || self.last_frame_ms().is_none() {
+        let last_frame = self.last_frame_ms();
+        let age = last_frame.map_or(now, |at| now.saturating_sub(at));
+        if age >= LOST_AFTER_MS || last_frame.is_none() {
             return IngestHealth::Lost { since_ms: age };
         }
         match lock(&self.degraded).clone() {
@@ -240,6 +246,7 @@ impl Ingest {
         self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.client_since_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.set_degraded(None);
+        *lock(&self.monitor.format_error) = None;
         let pipeline = match &self.endpoint {
             InputSource::Srt(peer) => self.build_session(peer)?,
             InputSource::Decklink(input) => self.build_decklink(*input)?,
@@ -274,7 +281,7 @@ impl Ingest {
                             "sdi_capture_warning",
                             json!({ "warning": text }),
                         );
-                        continue;
+                        // Warnings can arrive continuously even when capture has stopped.
                     }
                     gst::MessageView::Error(err)
                         if is_sdi
@@ -837,6 +844,19 @@ fn on_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_loss_when_mismatched_pictures_stop_arriving() {
+        gst::init().unwrap();
+        let monitor = IngestMonitor::new(ProgramClock::start());
+        monitor.last_bytes_ms.store(100, Ordering::Relaxed);
+        *lock(&monitor.format_error) = Some("wrong format".into());
+        assert!(matches!(
+            monitor.health_at(599),
+            IngestHealth::Degraded { .. }
+        ));
+        assert!(matches!(monitor.health_at(600), IngestHealth::Lost { .. }));
+    }
 
     #[test]
     fn restarts_audio_on_layout_changes_and_rejects_partial_frames() {
