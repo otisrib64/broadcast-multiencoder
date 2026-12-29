@@ -279,11 +279,21 @@ pub struct ProgramPipeline {
     mixers: Mixers,
     clipped_samples: Arc<AtomicU64>,
     peaks: Arc<Mutex<Vec<f32>>>,
-    last_keyframe_request_ms: AtomicU64,
+    /// Per video profile.
+    last_keyframe_request_ms: Vec<AtomicU64>,
     clock: ProgramClock,
 }
 
 const MIN_KEYFRAME_REQUEST_INTERVAL_MS: u64 = 500;
+
+/// Whether this encoder may be asked again. Destinations ask from their own threads.
+fn claim_keyframe(last_ms: &AtomicU64, now_ms: u64) -> bool {
+    let claim =
+        |last| (now_ms.saturating_sub(last) >= MIN_KEYFRAME_REQUEST_INTERVAL_MS).then_some(now_ms);
+    last_ms
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, claim)
+        .is_ok()
+}
 
 fn canvas_caps(cfg: &ProgramConfig, format: &str) -> gst::Caps {
     let resolution = cfg.input.video.format.resolution;
@@ -479,7 +489,7 @@ impl ProgramPipeline {
             mixers,
             clipped_samples,
             peaks,
-            last_keyframe_request_ms: AtomicU64::new(0),
+            last_keyframe_request_ms: profiles.iter().map(|_| AtomicU64::new(0)).collect(),
             clock,
         })
     }
@@ -509,15 +519,15 @@ impl ProgramPipeline {
         lock(&self.air_switch).request(on_air);
     }
 
-    /// Asks every encoder for an IDR. Rate limited: simultaneous reconnects must not break CBR.
-    pub fn request_keyframe(&self) {
+    /// Asks one encoder, or all of them, for an IDR. Rate limited: simultaneous reconnects must not
+    /// break CBR. One destination that keeps reconnecting must not cost the others quality either.
+    pub fn request_keyframe(&self, profile: Option<usize>) {
         let now = self.clock.now_ms();
-        let last = self.last_keyframe_request_ms.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < MIN_KEYFRAME_REQUEST_INTERVAL_MS {
-            return;
-        }
-        self.last_keyframe_request_ms.store(now, Ordering::Relaxed);
-        for sink in &self.video_sinks {
+        let encoders = self.video_sinks.iter().zip(&self.last_keyframe_request_ms);
+        for (index, (sink, last)) in encoders.enumerate() {
+            if profile.is_some_and(|wanted| wanted != index) || !claim_keyframe(last, now) {
+                continue;
+            }
             let event = gst_video::UpstreamForceKeyUnitEvent::builder()
                 .all_headers(true)
                 .build();
@@ -910,6 +920,20 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
 mod tests {
     use super::*;
     use bme_core::config::{FreezeConfig, FREEZE_HISTORY};
+
+    #[test]
+    fn asks_each_encoder_for_a_keyframe_at_its_own_pace() {
+        let encoders = [AtomicU64::new(0), AtomicU64::new(0)];
+        let asks = [
+            (0, 1_000, true),
+            (0, 1_400, false),
+            (1, 1_400, true),
+            (0, 1_500, true),
+        ];
+        for (encoder, now_ms, is_granted) in asks {
+            assert_eq!(claim_keyframe(&encoders[encoder], now_ms), is_granted);
+        }
+    }
 
     #[test]
     fn enqueues_missing_audio_with_a_full_block_duration() {

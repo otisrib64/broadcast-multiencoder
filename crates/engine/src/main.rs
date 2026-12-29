@@ -157,13 +157,20 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
         }
     });
     limit_release_time(&outcome);
-    engine.stop(SHUTDOWN_GRACE);
+    let is_complete = engine.stop(SHUTDOWN_GRACE);
     runtime.shutdown_timeout(Duration::from_secs(1));
     log_event(
         Level::Info,
         "engine_stopped",
-        json!({ "program": cfg.program.id }),
+        json!({ "program": cfg.program.id, "is_complete": is_complete }),
     );
+    if !is_complete {
+        if let Err(err) = &outcome {
+            let error = redact_secrets(&format!("{err:#}"));
+            log_event(Level::Error, "bme_engine", json!({ "error": error }));
+        }
+        exit_without_destructors();
+    }
     outcome
 }
 
@@ -186,11 +193,15 @@ fn limit_release_time(outcome: &Result<()>) {
             "release_stuck",
             json!({ "error": error, "limit_ms": limit.as_millis() as u64 }),
         );
-        flush_logs();
-        // SAFETY: ends the process at once. A normal exit would run the destructors of the very
-        // libraries that are stuck.
-        unsafe { libc::_exit(1) }
+        exit_without_destructors();
     });
+}
+
+fn exit_without_destructors() -> ! {
+    flush_logs();
+    // SAFETY: ends the process at once. A normal exit would run the destructors of the very
+    // libraries that are stuck.
+    unsafe { libc::_exit(1) }
 }
 
 fn dispatch(args: &[String]) -> Result<()> {

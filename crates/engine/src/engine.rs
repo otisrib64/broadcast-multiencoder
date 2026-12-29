@@ -135,7 +135,10 @@ impl Engine {
 
         let destinations = specs
             .into_iter()
-            .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
+            .map(|spec| {
+                let requester = keyframe_requester(&program, Some(spec.video));
+                destination::spawn(spec, requester)
+            })
             .collect::<Result<Vec<_>>>()?;
         let output_meter = Arc::new(OutputMeter::new(cfg.output_buffer));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -154,7 +157,7 @@ impl Engine {
                 .iter()
                 .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
                 .collect(),
-            request_keyframe: keyframe_requester(&program),
+            request_keyframe: keyframe_requester(&program, None),
             progress: progress.clone(),
         };
         let fanout_thread = thread::Builder::new()
@@ -383,8 +386,9 @@ impl Engine {
         }
     }
 
-    /// Ends every destination cleanly, then releases the pipelines.
-    pub fn stop(&self, grace: Duration) {
+    /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
+    /// ended: with one left behind, a normal exit would race the destructors of its libraries.
+    pub fn stop(&self, grace: Duration) -> bool {
         self.shutdown.store(true, Ordering::Relaxed);
         for destination in &self.destinations {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
@@ -398,11 +402,11 @@ impl Engine {
                 && saver.as_ref().is_none_or(|thread| thread.is_finished())
         };
         let deadline = std::time::Instant::now() + grace;
-        // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
         while !has_finished() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if !has_finished() {
+        let is_complete = has_finished();
+        if !is_complete {
             let grace_ms = grace.as_millis() as u64;
             log_event(
                 Level::Warn,
@@ -416,6 +420,7 @@ impl Engine {
             }
         }
         self.program.stop();
+        is_complete
     }
 
     fn has_finished(&self) -> bool {
@@ -423,11 +428,19 @@ impl Engine {
     }
 }
 
-fn keyframe_requester(program: &Arc<ProgramPipeline>) -> Box<dyn Fn() + Send> {
+/// `None` asks the encoders of every video stream.
+fn keyframe_requester(
+    program: &Arc<ProgramPipeline>,
+    video: Option<StreamKey>,
+) -> Box<dyn Fn() + Send> {
     let program = Arc::downgrade(program);
+    let profile = video.and_then(|stream| match stream {
+        StreamKey::Video(index) => Some(index),
+        StreamKey::Audio(_) => None,
+    });
     Box::new(move || {
         if let Some(program) = program.upgrade() {
-            program.request_keyframe();
+            program.request_keyframe(profile);
         }
     })
 }
