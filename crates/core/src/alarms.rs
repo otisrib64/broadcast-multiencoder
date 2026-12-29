@@ -95,7 +95,8 @@ pub enum AlarmChange {
 
 struct Tracked {
     alarm: Alarm,
-    is_raised: bool,
+    /// The worst that was announced; `None` before the alarm is raised.
+    announced: Option<Severity>,
     last_seen_ms: u64,
 }
 
@@ -121,7 +122,7 @@ impl AlarmBook {
                 }
                 None => self.tracked.push(Tracked {
                     alarm: condition,
-                    is_raised: false,
+                    announced: None,
                     last_seen_ms: now_ms,
                 }),
             }
@@ -130,13 +131,18 @@ impl AlarmBook {
         self.tracked.retain_mut(|tracked| {
             let alarm = &tracked.alarm;
             let is_present = tracked.last_seen_ms == now_ms;
-            if !tracked.is_raised {
+            if tracked.announced.is_none() {
                 let held_ms = now_ms.saturating_sub(alarm.since_ms);
                 if is_present && held_ms >= alarm.code.raise_after_ms() {
-                    tracked.is_raised = true;
+                    tracked.announced = Some(alarm.severity);
                     changes.push(AlarmChange::Raised(alarm.clone()));
                 }
                 return is_present;
+            }
+            // Announced again when it gets worse, but not each time it goes back and forth.
+            if tracked.announced < Some(alarm.severity) {
+                tracked.announced = Some(alarm.severity);
+                changes.push(AlarmChange::Raised(alarm.clone()));
             }
             if now_ms.saturating_sub(tracked.last_seen_ms) < CLEAR_AFTER_MS {
                 return true;
@@ -151,7 +157,7 @@ impl AlarmBook {
     }
 
     pub fn active(&self) -> Vec<Alarm> {
-        let raised = self.tracked.iter().filter(|t| t.is_raised);
+        let raised = self.tracked.iter().filter(|t| t.announced.is_some());
         raised.map(|t| t.alarm.clone()).collect()
     }
 }
@@ -183,7 +189,8 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
         (status.liveness.contingency_slate_active, "slate"),
         (status.liveness.contingency_freeze_active, "frozen picture"),
     ];
-    if let Some((_, picture)) = shown.iter().find(|(is_active, _)| *is_active) {
+    let shown = shown.iter().find(|(is_active, _)| *is_active);
+    if let Some((_, picture)) = shown {
         let mode = status.contingency_mode;
         // The operator who asked for the slate knows about it.
         let severity = if mode == ContingencyMode::ForceSlate {
@@ -197,7 +204,8 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
             format!("the outputs show the {picture} (contingency mode {mode:?})"),
         ));
     }
-    if status.input_sync.level != SyncLevel::Steady {
+    // Measured only while the input is on air; before that, the level is an old one.
+    if shown.is_none() && status.input_sync.level != SyncLevel::Steady {
         let is_alert = status.input_sync.level == SyncLevel::Alert;
         found.push(program(
             AlarmCode::InputSync,
@@ -226,6 +234,12 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
         }
     }
     found.extend(status.destinations.iter().filter_map(|destination| {
+        // A listener that waits for its first receiver has not lost anybody.
+        let severity = if destination.failures_total == 0 {
+            Severity::Warning
+        } else {
+            Severity::Critical
+        };
         let reason = match &destination.state {
             DestinationState::Connecting => "not connected yet".to_string(),
             DestinationState::Reconnecting {
@@ -238,7 +252,7 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
         };
         Some(Alarm {
             code: AlarmCode::DestinationDown,
-            severity: Severity::Critical,
+            severity,
             destination: Some(destination.id.clone()),
             reason,
             since_ms: now_ms,
@@ -279,6 +293,29 @@ mod tests {
         let duration_ms = 5_000;
         assert_eq!(cleared, [AlarmChange::Cleared { alarm, duration_ms }]);
         assert!(book.active().is_empty());
+    }
+
+    #[test]
+    fn announces_an_alarm_again_only_when_it_gets_worse() {
+        let mut book = AlarmBook::default();
+        let not_live = |severity, now_ms| Alarm {
+            code: AlarmCode::NotLive,
+            severity,
+            destination: None,
+            reason: "slate".into(),
+            since_ms: now_ms,
+        };
+        let severities = [
+            (Severity::Warning, 1),
+            (Severity::Critical, 1),
+            (Severity::Warning, 0),
+            (Severity::Critical, 0),
+        ];
+        for (now, (severity, announced)) in severities.into_iter().enumerate() {
+            let changes = book.update(now as u64, vec![not_live(severity, now as u64)]);
+            assert_eq!(changes.len(), announced, "at {now}");
+        }
+        assert_eq!(book.active(), [not_live(Severity::Critical, 0)]);
     }
 
     #[test]
