@@ -186,7 +186,7 @@ Everything that the engines log is also an event: alarms that begin and end, cha
 
 Others exist and may be added: ignore the ones you do not know.
 
-**History.** `GET /events/history?after=0&limit=200` gives a page, oldest first. For the next one, send back its `next_after` as `after`, and its `run_id`. The last 2,000 events are kept in memory; `missed` says how many are gone. They outlive a crash of the engine, but not of this service. When it returns it reads again what the running engines still have.
+**History.** `GET /events/history?after=0&limit=200` gives a page, oldest first. For the next one, send back its `next_after` as `after`, and its `run_id`. The last 2,000 events are kept in memory, up to 16 MB; `missed` says how many are gone. They outlive a crash of the engine, but not of this service. When it returns it reads again what the running engines still have.
 
 **Live.** `GET /events/stream` sends the same events as they happen, as server-sent events:
 
@@ -200,7 +200,7 @@ After a disconnection, send the last `id` in the header `Last-Event-ID` and noth
 
 ## Live state
 
-`GET /api/v1/events` is a WebSocket with the complete state, at the connection and after changes, at most twice per second. It may skip short states: use the events for those. Together with the event stream it allows 64 readers and then answers 429. Browsers cannot send the token to a WebSocket, so they need a server in between. Never put the token in an address.
+`GET /api/v1/events` is a WebSocket with the complete state, at the connection and after changes, at most twice per second. It may skip short states: use the events for those. It allows 64 readers, as the event stream does, and then answers 429. Browsers cannot send the token to a WebSocket, so they need a server in between. Never put the token in an address.
 
 ## Bitfocus Companion
 
