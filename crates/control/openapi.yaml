@@ -93,7 +93,7 @@ paths:
         - $ref: "#/components/parameters/RunIdQuery"
         - name: limit
           in: query
-          schema: { type: integer, default: 200, maximum: 2000 }
+          schema: { type: integer, default: 200, minimum: 1, maximum: 2000 }
       responses:
         "200":
           description: A page of events
@@ -113,7 +113,9 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: Never ends. The data of each message is an Event
+          description: |
+            Never ends. The data of each message is an Event. A message of type `missed`, with
+            `{events: N}`, comes first when N events after the one you had are no longer kept.
           content: { text/event-stream: { schema: { $ref: "#/components/schemas/Event" } } }
         "429": { description: 64 readers are already connected }
   /api/v1/programs/{id}:
@@ -231,6 +233,7 @@ paths:
           application/json:
             schema:
               type: object
+              required: [enabled]
               properties:
                 enabled: { type: boolean }
                 ms: { type: integer, minimum: 20, maximum: 2000 }
@@ -267,7 +270,7 @@ paths:
       summary: The audio mapping on air
       responses:
         "200":
-          description: Ready to edit and send back
+          description: Edit `destinations` and send only that back
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AudioMapping" }
@@ -279,7 +282,13 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/AudioMapping" }
+            schema:
+              type: object
+              required: [destinations]
+              additionalProperties: false
+              properties:
+                ramp_ms: { type: integer, minimum: 0, maximum: 5000, default: 20 }
+                destinations: { $ref: "#/components/schemas/AudioDestinations" }
       responses:
         "200": { $ref: "#/components/responses/Program" }
         default: { $ref: "#/components/responses/Error" }
@@ -469,25 +478,25 @@ components:
         next_after: { type: integer }
     AudioMapping:
       type: object
-      required: [destinations]
+      required: [storage, destinations]
       properties:
         storage: { $ref: "#/components/schemas/Storage" }
-        ramp_ms: { type: integer, minimum: 0, maximum: 5000, default: 20 }
-        destinations:
-          type: array
-          items:
-            type: object
-            required: [id, tracks]
-            properties:
-              id: { type: string }
-              tracks:
-                type: array
-                items:
-                  type: object
-                  required: [L, R]
-                  properties:
-                    L: { $ref: "#/components/schemas/Mix" }
-                    R: { $ref: "#/components/schemas/Mix" }
+        destinations: { $ref: "#/components/schemas/AudioDestinations" }
+    AudioDestinations:
+      type: array
+      items:
+        type: object
+        required: [id, tracks]
+        properties:
+          id: { type: string }
+          tracks:
+            type: array
+            items:
+              type: object
+              required: [L, R]
+              properties:
+                L: { $ref: "#/components/schemas/Mix" }
+                R: { $ref: "#/components/schemas/Mix" }
     Mix:
       type: array
       items:

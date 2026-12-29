@@ -13,11 +13,14 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
+use crate::client::EVENT_PAGE;
 use crate::{
     DestinationSummary, EngineClient, EngineError, EngineLink, ProgramAlarm, ProgramSummary,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Together, everything that an engine keeps.
+const MAX_PAGES_PER_POLL: usize = 20;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ControlError {
@@ -246,8 +249,18 @@ impl ControlStore {
 
     /// Copies the new events of one engine into our own history, which outlives the engine.
     async fn collect_events(&self, id: &str, cursor: &mut EventCursor) {
+        // A cascade of failures fills several pages between two polls.
+        for _ in 0..MAX_PAGES_PER_POLL {
+            if !self.collect_page(id, cursor).await {
+                return;
+            }
+        }
+    }
+
+    /// Returns whether there may be more.
+    async fn collect_page(&self, id: &str, cursor: &mut EventCursor) -> bool {
         let Some(engine) = self.engines.get(id) else {
-            return;
+            return false;
         };
         let page = match engine.client.events(cursor.run_id, cursor.after).await {
             Ok(page) => page,
@@ -261,7 +274,7 @@ impl ControlStore {
                     );
                 }
                 cursor.is_failing = true;
-                return;
+                return false;
             }
         };
         if page.missed > 0 {
@@ -271,6 +284,7 @@ impl ControlStore {
                 json!({ "program": id, "events": page.missed }),
             );
         }
+        let is_full = page.events.len() == EVENT_PAGE;
         for event in page.events {
             history().record(Event {
                 program: Some(id.to_string()),
@@ -282,6 +296,7 @@ impl ControlStore {
             after: page.next_after,
             is_failing: false,
         };
+        is_full
     }
 
     fn is_online(&self, id: &str) -> bool {

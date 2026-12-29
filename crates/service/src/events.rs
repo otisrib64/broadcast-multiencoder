@@ -57,7 +57,7 @@ pub struct EventQuery {
 
 impl EventQuery {
     pub fn read(&self, history: &EventHistory) -> EventPage {
-        let limit = self.limit.unwrap_or(DEFAULT_PAGE).min(CAPACITY);
+        let limit = self.limit.unwrap_or(DEFAULT_PAGE).clamp(1, CAPACITY);
         history.page(self.after, self.run_id, limit)
     }
 }

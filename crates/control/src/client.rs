@@ -18,7 +18,7 @@ use thiserror::Error;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// Few enough that the largest commands, which are events too, fit in one answer.
-const EVENT_PAGE: usize = 100;
+pub(crate) const EVENT_PAGE: usize = 100;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -98,11 +98,13 @@ impl EngineClient {
 
     /// The program file that the engine loaded, which may differ from the one given to us.
     pub async fn config(&self) -> Result<ProgramConfig, EngineError> {
+        self.status().await?;
         let request = self.request(Method::GET, "/v1/config", Body::empty())?;
         self.exchange(request, STATUS_TIMEOUT).await
     }
 
     pub async fn info(&self) -> Result<Value, EngineError> {
+        self.status().await?;
         let request = self.request(Method::GET, "/v1/info", Body::empty())?;
         self.exchange(request, STATUS_TIMEOUT).await
     }
@@ -142,7 +144,10 @@ impl EngineClient {
         match code {
             StatusCode::OK => serde_json::from_slice(&body).map_err(unreachable),
             StatusCode::UNPROCESSABLE_ENTITY => Err(EngineError::Rejected(error_message(&body))),
-            other => Err(unreachable(format!("HTTP {other}"))),
+            other => Err(unreachable(format!(
+                "HTTP {other}: {}",
+                error_message(&body)
+            ))),
         }
     }
 

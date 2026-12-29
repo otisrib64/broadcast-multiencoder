@@ -116,7 +116,7 @@ curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/au
 - Everything changes in the same instant, with a crossfade of `ramp_ms` (optional, 20 by default). If anything in the command is wrong, nothing changes.
 - The number of tracks is fixed by the program file.
 
-`GET` asks the engine and answers with the same `destinations`, ready to edit and send back, plus `storage`. A muted channel is not in the list.
+`GET` asks the engine and answers with `storage` and the same `destinations`. To change something, edit `destinations` and send only that back. A muted channel is not in the list.
 
 | `storage` | After a restart |
 |---|---|
@@ -131,7 +131,7 @@ This covers the changes of single gains too. Delays and the slate still go back 
 
 ## After a restart
 
-**What the operator stopped never comes back by itself.** This is fixed. Only `start` puts it back on air, after a crash as after a normal restart. The answer to a stop comes after the stop is on disk, so not even a crash right after it undoes it.
+**What the operator stopped never comes back by itself.** This is fixed. Only `start` puts it back on air, after a crash as after a normal restart. The answer to a stop comes after the stop is on disk, so not even a crash right after it undoes it. If the disk takes longer than 1 s, the answer says `stops: saving` instead of `saved`. An engine that is already ending refuses the command.
 
 **What was on air comes back by itself** when the engine crashes, fails, or the machine restarts. [`on_restart: stay_off_air`](configuration.md#on_restart) in the program file makes it wait for the operator instead. `--off-air` does the same for one start.
 
@@ -156,9 +156,9 @@ This covers the changes of single gains too. Delays and the slate still go back 
 | `engine_unreachable` | critical | The engine does not answer |
 | `input_lost` | critical | No pictures arrive |
 | `not_live` | critical | The outputs show the slate or a frozen picture. `warning` when the operator asked for the slate |
-| `destination_down` | critical | Off for more than 3 s, although nobody stopped it |
+| `destination_down` | critical | Off for more than 3 s, although nobody stopped it. `warning` until the first failure, as for a listener that waits for its first receiver |
 | `input_degraded` | warning | Sound is missing under a live picture, or the format is wrong |
-| `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart |
+| `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart, while the input is on air |
 | `state_not_saved` | warning | A restart would lose the stops or the audio mapping |
 
 An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred.
@@ -175,7 +175,7 @@ Everything that the engines log is also an event: alarms that begin and end, cha
 
 | `type` | When |
 |---|---|
-| `alarm_raised`, `alarm_cleared` | An [alarm](#alarms) begins or ends. The end has `duration_ms` |
+| `alarm_raised`, `alarm_cleared` | An [alarm](#alarms) begins or ends. The end has `duration_ms`. An alarm that goes from `warning` to `critical` is raised again |
 | `destination_state` | A destination connects, streams, reconnects, or stops |
 | `contingency` | The outputs change between live, frozen picture, and slate |
 | `input_sound`, `input_sync` | Tracks without sound, distance between sound and picture |
@@ -194,7 +194,7 @@ Others exist and may be added: ignore the ones you do not know.
 curl -N -H "$AUTH" $API/events/stream
 ```
 
-After a disconnection, send the last `id` in the header `Last-Event-ID` and nothing in between is lost. Browsers do that by themselves.
+After a disconnection, send the last `id` in the header `Last-Event-ID` and you get what came in between. Browsers do that by themselves. If part of it is no longer kept, a message of type `missed` says how many events are gone.
 
 **This service warns nobody.** It says what is wrong; a separate program decides who hears about it. That program must also notice when this one stops answering.
 

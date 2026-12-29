@@ -185,23 +185,46 @@ fn resume_point(headers: &HeaderMap, query: EventQuery) -> EventQuery {
     })
 }
 
+enum StreamItem {
+    Event(Arc<Event>),
+    /// So many events before the next one are no longer kept.
+    Missed(u64),
+}
+
+impl StreamItem {
+    fn to_message(&self) -> Result<sse::Event, axum::Error> {
+        match self {
+            Self::Event(event) => sse::Event::default()
+                .id(format!("{}.{}", history().run_id(), event.id))
+                .json_data(&**event),
+            Self::Missed(events) => sse::Event::default()
+                .event("missed")
+                .json_data(json!({ "events": events })),
+        }
+    }
+}
+
 struct EventReader {
-    waiting: VecDeque<Arc<Event>>,
+    waiting: VecDeque<StreamItem>,
     next: EventQuery,
     changes: watch::Receiver<u64>,
 }
 
 impl EventReader {
-    async fn next(&mut self) -> Option<Arc<Event>> {
+    async fn next(&mut self) -> Option<StreamItem> {
         loop {
-            if let Some(event) = self.waiting.pop_front() {
-                return Some(event);
+            if let Some(item) = self.waiting.pop_front() {
+                return Some(item);
             }
             self.changes.borrow_and_update();
             let page = self.next.read(history());
             self.next.run_id = Some(page.run_id);
             self.next.after = page.next_after;
-            self.waiting.extend(page.events);
+            if page.missed > 0 {
+                self.waiting.push_back(StreamItem::Missed(page.missed));
+            }
+            let events = page.events.into_iter().map(StreamItem::Event);
+            self.waiting.extend(events);
             if self.waiting.is_empty() {
                 self.changes.changed().await.ok()?;
             }
@@ -233,10 +256,8 @@ async fn stream_history(Query(query): Query<EventQuery>, headers: HeaderMap) -> 
         }
     });
     let events = stream::unfold(receiver, |mut receiver| async {
-        let event = receiver.recv().await?;
-        let id = format!("{}.{}", history().run_id(), event.id);
-        let message = sse::Event::default().id(id).json_data(&*event);
-        Some((message, receiver))
+        let item: StreamItem = receiver.recv().await?;
+        Some((item.to_message(), receiver))
     });
     Sse::new(events)
         .keep_alive(KeepAlive::default())
