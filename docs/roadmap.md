@@ -190,7 +190,6 @@ The current scope covers encoding and distribution. One day a separate project m
 - A destination that reconnects starts with up to 0.4 s without audio.
 - If a sender adds an audio track with a *lower* PID in the middle of a session, the other tracks are renumbered on air. Announce all tracks from the start.
 - If a sender sends wrong timestamps for a moment while its clock stays right, sound can be missing for about 6 s. It recovers by itself.
-- **A sender whose clock steps back by less than 1 s without saying so** can leave the sound away from the picture for 5 to 12 s. Seen in a simulation of the input clock and the demuxer, not on air yet. A step that the transport stream marks as a discontinuity is fine.
 - The 1080p to 720p conversion is softer than the one in OBS, by about 3 VMAF points. At 1080p the two are level.
 - `rate_control: vbr` has no ceiling yet and can spend more than `bitrate_kbps`: 7.6 Mbps for 6 in one test. Use `cbr` on air.
 - OpenH264 comes from Ubuntu, so Cisco's patent license does not cover it. Check the H.264 patent terms before you distribute an image.

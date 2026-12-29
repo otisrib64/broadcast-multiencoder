@@ -116,13 +116,14 @@ impl InputClock {
     }
 
     /// After a stall the references go on where they stopped, and so does the time of the sender:
-    /// the demuxer would otherwise see a step that it follows slowly.
+    /// the demuxer would otherwise see a step that it follows slowly. A short step back is followed
+    /// too, because the demuxer takes only a longer one for a new clock.
     fn restart(&self, pcr: u64, arrived_ns: i64) -> Stream {
         let continued = self
             .stream
             .as_ref()
-            .map(|old| (old.sent_ns, old.step_ns(pcr)))
-            .filter(|&(_, step_ns)| step_ns < MAX_STEP_NS)
+            .map(|old| (old.sent_ns, old.signed_step_ns(pcr)))
+            .filter(|&(_, step_ns)| (-DISCONTINUITY_NS..MAX_STEP_NS).contains(&step_ns))
             .map(|(sent_ns, step_ns)| sent_ns + step_ns);
         Stream::start(
             pcr,
@@ -136,6 +137,16 @@ impl Stream {
     fn step_ns(&self, pcr: u64) -> i64 {
         let ticks = (pcr + PCR_CYCLE - self.pcr) % PCR_CYCLE;
         (i128::from(ticks) * 1_000_000_000 / PCR_HZ) as i64
+    }
+
+    fn signed_step_ns(&self, pcr: u64) -> i64 {
+        let cycle_ns = (i128::from(PCR_CYCLE) * 1_000_000_000 / PCR_HZ) as i64;
+        let step_ns = self.step_ns(pcr);
+        if step_ns > cycle_ns / 2 {
+            step_ns - cycle_ns
+        } else {
+            step_ns
+        }
     }
 
     fn start(pcr: u64, arrived_ns: i64, sent_ns: i64) -> Self {
@@ -319,6 +330,19 @@ mod tests {
                     "{hang_ms} ms, {speed_percent}%: {}",
                     handed_ns - at
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn follows_a_short_step_back_of_the_sender() {
+        for step_ns in [100_000_000, 500_000_000, 900_000_000] {
+            let mut clock = InputClock::new(LATE_LIMIT_NS);
+            for at in (0..20_000_000_000).step_by(STEP_NS as usize) {
+                let stepped_ns = step_ns * i64::from(at >= 10_000_000_000);
+                let corrected_ns = clock.observe(ticks(at + 1_000_000_000 - stepped_ns), at);
+                assert!((corrected_ns - at).abs() < 100_000);
+                assert!((clock.delay_ns() - stepped_ns).abs() < 100_000);
             }
         }
     }
