@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
@@ -16,14 +17,17 @@ use bme_service::events::{history, Event, EventPage, EventQuery};
 use bme_service::{protect, ApiToken};
 use futures_util::stream;
 use serde_json::{json, Value};
-use tokio::sync::{watch, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::time::timeout;
 
 use crate::metrics::render_prometheus;
 use crate::store::{ControlError, ControlStore};
 use crate::{ContingencyCommand, EngineError, ProgramAlarm, ProgramSummary};
 
-/// Readers of live state, of both kinds.
-static SUBSCRIBERS: Semaphore = Semaphore::const_new(64);
+static STATE_READERS: Semaphore = Semaphore::const_new(64);
+static EVENT_READERS: Semaphore = Semaphore::const_new(64);
+/// A reader that takes nothing for this long loses its place.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENAPI: &str = include_str!("../openapi.yaml");
 
 impl IntoResponse for ControlError {
@@ -185,7 +189,6 @@ struct EventReader {
     waiting: VecDeque<Arc<Event>>,
     next: EventQuery,
     changes: watch::Receiver<u64>,
-    _permit: SemaphorePermit<'static>,
 }
 
 impl EventReader {
@@ -207,20 +210,33 @@ impl EventReader {
 }
 
 async fn stream_history(Query(query): Query<EventQuery>, headers: HeaderMap) -> Response {
-    let Ok(permit) = SUBSCRIBERS.try_acquire() else {
+    let Ok(permit) = EVENT_READERS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let reader = EventReader {
+    let mut reader = EventReader {
         waiting: VecDeque::new(),
         next: resume_point(&headers, query),
         changes: history().watch(),
-        _permit: permit,
     };
-    let events = stream::unfold(reader, |mut reader| async {
-        let event = reader.next().await?;
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let _permit = permit;
+        loop {
+            let event = tokio::select! {
+                event = reader.next() => event,
+                () = sender.closed() => return,
+            };
+            let Some(event) = event else { return };
+            if !matches!(timeout(SEND_TIMEOUT, sender.send(event)).await, Ok(Ok(()))) {
+                return;
+            }
+        }
+    });
+    let events = stream::unfold(receiver, |mut receiver| async {
+        let event = receiver.recv().await?;
         let id = format!("{}.{}", history().run_id(), event.id);
         let message = sse::Event::default().id(id).json_data(&*event);
-        Some((message, reader))
+        Some((message, receiver))
     });
     Sse::new(events)
         .keep_alive(KeepAlive::default())
@@ -228,7 +244,7 @@ async fn stream_history(Query(query): Query<EventQuery>, headers: HeaderMap) -> 
 }
 
 async fn ws_events(ws: WebSocketUpgrade, State(store): State<ControlStore>) -> impl IntoResponse {
-    let Ok(permit) = SUBSCRIBERS.try_acquire() else {
+    let Ok(permit) = STATE_READERS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     ws.max_message_size(65536)
@@ -243,8 +259,8 @@ async fn ws_events(ws: WebSocketUpgrade, State(store): State<ControlStore>) -> i
 async fn send_snapshot(socket: &mut WebSocket, store: &ControlStore) -> bool {
     let payload = json!({ "event": "snapshot", "programs": store.list_programs() });
     matches!(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        timeout(
+            SEND_TIMEOUT,
             socket.send(Message::Text(payload.to_string().into()))
         )
         .await,
@@ -261,7 +277,7 @@ async fn stream_events(mut socket: WebSocket, store: ControlStore) {
     loop {
         tokio::select! {
             changed = changes.changed() => {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 changes.borrow_and_update();
                 if changed.is_err() || !send_snapshot(&mut socket, &store).await {
                     return;

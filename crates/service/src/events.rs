@@ -13,6 +13,10 @@ use crate::Level;
 /// Hours of normal operation, and minutes of a destination that fails without pause.
 const CAPACITY: usize = 2_000;
 const DEFAULT_PAGE: usize = 200;
+/// A command is an event too, and may be as large as `MAX_BODY_BYTES`.
+const CAPACITY_BYTES: usize = 16 * 1024 * 1024;
+/// A page has at least one event, however large, so that a reader always advances.
+const PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -58,9 +62,15 @@ impl EventQuery {
     }
 }
 
+#[derive(Default)]
+struct Kept {
+    events: VecDeque<(Arc<Event>, usize)>,
+    bytes: usize,
+}
+
 pub struct EventHistory {
     run_id: u64,
-    kept: Mutex<VecDeque<Arc<Event>>>,
+    kept: Mutex<Kept>,
     latest: watch::Sender<u64>,
 }
 
@@ -92,30 +102,45 @@ impl EventHistory {
 
     /// Gives the event its id. Readers copy only pointers, so a media thread never waits for them.
     pub fn record(&self, mut event: Event) {
+        let bytes = serde_json::to_string(&event).map_or(0, |text| text.len());
         let mut kept = self.lock();
         event.id = *self.latest.borrow() + 1;
         let id = event.id;
-        if kept.len() == CAPACITY {
-            kept.pop_front();
+        kept.bytes += bytes;
+        kept.events.push_back((Arc::new(event), bytes));
+        while kept.events.len() > CAPACITY || kept.bytes > CAPACITY_BYTES {
+            let Some((_, oldest)) = kept.events.pop_front() else {
+                break;
+            };
+            kept.bytes -= oldest;
         }
-        kept.push_back(Arc::new(event));
         self.latest.send_replace(id);
     }
 
     /// Up to `limit` events after `after`, oldest first. An `after` from another run starts over.
     pub fn page(&self, after: u64, run_id: Option<u64>, limit: usize) -> EventPage {
         let kept = self.lock();
-        let latest = kept.back().map_or(0, |event| event.id);
+        let latest = *self.latest.borrow();
         let is_same_run = run_id.is_none_or(|id| id == self.run_id);
         let after = if is_same_run && after <= latest {
             after
         } else {
             0
         };
-        let first_kept = kept.front().map_or(latest + 1, |event| event.id);
+        let first_kept = kept
+            .events
+            .front()
+            .map_or(latest + 1, |(event, _)| event.id);
         let missed = first_kept.saturating_sub(after + 1);
         let skip = (after + 1).saturating_sub(first_kept) as usize;
-        let events: Vec<_> = kept.iter().skip(skip).take(limit).cloned().collect();
+        let mut bytes = 0;
+        let fits = |(_, size): &&(Arc<Event>, usize)| {
+            let is_first = bytes == 0;
+            bytes += size;
+            is_first || bytes <= PAGE_BYTES
+        };
+        let wanted = kept.events.iter().skip(skip).take(limit);
+        let events: Vec<_> = wanted.take_while(fits).map(|(e, _)| e.clone()).collect();
         EventPage {
             run_id: self.run_id,
             next_after: events.last().map_or(after + missed, |event| event.id),
@@ -129,7 +154,7 @@ impl EventHistory {
         self.latest.subscribe()
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<Arc<Event>>> {
+    fn lock(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -139,13 +164,17 @@ mod tests {
     use super::*;
 
     fn filled(count: usize) -> EventHistory {
+        filled_with(count, "test")
+    }
+
+    fn filled_with(count: usize, kind: &str) -> EventHistory {
         let history = EventHistory::new();
         for _ in 0..count {
             history.record(Event {
                 id: 0,
                 at_ms: 0,
                 level: Level::Info,
-                kind: "test".into(),
+                kind: kind.into(),
                 program: None,
                 details: Map::new(),
             });
@@ -177,6 +206,16 @@ mod tests {
         let page = history.page(4, None, 1);
         assert_eq!((ids(&page), page.missed), (vec![11], 6));
         assert_eq!(history.page(10, None, 1).missed, 0);
+    }
+
+    #[test]
+    fn bounds_the_memory_and_still_lets_a_reader_advance() {
+        let history = filled_with(40, &"x".repeat(PAGE_BYTES));
+        assert!(history.lock().bytes <= CAPACITY_BYTES);
+        let page = history.page(0, None, 100);
+        assert_eq!((page.events.len(), page.missed), (1, 25));
+        let next = history.page(page.next_after, None, 100);
+        assert_eq!(ids(&next), [page.next_after + 1]);
     }
 
     #[test]

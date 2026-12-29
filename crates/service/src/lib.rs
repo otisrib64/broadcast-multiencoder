@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state, Next};
@@ -24,6 +24,8 @@ use events::{unix_ms, Event};
 
 pub const TOKEN_ENV: &str = "BME_API_TOKEN";
 const MIN_TOKEN_LEN: usize = 16;
+/// Several times the largest audio mapping.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -212,6 +214,7 @@ async fn require_local_client(request: Request, next: Next) -> Response {
 /// Requires the token on every route of `router`. `None` is possible on loopback only, and still
 /// refuses web pages: any site the operator visits could otherwise command the program.
 pub fn protect(router: Router, token: Option<ApiToken>) -> Router {
+    let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     match token {
         Some(token) => router.layer(from_fn_with_state(token, require_token)),
         None => router.layer(from_fn(require_local_client)),
