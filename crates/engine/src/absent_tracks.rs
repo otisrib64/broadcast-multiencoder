@@ -13,6 +13,10 @@ const RETURN_CONFIRM_MS: u64 = 200;
 const RETURN_CONFIRM_BLOCKS: u32 = 8;
 /// A third of what AAC sends. A trickle below that would keep the mixer waiting for every block.
 const RETURN_BLOCKS_PER_S: u64 = 16;
+/// Tracks are compared over this time. Twice in a row, because after a sender hung the blocks of one
+/// track may all come before those of another.
+const COMPARE_WINDOW_MS: u64 = 1_000;
+const TRICKLE_WINDOWS: u8 = 2;
 /// Counts start over, so that a long trickle does not hold back the real return.
 const RETURN_WINDOW_MS: u64 = 1_000;
 
@@ -22,6 +26,11 @@ pub struct AbsentTracks {
     is_absent: Vec<bool>,
     /// Since when, and with how many blocks, an absent track is delivering again.
     returning: Vec<Option<(u64, u32)>>,
+    compared_since_ms: u64,
+    /// Blocks of each track since then.
+    blocks: Vec<u64>,
+    /// How many comparisons in a row each track lost.
+    trickles: Vec<u8>,
 }
 
 /// What to do besides pushing the block that arrived.
@@ -41,6 +50,9 @@ impl AbsentTracks {
             last_ms: vec![None; tracks],
             is_absent: vec![false; tracks],
             returning: vec![None; tracks],
+            compared_since_ms: 0,
+            blocks: vec![0; tracks],
+            trickles: vec![0; tracks],
         }
     }
 
@@ -52,7 +64,11 @@ impl AbsentTracks {
             self.last_ms.fill(Some(now_ms));
             self.is_absent.fill(false);
             self.returning.fill(None);
+            self.compare_from(now_ms);
+            self.trickles.fill(0);
         }
+        self.blocks[track] += 1;
+        self.drop_trickles(now_ms);
         let was_away = is_overdue(&self.last_ms[track]);
         self.last_ms[track] = Some(now_ms);
         let has_returned = self.is_absent[track] && self.confirm_return(track, was_away, now_ms);
@@ -73,6 +89,35 @@ impl AbsentTracks {
             is_unconfirmed: self.is_absent[track],
             has_returned,
         }
+    }
+
+    fn compare_from(&mut self, now_ms: u64) {
+        self.compared_since_ms = now_ms;
+        self.blocks.fill(0);
+    }
+
+    /// A live track that sends less than a third of what another does holds every block back.
+    fn drop_trickles(&mut self, now_ms: u64) {
+        let elapsed_ms = now_ms.saturating_sub(self.compared_since_ms);
+        if elapsed_ms < COMPARE_WINDOW_MS {
+            return;
+        }
+        let most = self.blocks.iter().copied().max().unwrap_or(0);
+        let is_steady = most * 1_000 >= RETURN_BLOCKS_PER_S * elapsed_ms;
+        for (track, blocks) in self.blocks.iter().enumerate() {
+            let is_trickle = is_steady && blocks * 3 < most;
+            let lost = &mut self.trickles[track];
+            *lost = if is_trickle {
+                lost.saturating_add(1)
+            } else {
+                0
+            };
+            if *lost == TRICKLE_WINDOWS && !self.is_absent[track] {
+                self.is_absent[track] = true;
+                self.returning[track] = None;
+            }
+        }
+        self.compare_from(now_ms);
     }
 
     fn confirm_return(&mut self, track: usize, was_away: bool, now_ms: u64) -> bool {
@@ -181,6 +226,52 @@ mod tests {
                 tracks.delivered(1, at).has_returned
             });
             assert_eq!(back.count(), 1, "{every_ms} ms");
+        }
+    }
+
+    #[test]
+    fn fills_a_live_track_that_turns_into_a_trickle() {
+        let mut tracks = AbsentTracks::new(2);
+        run(&mut tracks, 0, 2_000, &[0, 1]);
+        for now_ms in (2_000..12_000).step_by(20) {
+            let speaker = tracks.delivered(0, now_ms);
+            let is_filled = speaker.fill == [1];
+            assert!(is_filled || now_ms < 5_000, "at {now_ms}");
+            assert!(!is_filled || now_ms > 3_500, "at {now_ms}");
+            if now_ms % 300 == 0 {
+                assert_eq!(tracks.delivered(1, now_ms).is_unconfirmed, is_filled);
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_every_track_of_a_sender_that_hangs() {
+        for hang_ms in [300, 600, 960] {
+            let mut tracks = AbsentTracks::new(2);
+            run(&mut tracks, 0, 2_000, &[0, 1]);
+            for hang in 0..20 {
+                let from = 2_000 + hang * 1_500;
+                let back = from + hang_ms;
+                // The decoder of one track runs through its share before the other begins.
+                for track in [0, 1] {
+                    for _ in 0..hang_ms / 20 {
+                        assert_eq!(tracks.delivered(track, back), Attendance::default());
+                    }
+                }
+                let after = run(&mut tracks, back, from + 1_500, &[0, 1]);
+                assert!(after.iter().all(|a| *a == Attendance::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_tracks_whose_codecs_have_blocks_of_other_lengths() {
+        let mut tracks = AbsentTracks::new(2);
+        for now_ms in (0..20_000).step_by(21) {
+            assert!(tracks.delivered(0, now_ms).fill.is_empty());
+            if now_ms % 42 == 0 {
+                assert!(!tracks.delivered(1, now_ms).is_unconfirmed);
+            }
         }
     }
 

@@ -532,6 +532,11 @@ impl Ingest {
         match (kind, mpeg_version) {
             ("video/x-h264", _) => self.attach_video(pipeline, pad, "h264parse", &VIDEO_DECODERS),
             ("video/x-h265", _) => self.attach_video(pipeline, pad, "h265parse", &HEVC_DECODERS),
+            // The usual form of AAC in ISDB-T and DVB-T2, which `avdec_aac` refuses.
+            ("audio/mpeg", 4) if structure.get::<&str>("stream-format") == Ok("loas") => {
+                let decode = "aacparse ! audio/mpeg,stream-format=loas ! avdec_aac_latm";
+                self.attach_audio(pipeline, pad, pid, decode, audio_pids)
+            }
             ("audio/mpeg", 2 | 4) => {
                 self.attach_audio(pipeline, pad, pid, "aacparse ! avdec_aac", audio_pids)
             }
@@ -724,7 +729,10 @@ impl Ingest {
                 return;
             };
             let track = track_index();
-            let Some((track, routes)) = track.and_then(|t| Some((t, ingest.routes.get(t)?))) else {
+            let Some((track, routes)) = track
+                .and_then(|t| Some((t, ingest.routes.get(t)?)))
+                .filter(|(_, routes)| !routes.is_empty())
+            else {
                 return;
             };
             let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
