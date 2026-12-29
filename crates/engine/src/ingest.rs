@@ -62,6 +62,8 @@ pub struct IngestMonitor {
     client_since_ms: AtomicI64,
     /// When the clock of the sender last jumped freely.
     clock_young_ms: AtomicI64,
+    /// From the time of the sender, which the demuxer puts on every unit, to the program's.
+    clock_delay_ns: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
     format_error: Mutex<Option<String>>,
@@ -75,6 +77,7 @@ impl IngestMonitor {
             last_bytes_ms: AtomicI64::new(NEVER),
             client_since_ms: AtomicI64::new(NEVER),
             clock_young_ms: AtomicI64::new(NEVER),
+            clock_delay_ns: AtomicI64::new(0),
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
             format_error: Mutex::new(None),
@@ -432,7 +435,10 @@ impl Ingest {
                 feed.sync
                     .clock_observed(clock.jitter_ns(), clock.jumps() - jumps);
             }
-            if clock.is_young() {
+            monitor
+                .clock_delay_ns
+                .store(clock.delay_ns(), Ordering::Relaxed);
+            if clock.is_young() || clock.jumps() > jumps {
                 monitor.mark(&monitor.clock_young_ms);
             }
             let smoothed = arrival.and_then(|_| clock.packet_time());
@@ -488,6 +494,7 @@ impl Ingest {
     fn remove_stray_stamps(&self, pad: &gst::Pad, pid: u16) {
         let clock = self.clock.clone();
         let guard = Mutex::new(StampGuard::default());
+        let monitor = self.monitor.clone();
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             let segment = pad
                 .sticky_event::<gst::event::Segment>(0)
@@ -495,6 +502,16 @@ impl Ingest {
             let (Some(segment), Some(buffer)) = (segment, info.buffer_mut()) else {
                 return gst::PadProbeReturn::Ok;
             };
+            let delay_ns = monitor.clock_delay_ns.load(Ordering::Relaxed);
+            let moved = |at: gst::ClockTime| {
+                at.nseconds()
+                    .checked_add_signed(delay_ns)
+                    .map(gst::ClockTime::from_nseconds)
+            };
+            let (pts, dts) = (buffer.pts().and_then(moved), buffer.dts().and_then(moved));
+            let writable = buffer.make_mut();
+            writable.set_pts(pts);
+            writable.set_dts(dts);
             let running_time = buffer
                 .pts()
                 .and_then(|pts| segment.to_running_time(pts))

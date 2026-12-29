@@ -317,6 +317,10 @@ paths:
         recorded = source or self._feed()
         self._spawn("sender", [sys.executable, "tests/e2e/replay.py", self._input_uri(), str(recorded), str(seconds)])
 
+    def start_slow_sender(self, seconds: float, catch_up_speed: float) -> None:
+        self._spawn("sender", [sys.executable, "tests/e2e/catch_up.py", self._input_uri(), str(self._feed()),
+                               str(seconds), str(catch_up_speed)])
+
     def _feed(self) -> Path:
         if self.is_contribution:
             return contribution_feed()

@@ -95,7 +95,7 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 ## Clock, sync, and latency
 
 - Within one engine, pipelines share a clock and base time. Each program starts its own timeline. Compare timestamps across programs only after establishing a common reference.
-- On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
+- On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The demuxer sees only the sender's own clock: it has a filter of its own, and the correction goes on each unit after it. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
 - Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`servo.rs`).
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
 - A frame may arrive up to **150 ms** (`input.reserve_ms`) after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).

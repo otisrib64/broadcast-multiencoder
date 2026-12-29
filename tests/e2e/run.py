@@ -318,6 +318,30 @@ def long_stall(rig: Rig, report: Report) -> None:
     check_sync(report, "after the stall", cut(capture, duration - 6, 5.5, "after.ts"))
 
 
+def late_sender(rig: Rig, report: Report, stall_s: float, catch_up_speed: float) -> None:
+    """The sender stops and then catches up slowly, or never: the sound must not drift away from the picture."""
+    rig.config.write_text(rig.config.read_text().replace("freeze: null, ", "").replace(", audio: silence", ""))
+    capture = on_air(rig)
+    rig.start_slow_sender(40, catch_up_speed)
+    rig.wait_live()
+    time.sleep(4)
+    rig.signal("sender", signal.SIGSTOP)
+    time.sleep(stall_s)
+    rig.signal("sender", signal.SIGCONT)
+    time.sleep(11)
+    liveness = rig.status()["liveness"]
+    report.check("same session", liveness["ingest_sessions_total"] == 1)
+    report.check("input on air again", not liveness["contingency_freeze_active"])
+    finish(report, rig)
+    check_continuous(report, "SRT", capture)
+    duration = float(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(capture)], timeout=30))
+    # From about 4 s after the stall: the slowest catch-up here takes 1.5 s.
+    late = cut(capture, duration - 7, 6.5, "late.ts")
+    check_sync(report, "after the stall", late)
+    check_channels(report, "after the stall", late, expected_tracks(4))
+
+
 def input_loss(rig: Rig, report: Report) -> None:
     """Kills the contribution encoder mid-stream; a new one arrives with a new timeline."""
     capture = on_air(rig)
@@ -723,6 +747,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "baseline_progressive": (baseline, {"bframes": bframes}),
         "freeze_16ch": (freeze_16ch, {"channels": 16, "bframes": bframes}),
         "long_stall": (long_stall, {}),
+        "slow_catch_up": (functools.partial(late_sender, stall_s=1.5, catch_up_speed=2.0), {}),
+        "lasting_delay": (functools.partial(late_sender, stall_s=0.6, catch_up_speed=1.0), {}),
         "input_loss": (input_loss, {"bframes": bframes}),
         "growing_input": (growing_input, {}),
         "clock_rollover": (baseline, {"has_rollover": True, "bframes": bframes}),

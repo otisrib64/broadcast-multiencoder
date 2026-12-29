@@ -21,6 +21,8 @@ const COARSE_SPEED: f64 = 0.0025;
 const COARSE_ERROR_NS: f64 = 40e6;
 /// The sender restarted its timestamps, or the demuxer will assume so.
 const DISCONTINUITY_NS: i64 = 1_000_000_000;
+/// A longer step between two references is another clock.
+const MAX_STEP_NS: i64 = 10_000_000_000;
 
 struct Stream {
     pcr: u64,
@@ -39,6 +41,8 @@ pub struct InputClock {
     /// More than this cannot wait for a slew: frames would miss their slot.
     late_limit_ns: f64,
     stream: Option<Stream>,
+    /// Of the last reference: units sent before a discontinuity are still on their way out.
+    delay_ns: i64,
     jumps: u64,
 }
 
@@ -47,6 +51,7 @@ impl InputClock {
         Self {
             late_limit_ns: late_limit_ns as f64,
             stream: None,
+            delay_ns: 0,
             jumps: 0,
         }
     }
@@ -77,8 +82,16 @@ impl InputClock {
 
     /// Packets between two references take the time of the last one: their own arrival is uneven,
     /// and would bring back the jitter that was taken out.
+    ///
+    /// This is the clock of the sender alone: the demuxer smooths what it gets a second time, and
+    /// would take 125 references to follow a correction.
     pub fn packet_time(&self) -> Option<u64> {
-        u64::try_from(self.current_ns()?).ok()
+        u64::try_from(self.stream.as_ref()?.sent_ns).ok()
+    }
+
+    /// What the demuxed units still have to be moved by.
+    pub fn delay_ns(&self) -> i64 {
+        self.delay_ns
     }
 
     pub fn current_ns(&self) -> Option<i64> {
@@ -94,21 +107,46 @@ impl InputClock {
             .and_then(|stream| stream.advance(pcr, arrived_ns, late_limit_ns));
         match followed {
             Some(has_jumped) => self.jumps += u64::from(has_jumped),
-            None => self.stream = Some(Stream::start(pcr, arrived_ns)),
+            None => self.stream = Some(self.restart(pcr, arrived_ns)),
+        }
+        if let Some(stream) = &self.stream {
+            self.delay_ns = stream.delay_ns.round() as i64;
         }
         self.current_ns().unwrap_or(arrived_ns)
+    }
+
+    /// After a stall the references go on where they stopped, and so does the time of the sender:
+    /// the demuxer would otherwise see a step that it follows slowly.
+    fn restart(&self, pcr: u64, arrived_ns: i64) -> Stream {
+        let continued = self
+            .stream
+            .as_ref()
+            .map(|old| (old.sent_ns, old.step_ns(pcr)))
+            .filter(|&(_, step_ns)| step_ns < MAX_STEP_NS)
+            .map(|(sent_ns, step_ns)| sent_ns + step_ns);
+        Stream::start(
+            pcr,
+            arrived_ns,
+            continued.unwrap_or(arrived_ns - self.delay_ns),
+        )
     }
 }
 
 impl Stream {
-    fn start(pcr: u64, arrived_ns: i64) -> Self {
+    fn step_ns(&self, pcr: u64) -> i64 {
+        let ticks = (pcr + PCR_CYCLE - self.pcr) % PCR_CYCLE;
+        (i128::from(ticks) * 1_000_000_000 / PCR_HZ) as i64
+    }
+
+    fn start(pcr: u64, arrived_ns: i64, sent_ns: i64) -> Self {
+        let delay_ns = arrived_ns - sent_ns;
         Self {
             pcr,
-            sent_ns: arrived_ns,
+            sent_ns,
             started_ns: arrived_ns,
             arrived_ns,
-            delay_ns: 0.0,
-            window: VecDeque::from([(arrived_ns, 0)]),
+            delay_ns: delay_ns as f64,
+            window: VecDeque::from([(arrived_ns, delay_ns)]),
         }
     }
 
@@ -118,8 +156,7 @@ impl Stream {
 
     /// Whether the correction jumped, or `None` if this reference does not continue the stream.
     fn advance(&mut self, pcr: u64, arrived_ns: i64, late_limit_ns: f64) -> Option<bool> {
-        let ticks = (pcr + PCR_CYCLE - self.pcr) % PCR_CYCLE;
-        let sent_ns = self.sent_ns + (i128::from(ticks) * 1_000_000_000 / PCR_HZ) as i64;
+        let sent_ns = self.sent_ns + self.step_ns(pcr);
         let delay_ns = arrived_ns - sent_ns;
         // A reference from the past looks like almost one whole cycle ahead.
         if (delay_ns - self.delay_ns.round() as i64).abs() > DISCONTINUITY_NS {
@@ -257,6 +294,33 @@ mod tests {
         let (corrected, clock) = run(20, 0, stall);
         assert_eq!(worst_step(&corrected), 0);
         assert_eq!(clock.jumps(), 0);
+    }
+
+    /// The demuxer has a slow filter of its own: any slide here is lip-sync error for up to 50 s.
+    #[test]
+    fn hands_the_demuxer_the_even_clock_of_the_sender_through_every_hang() {
+        for (hang_ms, speed_percent) in [
+            (500, 120),
+            (900, 130),
+            (1_500, 150),
+            (1_500, 200),
+            (1_800, 300),
+        ] {
+            let mut clock = InputClock::new(LATE_LIMIT_NS);
+            let late_ns = |at: i64| {
+                let caught_up = (at - 10_000_000_000) * (speed_percent - 100) / speed_percent;
+                (hang_ms * 1_000_000 - caught_up).max(0) * i64::from(at >= 10_000_000_000)
+            };
+            for at in (0..40_000_000_000).step_by(STEP_NS as usize) {
+                clock.observe(ticks(at), at + late_ns(at));
+                let handed_ns = clock.packet_time().unwrap() as i64;
+                assert!(
+                    (handed_ns - at).abs() < 100_000,
+                    "{hang_ms} ms, {speed_percent}%: {}",
+                    handed_ns - at
+                );
+            }
+        }
     }
 
     #[test]
