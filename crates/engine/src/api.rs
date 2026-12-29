@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bme_core::{EngineCommand, EngineStatus, ProgramConfig};
+use bme_core::{CoreError, EngineCommand, EngineStatus, ProgramConfig};
 use bme_service::events::{history, EventPage, EventQuery};
 use bme_service::{protect, ApiToken};
 use serde_json::{json, Value};
@@ -62,8 +62,11 @@ async fn command(
             Json(engine.status()).into_response()
         }
         Err(err) => {
-            let body = Json(json!({ "error": err.to_string() }));
-            (StatusCode::UNPROCESSABLE_ENTITY, body).into_response()
+            let code = match err {
+                CoreError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            (code, Json(json!({ "error": err.to_string() }))).into_response()
         }
     }
 }

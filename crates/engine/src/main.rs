@@ -2,8 +2,9 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bme_core::{redact_secrets, PreviousRun, ProgramConfig, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
@@ -28,6 +29,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const RELEASE_LIMIT: Duration = Duration::from_secs(8);
 /// After a failure the program is off air until the restart, so there is nothing to wait for.
 const RELEASE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(2);
+/// Longer still for a stop on its way to a slow disk: lost, it would come back on air.
+const STOPS_LIMIT: Duration = Duration::from_secs(3);
 
 fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
     let profiles: serde_json::Map<String, serde_json::Value> = cfg
@@ -182,7 +185,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             () = shutdown_signal() => Ok(()),
         }
     });
-    limit_release_time(&outcome);
+    limit_release_time(&outcome, engine.clone());
     // Before the release, which may never end.
     record.end(outcome.as_ref().err().map(redacted));
     let is_complete = engine.stop(SHUTDOWN_GRACE);
@@ -207,7 +210,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
 
 /// Releasing a pipeline waits for its threads, and one held inside the GPU driver may never return.
 /// The process must still end, or nothing would restart it.
-fn limit_release_time(outcome: &Result<()>) {
+fn limit_release_time(outcome: &Result<()>, engine: Arc<Engine>) {
     let error = outcome.as_ref().err().map(redacted);
     let limit = if error.is_some() {
         RELEASE_LIMIT_AFTER_FAILURE
@@ -216,6 +219,11 @@ fn limit_release_time(outcome: &Result<()>) {
     };
     thread::spawn(move || {
         thread::sleep(limit);
+        // Whatever holds the release, a stop on its way to a slow disk must arrive.
+        let deadline = Instant::now() + STOPS_LIMIT;
+        while engine.is_saving_stops() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         log_event(
             Level::Error,
             "release_stuck",

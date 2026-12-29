@@ -113,6 +113,11 @@ impl MappingStore {
     pub fn save(&self, mapping: &AudioMapping) {
         let writer = lock(&self.writer);
         let Some(writer) = writer.as_ref() else {
+            let mut storage = lock(&self.storage);
+            // Closed, and not disabled: whoever asks must not hear that this one is on disk.
+            if *storage != MappingStorage::Disabled {
+                *storage = MappingStorage::Failed;
+            }
             return;
         };
         let snapshot = json!(snapshot(&self.configured, mapping)).to_string();

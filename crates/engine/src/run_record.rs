@@ -68,6 +68,11 @@ fn read(path: &Path) -> Result<PreviousRun> {
         Err(err) => return Err(err.into()),
     };
     let saved: SavedRun = serde_json::from_str(&content)?;
+    anyhow::ensure!(
+        saved.version == FILE_VERSION,
+        "unknown version {}",
+        saved.version
+    );
     Ok(saved.end.unwrap_or(PreviousRun::Interrupted))
 }
 

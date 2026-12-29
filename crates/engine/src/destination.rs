@@ -492,9 +492,14 @@ impl Destination {
             self.inlet.set_state(DestinationState::Stopping);
             finish_stream(&pipeline, &sources);
         }
-        pipeline
-            .set_state(gst::State::Null)
-            .context("stop destination pipeline")?;
+        // How the session ended still counts: an error here would put a stopped destination back on air.
+        if pipeline.set_state(gst::State::Null).is_err() {
+            log_event(
+                Level::Warn,
+                "destination_release_failed",
+                json!({ "destination": self.spec.id }),
+            );
+        }
         Ok(end)
     }
 

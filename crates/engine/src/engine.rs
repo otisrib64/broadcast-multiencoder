@@ -436,6 +436,10 @@ impl Engine {
     /// Applies one operator command, or explains why it cannot.
     pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
         log_event(Level::Info, "command", json!({ "request": command }));
+        // Accepted now, a stop could miss the disk, and the next run would undo it.
+        if self.shutdown.load(Ordering::Relaxed) {
+            return Err(CoreError::ShuttingDown);
+        }
         match command {
             EngineCommand::Start => self.command_all(DestinationAction::Start),
             EngineCommand::Stop => self.command_all(DestinationAction::Stop),
@@ -618,13 +622,14 @@ fn plan_destinations(
 
 /// Open descriptors and resident memory from procfs; zero where procfs is absent.
 fn process_usage() -> (u64, u64) {
-    const PAGE_BYTES: u64 = 4096;
+    // SAFETY: only reads a constant of the system.
+    let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
     let fds = std::fs::read_dir(Path::new("/proc/self/fd")).map_or(0, |dir| dir.count() as u64);
     let rss_pages = std::fs::read_to_string("/proc/self/statm")
         .ok()
         .and_then(|raw| raw.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or(0);
-    (fds, rss_pages * PAGE_BYTES)
+    (fds, rss_pages * page_bytes)
 }
 
 #[cfg(test)]

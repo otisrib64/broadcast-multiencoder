@@ -70,6 +70,11 @@ impl StopStore {
     fn save(&self, stopped: &BTreeSet<String>) {
         let writer = lock(&self.writer);
         let Some(writer) = writer.as_ref() else {
+            let mut storage = lock(&self.storage);
+            // Closed, and not disabled: whoever asks must not hear that this one is on disk.
+            if *storage != MappingStorage::Disabled {
+                *storage = MappingStorage::Failed;
+            }
             return;
         };
         let snapshot = SavedStops {
@@ -205,5 +210,15 @@ mod tests {
         store.record(["srt"].into_iter(), true, || {});
         assert!(store.is_stopped("srt"));
         assert!(store.close().is_none());
+    }
+
+    #[test]
+    fn never_calls_a_stop_saved_after_it_was_closed() {
+        let dir = state_dir("closed");
+        let store = StopStore::open(Some(&dir), "pgm1", &["srt".into()]).unwrap();
+        store.close().unwrap().join().unwrap();
+        assert_eq!(store.storage(), MappingStorage::Saved);
+        store.record(["srt"].into_iter(), true, || {});
+        assert_eq!(store.storage(), MappingStorage::Failed);
     }
 }
