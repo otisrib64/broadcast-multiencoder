@@ -73,7 +73,6 @@ type Mixers = Arc<Mutex<Vec<TrackMixer>>>;
 struct VideoInput {
     slots: FrameLock,
     contingency: Contingency,
-    last_frame_ms: Option<u64>,
     freeze_frame: Option<usize>,
     /// Decoded frames, the oldest of them being the one to freeze on.
     history: VecDeque<gst::Buffer>,
@@ -84,7 +83,6 @@ impl VideoInput {
         Self {
             slots: FrameLock::new(cfg.program_frame_rate()),
             contingency: Contingency::new(&cfg.contingency),
-            last_frame_ms: None,
             freeze_frame: cfg.contingency.freeze.map(|freeze| freeze.frame),
             history: VecDeque::new(),
         }
@@ -146,7 +144,6 @@ impl ProgramFeed {
         self.sync
             .video_shifted(locked.shift_ns, locked.follows_repeat);
         let now = self.clock.now_ms();
-        input.last_frame_ms = Some(now);
         input.remember(frame);
         if input.contingency.accept_frame(now) {
             push_stamped(&self.video, frame.copy(), locked.at_ns);
@@ -168,8 +165,7 @@ impl ProgramFeed {
 
     pub fn update_contingency(&self, previous: OnAir) -> OnAir {
         let mut input = lock(&self.video_input);
-        let last = input.last_frame_ms;
-        let next = input.contingency.tick(self.clock.now_ms(), last);
+        let next = input.contingency.tick(self.clock.now_ms());
         if next == OnAir::Freeze && previous != next {
             if let Some(frame) = input.selected() {
                 push_stamped(&self.video, frame, self.clock.now_ns());
@@ -182,15 +178,15 @@ impl ProgramFeed {
         let Some(source) = self.audio.get(track) else {
             return;
         };
+        if bus_block.at_ns.saturating_sub(self.clock.now_ns()) > MAX_LEAD_NS {
+            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let attendance = lock(&self.absent_tracks).delivered(track, self.clock.now_ms());
         for silent in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
             push_silence(silent, &bus_block);
         }
         if attendance.is_unconfirmed {
-            return;
-        }
-        if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
-            self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.sync.audio_shifted(bus_block.shift_ns);
@@ -441,7 +437,10 @@ impl ProgramPipeline {
             .max();
         let (live_audio, live_audio_pads, bus_sink) =
             build_audio_bus(&pipeline, channels, input_tracks.unwrap_or(0), latency_ns)?;
-        let air_switch = Arc::new(Mutex::new(AirSwitch::new(OnAir::Slate)));
+        let air_switch = Arc::new(Mutex::new(AirSwitch::new(
+            OnAir::Slate,
+            !live_audio_pads.is_empty(),
+        )));
         follow_switch(&[live_video_pad], Medium::Video, &air_switch, false);
         follow_switch(
             &live_audio_pads,
@@ -910,6 +909,45 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
 mod tests {
     use super::*;
     use bme_core::config::{FreezeConfig, FREEZE_HISTORY};
+
+    #[test]
+    fn rejects_future_audio_before_filling_absent_tracks() {
+        gst::init().unwrap();
+        let config = ProgramConfig::from_yaml_str(include_str!(
+            "../../../config/examples/program-example.yaml"
+        ))
+        .unwrap();
+        let mut tracks = AbsentTracks::new(2);
+        tracks.delivered(0, 0);
+        tracks.delivered(0, 500);
+        tracks.delivered(0, 1100);
+        let feed = ProgramFeed {
+            clock: ProgramClock::start(),
+            video: gst_app::AppSrc::builder().build(),
+            audio: (0..2)
+                .map(|_| live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE))
+                .collect(),
+            latency_ns: 0,
+            late_frames: AtomicU64::new(0),
+            late_audio_blocks: AtomicU64::new(0),
+            video_input: Mutex::new(VideoInput::new(&config)),
+            sync: SyncMeter::default(),
+            absent_tracks: Mutex::new(tracks),
+        };
+        feed.push_audio(
+            0,
+            ServoBlock {
+                samples: vec![1.; 960],
+                at_ns: feed.clock.now_ns() + 2 * MAX_LEAD_NS,
+                shift_ns: 0,
+                is_restart: false,
+            },
+        );
+        assert_eq!(feed.late_audio_blocks(), 1);
+        for source in &feed.audio {
+            assert_eq!(source.current_level_buffers(), 0);
+        }
+    }
 
     #[test]
     fn enqueues_missing_audio_with_a_full_block_duration() {

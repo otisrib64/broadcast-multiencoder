@@ -6,7 +6,7 @@
 </picture>
 
 - **Confirmed input loss** (no new frame for `failover_confirm_ms`) → freeze the selected picture. Set `freeze: null` for the slate shown above. Resolution, frame rate, and timestamps continue unchanged.
-- **Slate recovery** when frames arrive without gaps for `recovery_confirm_ms`. A gap longer than 250 ms restarts the window, so an unstable link does not flap on air.
+- **Slate recovery** when frames arrive without gaps for `recovery_confirm_ms`. The window starts with a fresh frame. A gap of 250 ms or `failover_confirm_ms`, whichever is shorter, restarts it. After DeckLink reports signal loss, the previous frame cannot start a new window.
 - With `recovery: manual`, the slate or freeze stays until the operator sends `force_live`. Once live input is available, the mode returns to automatic monitoring. A new outage requires another release.
 - Operators can force the slate or the live input at any time through the API. `auto` returns the decision to the state machine.
 - An engine starts on the slate: the live input has to prove itself first.
@@ -15,6 +15,10 @@
 Implementation: `crates/engine/src/contingency.rs` decides; `program.rs` applies the decision to the compositor and mixer pads. The live and slate branches are always running, so the cut never waits for anything.
 
 Acceptance test: `tests/e2e/run.py input_loss` kills a real SRT sender and starts another. No video frame or AAC unit is missing from the outputs.
+
+## Rapid cuts
+
+The audio and video mixers can be at different positions in the program. A cut takes effect after the latest position either mixer has already produced. If another command arrives before either mixer crosses the cut, it replaces the pending command. Once one mixer has crossed, the other follows the same sequence at the same media times.
 
 ## Freeze and recovery
 
