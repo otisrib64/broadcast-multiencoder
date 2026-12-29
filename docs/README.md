@@ -16,6 +16,7 @@
 | Qualify video formats and codecs | [Video plan](video-roadmap.md) |
 | Understand the code | [Architecture](architecture.md) |
 | See the numbers behind the claims | [Measurements](measurements.md) |
+| Compare the compression by eye | [Picture comparison](picture-comparison.md) |
 | Know what is missing | [Roadmap and limitations](roadmap.md) |
 
 Decisions and rejected alternatives: [ADR 0001, media engine](adr/0001-media-engine.md) · [ADR 0002, live engine](adr/0002-live-engine-architecture.md).

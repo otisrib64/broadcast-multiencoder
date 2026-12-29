@@ -17,6 +17,10 @@ This project is licensed under **`GPL-2.0-or-later`** ([LICENSE](LICENSE)). Revi
 | **`TSDuck`** | BSD-2-Clause | External tool used only in `docker/Dockerfile.qa` / CI | Excluded from the production image. |
 | **`nv-codec-headers`** | MIT | Headers for runtime NVENC/NVDEC access | Proprietary driver is provided by the host. |
 
+## Pictures
+
+The files in `docs/images/comparison` are not covered by the license of this project. `bunny-*` come from Big Buck Bunny, © 2008 Blender Foundation, CC BY 3.0. `fans-*` come from "World Cup", © James Leslie Skinner, CC BY-SA 4.0. [Details](docs/picture-comparison.md#credits)
+
 ## Mandatory Image Boundaries (No GPL Media Libraries / No Bundled Proprietary SDKs)
 
 1. **Production image (`docker/Dockerfile.engine`):**

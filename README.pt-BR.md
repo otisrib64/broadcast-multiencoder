@@ -27,6 +27,8 @@ O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.o
 
 Notas medidas com o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix, contra o [OBS Studio](https://obsproject.com) 33.0.3, em uma RTX 4070 Ti. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
 
+**Veja com os seus olhos:** [a mesma imagem em 1080p nos dois, inteira e ampliada](docs/picture-comparison.md), a 2 e a 1 Mbps (em inglês).
+
 Os testes são recentes, de dezembro de 2026. O projeto está sempre mudando, e os números vão mudar junto. Ficou com alguma dúvida sobre eles? [Entre em contato](#como-ajudar). Fez os seus próprios testes? [Mande os seus números](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml): eles ajudam o projeto, seja qual for o resultado.
 
 ## Por que ele existe
