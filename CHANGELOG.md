@@ -21,9 +21,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **Sound that stops under a live picture now raises an alarm.** The input becomes `degraded`, naming the tracks, and the log has `input_sound` (before, everything stayed green). Coded silence is not a loss.
 - **What the operator stopped stays off air after a restart**, with `BME_STATE_DIR`: the whole program or one destination, until the next start. The log says `still_stopped`. Before, a restart put everything back on air.
 - A lost audio track that still sends a block now and then no longer makes the program wait for each one (285 to 300 ms uneven before, 43 to 55 ms now).
+- The same now goes for a live track that thins out, two to three seconds after it does.
+- **A track in LATM, the AAC form of ISDB-T and DVB-T2, ended the whole input over and over, picture included.** Now it is decoded.
+- **A track that the audio map leaves out no longer touches the program.** When it hung, the picture became up to 263 ms uneven.
+- **`reconnect` no longer puts a stopped destination on air.** Use `start`.
+- A listener whose port is taken no longer asks for extra keyframes, which cost picture quality to the destinations with the same profile.
+- A new audio mapping for one destination no longer cuts short a fade of another.
+- **`bframes` or `lookahead` beyond what the encoder takes ended the engine without a message.** `validate` now refuses those, unknown `preset` and `tune` values, and `cqp`, which ignored `bitrate_kbps`.
 - `clock_jumps_total` now also counts a clock of the sender that moved by more than 1 s.
 - Packets marked as damaged, and impossible clock values, are ignored when reading the input. A few late packets of a lost audio track no longer count as its return.
 - A program file that names a channel twice is refused when the two gains add up to more than +24 dB, as the API already did.
+- **A stream key with a query (`key?ds=1`) could appear in the state and the log** when the server quoted it without the query. It is now hidden, like tokens in the address.
 - An edited program file no longer makes the storage of the audio mapping report `failed`.
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
 

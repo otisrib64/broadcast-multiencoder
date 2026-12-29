@@ -83,12 +83,12 @@ Each profile is encoded **once**, however many destinations use it.
 | `fps` | `60000/1001` | In **frames**: 1080i59.94 is `30000/1001` |
 | `interlaced` | `preserve`, `deinterlace` | 1080i input needs `deinterlace` on `nvenc` and `openh264` ([why](hardware.md#1080i)) |
 | `chroma` | `yuv420` | |
-| `rate_control` | `cbr`, `vbr`, `cqp` | `x264` accepts only `cbr` |
+| `rate_control` | `cbr`, `vbr` | `x264` and `openh264` accept only `cbr`. `cqp` is refused: it would ignore `bitrate_kbps` |
 | `bitrate_kbps` | | Video alone |
 | `vbv_buffer_ms` | 100 to 10000 | Default 1000 |
 | `gop_frames` | 1 to 600 | Keyframe interval |
 | `preset`, `tune` | `p1`–`p7`; `hq`, `ll`, `ull` | Always required, but only NVENC uses them |
-| `bframes`, `lookahead` | | `openh264` accepts no B-frames |
+| `bframes`, `lookahead` | up to 7 and 32 on `nvenc`, 16 and 250 on `x264` | `openh264` accepts neither. A card may take fewer B-frames for `h265`; the engine then ends at the start and says so |
 
 ## `destinations`
 

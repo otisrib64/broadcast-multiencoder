@@ -20,7 +20,7 @@ Every command answers with the new state of the program.
 | `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto` |
 | `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | A missing field becomes 0 |
 | `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 50}` | Turns the [output buffer](#output-buffer) on or off. Without `ms` it is 50 |
-| `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination |
+| `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination. `reconnect` does nothing to one that is stopped |
 | `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
 | `GET /programs/{id}/audio/mapping` | | The mapping on air ([below](#audio-mapping)) |
 | `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings at once |
