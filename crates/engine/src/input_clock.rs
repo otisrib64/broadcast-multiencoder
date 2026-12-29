@@ -107,7 +107,10 @@ impl InputClock {
             .and_then(|stream| stream.advance(pcr, arrived_ns, late_limit_ns));
         match followed {
             Some(has_jumped) => self.jumps += u64::from(has_jumped),
-            None => self.stream = Some(self.restart(pcr, arrived_ns)),
+            None => {
+                self.jumps += u64::from(self.stream.is_some());
+                self.stream = Some(self.restart(pcr, arrived_ns));
+            }
         }
         if let Some(stream) = &self.stream {
             self.delay_ns = stream.delay_ns.round() as i64;
@@ -287,6 +290,7 @@ mod tests {
         assert_eq!(clock.packet_time(), Some(1000));
         clock.reset();
         assert_eq!(clock.packet_time(), None);
+        clock.observe(0, 2000);
         assert_eq!(clock.jumps(), 1);
     }
 
@@ -361,6 +365,7 @@ mod tests {
             let (_, mut clock) = run(20, 600_000_000_000, |_| 0);
             let arrived = 20_000_000_000;
             assert_eq!(clock.observe(ticks(restarted_ns), arrived), arrived);
+            assert_eq!(clock.jumps(), 1);
             let next = arrived + STEP_NS;
             assert_eq!(clock.observe(ticks(restarted_ns + STEP_NS), next), next);
         }
