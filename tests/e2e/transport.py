@@ -151,6 +151,10 @@ def stray_picture(data: bytes, after_pictures: int, lead_s: float) -> bytes:
     raise ValueError("no picture to change")
 
 
+def _pid(packet: bytes) -> int:
+    return (packet[1] & 0x1F) << 8 | packet[2]
+
+
 def _is_sound(packet: bytes) -> bool:
     header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
     return bool(packet[1] & 0x40) and packet[header:header + 3] == b"\0\0\1" and 0xC0 <= packet[header + 3] < 0xE0
@@ -179,6 +183,42 @@ def stall_sound_track(data: bytes, index: int, every_s: float, stall_s: float) -
             packet = null
         out.append(packet)
     return b"".join([*out, *held])
+
+
+def drop_sound(data: bytes, start_s: float, end_s: float, index: int | None = None, keep_every_s: float | None = None) -> bytes:
+    """Removes one sound track, or all of them, for a while. The program map goes on announcing them.
+
+    With `keep_every_s` one packet of sound still gets through at that interval. The packets that stay are
+    numbered without a gap, so that the receiver does not discard them.
+    """
+    out = bytearray(data)
+    starts = range(0, len(out) - PACKET + 1, PACKET)
+    tracks = sorted({_pid(out[at:at + PACKET]) for at in starts if _is_sound(out[at:at + PACKET])})
+    chosen = set(tracks if index is None else tracks[index:index + 1])
+    counters = dict.fromkeys(chosen, 0)
+    is_kept = dict.fromkeys(chosen, True)
+    next_kept_s = dict.fromkeys(chosen, start_s)
+    first, now_s = None, 0.0
+    for at in starts:
+        packet = bytes(out[at:at + PACKET])
+        pcr = _pcr(packet)
+        if pcr is not None:
+            first = pcr if first is None else first
+            now_s = (pcr - first) % PCR_CYCLE / PCR_HZ
+        pid = _pid(packet)
+        if pid not in chosen:
+            continue
+        if packet[1] & 0x40:
+            is_due = keep_every_s is not None and now_s >= next_kept_s[pid]
+            is_kept[pid] = not start_s <= now_s < end_s or is_due
+            if is_due:
+                next_kept_s[pid] = now_s + keep_every_s
+        if not is_kept[pid]:
+            out[at:at + PACKET] = b"\x47\x1f\xff\x10" + b"\xff" * (PACKET - 4)
+            continue
+        out[at + 3] = packet[3] & 0xF0 | counters[pid]
+        counters[pid] = (counters[pid] + (packet[3] >> 4 & 1)) % 16
+    return bytes(out)
 
 
 REORDERED_PICTURES: Final[int] = 4

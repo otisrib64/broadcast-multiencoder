@@ -1,7 +1,7 @@
 """The transport analyzer must catch what it claims to catch."""
 from pathlib import Path
 
-from transport import _shift_stamp, aligned_audio, analyze_transport, shift_timestamps
+from transport import _shift_stamp, aligned_audio, analyze_transport, drop_sound, shift_timestamps
 
 PID = 0x100
 
@@ -51,6 +51,20 @@ def test_shift_moves_the_clock_across_the_33_bit_wrap(tmp_path: Path) -> None:
     assert report.pcr_regressions == 0
     assert round(report.max_pcr_gap_ms) == 20
     assert shift_timestamps(shifted, 100 * 90) == b"".join(packets)
+
+
+def test_drops_one_track_for_a_while_and_numbers_what_stays_without_a_gap(tmp_path: Path) -> None:
+    def sound(pid: int, counter: int) -> bytes:
+        header = bytes([0x47, 0x40 | pid >> 8, pid & 0xFF, 0x10 | counter % 16])
+        return header + b"\0\0\1\xc0" + bytes(180)
+    data = b"".join(ts_packet(n, pcr_ms=n * 100) + sound(0x101, n) + sound(0x102, n) for n in range(20))
+    packets = [data[at:at + 188] for at in range(0, len(data), 188)]
+    for keep_every_s, expected in ((None, 15), (0.25, 17)):
+        dropped = drop_sound(data, start_s=0.5, end_s=1.0, index=1, keep_every_s=keep_every_s)
+        kept = [dropped[at:at + 188] for at in range(0, len(dropped), 188)]
+        assert [p for p in kept if p[2] == 0x01] == [p for p in packets if p[2] == 0x01]
+        assert sum(p[2] == 0x02 for p in kept) == expected
+        assert analyze_transport(write(tmp_path, [dropped])).continuity_errors == 0
 
 
 def test_uses_dts_when_present_and_handles_wrap(tmp_path: Path) -> None:

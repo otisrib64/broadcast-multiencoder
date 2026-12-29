@@ -21,8 +21,8 @@ from pathlib import Path
 from typing import Final
 
 from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, Rig, cut, expected_mix, expected_positions,
-                 expected_tracks, feed,
-                 full_range_feed, run_tool, stalled_track_feed, stray_picture_feed)
+                 expected_tracks, feed, feed_without_sound,
+                 full_range_feed, private_sound_feed, run_tool, stalled_track_feed, stray_picture_feed)
 from stall_thread import stall, threads
 from transport import aligned_audio, analyze_timeline, analyze_transport
 
@@ -49,6 +49,8 @@ MAX_UNEVEN_PACE_MS: Final[float] = 40.0
 STALL_S: Final[float] = 0.15
 # Below this, the disturbance never happened and the scenario proves nothing.
 MIN_DISTURBANCE_MS: Final[float] = 70.0
+# One block of sound every 300 ms makes the picture wait about 290 ms when the mixer waits for it.
+MAX_TRICKLE_PACE_MS: Final[float] = 100.0
 
 
 class Report:
@@ -693,6 +695,102 @@ def steady_pace(rig: Rig, report: Report, disturb: Callable[[Rig], None], signal
     finish(report, rig)
 
 
+def lost_sound(rig: Rig, report: Report) -> None:
+    """Sound that stops under a live picture raises an alarm, for all tracks or for one, and clears it."""
+    signal_feed = feed_without_sound("lost-sound", {"start_s": 6, "end_s": 11}, {"start_s": 16, "end_s": 21, "index": 1})
+    capture = on_air(rig)
+    rig.start_sender(27, signal_feed)
+    rig.wait_live()
+    def alarms() -> list[list[int]]:
+        return [event["missing_tracks"] for event in rig.events("input_sound")]
+    def health() -> str:
+        return rig.status()["ingest_health"]["status"]
+    report.check("healthy with every track", health() == "locked" and not alarms(), alarms())
+    rig.wait_for(lambda: len(alarms()) >= 1, 12, "alarm for all tracks")
+    report.check("degraded while the picture goes on", health() == "degraded" and not rig.status()["liveness"]["contingency_slate_active"],
+                 rig.status()["ingest_health"])
+    rig.wait_for(lambda: health() == "locked", 8, "sound back")
+    rig.wait_for(lambda: alarms()[-1] == [1], 12, "alarm for one track")
+    rig.wait_for(lambda: health() == "locked", 8, "track back")
+    time.sleep(4)
+    # Tracks go and return one by one; what counts is where each change ends.
+    seen = alarms()
+    report.check("every track was named, then only the second", [0, 1, 2, 3] in seen and seen[-2:] == [[1], []], seen)
+    finish(report, rig)
+    check_continuous(report, "SRT", capture)
+
+
+def trickling_sound(rig: Rig, report: Report) -> None:
+    """A lost track that still sends a block now and then must not make the program wait for it."""
+    signal_feed = feed_without_sound("trickling-sound", {"start_s": 5, "end_s": 8, "index": 2},
+                                     {"start_s": 8, "end_s": 20, "index": 2, "keep_every_s": 0.3})
+    rig.start_rtmp_server()
+    rig.start_pace_receiver()
+    time.sleep(0.5)
+    rig.start_engine()
+    rig.wait_streaming("srt", "rtmp")
+    rig.start_sender(27, signal_feed)
+    rig.wait_live()
+    rig.wait_for(lambda: rig.events("input_sound"), 12, "track missed")
+    time.sleep(2)
+    uneven = pace_through(rig, leave_alone)
+    report.check("steady pace through the trickle", uneven < MAX_TRICKLE_PACE_MS, f"{uneven:.0f} ms uneven")
+    report.check("the track stays reported as missing", rig.status()["ingest_health"]["status"] == "degraded")
+    rig.wait_for(lambda: rig.status()["ingest_health"]["status"] == "locked", 14, "track back")
+    report.check("nothing else was lost", rig.status()["liveness"]["ingest_audio_late_total"] == 0)
+    finish(report, rig)
+
+
+def private_sound(rig: Rig, report: Report) -> None:
+    """A track that cannot be decoded is silent; the next language must not take its place."""
+    signal_feed = private_sound_feed()
+    capture = on_air(rig)
+    rig.start_sender(16, signal_feed)
+    rig.wait_live()
+    time.sleep(6)
+    peaks = rig.status()["audio_peak_dbfs"]
+    heard = [channel for channel, peak in enumerate(peaks, 1) if peak > SILENCE_DB]
+    report.check("only the channels of that track are silent", heard == [1, 2, 5, 6, 7, 8], heard)
+    finish(report, rig)
+    live_at, _ = live_spans(report, "SRT", capture)[0]
+    for track, pair in ((0, (1, 2)), (2, (5, 6)), (3, (7, 8))):
+        alone = capture.with_name(f"track{track}.ts")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(live_at + SETTLE_S + 1), "-i", str(capture), "-t", "3",
+                        "-map", f"0:a:{track}", "-c", "copy", str(alone)], check=True, timeout=30)
+        check_channels(report, f"SRT track {track + 1}", alone, expected_positions(pair))
+
+
+def kept_off_air(rig: Rig, report: Report) -> None:
+    """What the operator stopped stays stopped when the engine restarts, until the operator starts it."""
+    def states() -> tuple[str, str]:
+        return rig.destination("srt")["state"]["state"], rig.destination("rtmp")["state"]["state"]
+    def restart() -> None:
+        report.check("engine: clean exit", rig.stop_engine() == 0)
+        rig.signal("srt_receiver", signal.SIGKILL)
+        rig.wait_exit("srt_receiver", 5)
+        rig.start_srt_receiver("restarted.ts")
+        time.sleep(0.5)
+        rig.start_engine()
+    on_air(rig)
+    rig.command("destination", id="rtmp", action="stop")
+    rig.wait_for(lambda: states() == ("streaming", "stopped"), 5, "RTMP stopped")
+    restart()
+    rig.wait_streaming("srt")
+    time.sleep(2)
+    report.check("one destination stays off air", states() == ("streaming", "stopped"), states())
+    rig.command("stop")
+    rig.wait_for(lambda: states() == ("stopped", "stopped"), 5, "all stopped")
+    restart()
+    time.sleep(3)
+    sent = [rig.destination(name)["bytes_sent_total"] for name in ("srt", "rtmp")]
+    report.check("the whole program stays off air", states() == ("stopped", "stopped") and sent == [0, 0], (states(), sent))
+    rig.command("start")
+    rig.wait_streaming("srt", "rtmp")
+    restart()
+    rig.wait_streaming("srt", "rtmp")
+    finish(report, rig)
+
+
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
     rig.start_rtmp_server()
@@ -777,6 +875,10 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "uneven_track": (functools.partial(steady_pace, disturb=leave_alone, signal_feed=stalled_track_feed), {}),
         "hanging_encoder": (functools.partial(steady_pace, disturb=hang_encoder), {}),
         "stuck_encoder": (stuck_encoder, {}),
+        "lost_sound": (lost_sound, {}),
+        "trickling_sound": (trickling_sound, {}),
+        "private_sound": (private_sound, {}),
+        "kept_off_air": (kept_off_air, {"keeps_state": True}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),

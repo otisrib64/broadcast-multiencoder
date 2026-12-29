@@ -29,7 +29,7 @@ ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme
 
 sys.path.insert(0, str(ROOT / "tests" / "media"))
 from channels import create_channel  # noqa: E402
-from transport import stray_picture, PTS_CYCLE, shift_timestamps, stall_sound_track  # noqa: E402
+from transport import PTS_CYCLE, drop_sound, shift_timestamps, stall_sound_track, stray_picture  # noqa: E402
 
 
 # The 33-bit MPEG clock wraps every 26.5 h; this feed wraps 6 s after it starts.
@@ -146,6 +146,33 @@ def stalled_track_feed() -> Path:
         partial = path.with_suffix(".partial")
         # The sound is sent 125 ms ahead of its time: a shorter stall would not be heard.
         partial.write_bytes(stall_sound_track(source.read_bytes(), index=3, every_s=1.25, stall_s=0.25))
+        partial.rename(path)
+    return path
+
+
+def feed_without_sound(name: str, *losses: dict[str, float | int]) -> Path:
+    source = feed(interlaced=False)
+    path = source.with_name(f"{source.stem}-{name}.ts")
+    if not path.exists():
+        data = source.read_bytes()
+        for loss in losses:
+            data = drop_sound(data, **loss)
+        partial = path.with_suffix(".partial")
+        partial.write_bytes(data)
+        partial.rename(path)
+    return path
+
+
+def private_sound_feed() -> Path:
+    """The second track is AC-3 the European way: private data that only a descriptor calls sound."""
+    source = feed(interlaced=False)
+    path = source.with_name(f"{source.stem}-private-sound.ts")
+    if not path.exists():
+        partial = path.with_suffix(".partial")
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source), "-t", "20", "-map", "0:v:0", "-map", "0:a:0",
+             "-map", "0:a:1", "-map", "0:a:2", "-map", "0:a:3", "-c", "copy", "-c:a:1", "ac3", "-b:a:1", "192k",
+             "-mpegts_flags", "+system_b", "-f", "mpegts", str(partial)], check=True, timeout=60)
         partial.rename(path)
     return path
 
