@@ -14,6 +14,15 @@ const CRC_LEN: usize = 4;
 /// MPEG-1/2 audio, ADTS AAC, LATM AAC, AC-3, E-AC-3.
 const AUDIO_STREAM_TYPES: [u8; 6] = [0x03, 0x04, 0x0F, 0x11, 0x81, 0x87];
 
+/// DVB sends these as private data and names the codec in a descriptor.
+const PRIVATE_STREAM_TYPE: u8 = 0x06;
+const REGISTRATION_TAG: u8 = 0x05;
+const REGISTERED_AUDIO: [&[u8]; 7] = [
+    b"AC-3", b"EAC3", b"AC-4", b"Opus", b"BSSD", b"DTS1", b"DTS2",
+];
+/// DVB descriptors: AC-3, E-AC-3, DTS, AAC.
+const AUDIO_DESCRIPTOR_TAGS: [u8; 4] = [0x6A, 0x7A, 0x7B, 0x7C];
+
 /// CRC-32/MPEG-2; zero over a whole section means it is intact.
 fn crc32_mpeg(data: &[u8]) -> u32 {
     data.iter().fold(u32::MAX, |crc, &byte| {
@@ -77,6 +86,23 @@ fn first_pmt_pid(pat: &[u8]) -> Option<u16> {
         .map(|entry| be16(entry, 2) & 0x1FFF)
 }
 
+/// A track that cannot be decoded still takes its number: skipping it would put the next language
+/// in its place.
+fn names_audio(mut descriptors: &[u8]) -> bool {
+    while let [tag, length, rest @ ..] = descriptors {
+        let Some((body, next)) = rest.split_at_checked(usize::from(*length)) else {
+            return false;
+        };
+        let is_registered =
+            *tag == REGISTRATION_TAG && REGISTERED_AUDIO.iter().any(|id| body.starts_with(id));
+        if is_registered || AUDIO_DESCRIPTOR_TAGS.contains(tag) {
+            return true;
+        }
+        descriptors = next;
+    }
+    false
+}
+
 fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     let end = pmt.len() - CRC_LEN;
     if end < 12 {
@@ -85,10 +111,15 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     let mut at = 12 + usize::from(be16(pmt, 10) & 0x0FFF);
     let mut pids = Vec::new();
     while at + 5 <= end {
-        if AUDIO_STREAM_TYPES.contains(&pmt[at]) {
+        let next = at + 5 + usize::from(be16(pmt, at + 3) & 0x0FFF);
+        let is_private_audio = pmt[at] == PRIVATE_STREAM_TYPE
+            && pmt[at + 5..end]
+                .get(..next - at - 5)
+                .is_some_and(names_audio);
+        if is_private_audio || AUDIO_STREAM_TYPES.contains(&pmt[at]) {
             pids.push(be16(pmt, at + 1) & 0x1FFF);
         }
-        at += 5 + usize::from(be16(pmt, at + 3) & 0x0FFF);
+        at = next;
     }
     pids.sort_unstable();
     Some(pids)
@@ -246,6 +277,44 @@ mod tests {
             reader.push(&map).audio_pids,
             Some(vec![0x101, 0x105, 0x106])
         );
+    }
+
+    #[test]
+    fn counts_audio_that_only_a_descriptor_names() {
+        let ac3: &[u8] = &[0x05, 4, b'A', b'C', b'-', b'3', 0x6A, 3, 0xC0, 0x42, 0x08];
+        let cases: [(&[u8], bool); 7] = [
+            (ac3, true),
+            (&[0x0A, 4, b'p', b'o', b'r', 0, 0x7A, 1, 0], true),
+            (&[0x05, 4, b'B', b'S', b'S', b'D'], true),
+            (&[0x59, 8, b'p', b'o', b'r', 0x10, 0, 1, 0, 1], false),
+            (&[0x05, 4, b'K', b'L', b'V', b'A'], false),
+            (&[0x0A, 9, 0x6A], false),
+            (&[], false),
+        ];
+        for (descriptors, is_audio) in cases {
+            let mut body = vec![0xE1, 0x00, 0xF0, 0x00];
+            let streams: [(u8, u16, &[u8]); 3] = [
+                (0x0F, 0x101, &[]),
+                (0x06, 0x102, descriptors),
+                (0x0F, 0x103, &[]),
+            ];
+            for (stream_type, pid, info) in streams {
+                body.push(stream_type);
+                body.extend((0xE000 | pid).to_be_bytes());
+                body.extend((0xF000 | info.len() as u16).to_be_bytes());
+                body.extend(info);
+            }
+            let mut reader = ProgramMapReader::default();
+            reader.push(&pat());
+            let map = packets(PMT_PID, &section(PMT_TABLE_ID, &body));
+            let expected = if is_audio {
+                vec![0x101, 0x102, 0x103]
+            } else {
+                vec![0x101, 0x103]
+            };
+            let found = reader.push(&map).audio_pids;
+            assert_eq!(found, Some(expected), "{descriptors:02x?}");
+        }
     }
 
     #[test]
