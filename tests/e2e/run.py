@@ -870,6 +870,121 @@ def kept_off_air(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
+def crash_recovery(rig: Rig, report: Report) -> None:
+    """After a crash the program comes back by itself, but never what the operator stopped."""
+    def states() -> tuple[str, str]:
+        return rig.destination("srt")["state"]["state"], rig.destination("rtmp")["state"]["state"]
+    def crash() -> None:
+        os.kill(rig.engine_process(), signal.SIGKILL)
+        rig.wait_exit("engine", 10)
+    def start_again(name: str) -> dict:
+        rig.signal("srt_receiver", signal.SIGKILL)
+        rig.wait_exit("srt_receiver", 5)
+        rig.start_srt_receiver(name)
+        time.sleep(0.5)
+        rig.start_engine()
+        return rig.status()["recovery"]
+    def alarms() -> list[str]:
+        return [alarm["code"] for alarm in rig.status()["alarms"]]
+
+    on_air(rig)
+    recovery = rig.status()["recovery"]
+    report.check("first run", recovery == {"on_restart": "resume", "stops": "saved", "previous_run": {"result": "unknown"}}, recovery)
+    crash()
+    recovery = start_again("after_crash.ts")
+    back = rig.wait_for(lambda: states() == ("streaming", "streaming"), 8, "back on air")
+    report.check("comes back by itself", recovery["previous_run"] == {"result": "interrupted"}, f"{back:.2f} s, {recovery}")
+
+    answer = rig.command("destination", id="rtmp", action="stop")
+    crash()
+    report.check("the answer to a stop comes after it is saved", answer["recovery"]["stops"] == "saved", answer["recovery"])
+    start_again("after_stop.ts")
+    rig.wait_streaming("srt")
+    time.sleep(2)
+    report.check("a crash right after a stop does not undo it", states() == ("streaming", "stopped"), states())
+
+    crash()
+    saved = Path(rig.state_dir) / "pgm1.stopped.json"
+    saved.write_text("{")
+    recovery = start_again("after_damage.ts")
+    time.sleep(3)
+    report.check("a damaged file holds everything off air", states() == ("stopped", "stopped"), states())
+    report.check("and says so", recovery["stops"] == "failed" and "state_not_saved" in alarms(), (recovery, alarms()))
+    report.check("the damaged file stays as evidence", saved.read_text() == "{")
+    rig.command("destination", id="srt", action="start")
+    rig.wait_streaming("srt")
+    report.check("the operator decides again", states()[1] == "stopped" and rig.status()["recovery"]["stops"] == "saved", states())
+
+    rig.command("start")
+    rig.wait_streaming("srt", "rtmp")
+    crash()
+    rig.config.write_text(rig.config.read_text() + "\non_restart: stay_off_air\n")
+    recovery = start_again("held.ts")
+    time.sleep(3)
+    report.check("waits for the operator when told to",
+                 states() == ("stopped", "stopped") and recovery["on_restart"] == "stay_off_air", (states(), recovery))
+    rig.command("start")
+    rig.wait_streaming("srt", "rtmp")
+    finish(report, rig)
+    recovery = start_again("after_clean_exit.ts")
+    report.check("knows a clean end", recovery["previous_run"] == {"result": "clean"}, recovery)
+    report.check("engine: clean exit", rig.stop_engine() == 0)
+
+
+def alarms_and_events(rig: Rig, report: Report) -> None:
+    """Every loss and every return is an alarm and an event, with the right beginning, end, and place."""
+    def alarms() -> set[tuple[str, str | None]]:
+        return {(alarm["code"], alarm.get("destination")) for alarm in rig.status()["alarms"]}
+
+    on_air(rig)
+    rig.wait_for(lambda: ("input_lost", None) in alarms(), 5, "alarm before the first picture")
+    rig.start_sender(60)
+    rig.wait_live()
+    rig.wait_for(lambda: alarms() == {("state_not_saved", None)}, 8, "alarms end")
+    rig.wait_for(lambda: "input_srt" in rig.status() and "srt" in rig.destination("srt"), 5, "SRT connections measured")
+    link = rig.status()["input_srt"]
+    report.check("input connection", link["latency_ms"] >= 200 and link["packets_dropped"] == 0, link)
+    report.check("RTMP has no SRT connection", "srt" not in rig.destination("rtmp"))
+
+    lost_at = time.time() * 1000
+    rig.signal("sender", signal.SIGKILL)
+    rig.signal("rtmp_server", signal.SIGKILL)
+    wanted = {("input_lost", None), ("not_live", None), ("destination_down", "rtmp")}
+    late = rig.wait_for(lambda: wanted <= alarms(), 12, "alarms of the loss")
+    began = {alarm["code"]: alarm["since_ms"] - lost_at for alarm in rig.status()["alarms"]}
+    report.check("each says when it began", all(-100 < began[code] < 7000 for code, _ in wanted), f"{late:.2f} s, {began}")
+    report.check("the other destination is well", ("destination_down", "srt") not in alarms())
+    rig.wait_exit("rtmp_server", 5)
+    rig.start_rtmp_server()
+    rig.start_sender(30)
+    rig.wait_live()
+    rig.wait_for(lambda: not wanted & alarms(), 15, "alarms end")
+
+    _, first = rig.request("GET", "/v1/events?limit=5")
+    events, page = list(first["events"]), first
+    while page["events"]:
+        _, page = rig.request("GET", f"/v1/events?limit=5&run_id={page['run_id']}&after={page['next_after']}")
+        events += page["events"]
+    ids = [event["id"] for event in events]
+    report.check("no event is lost or repeated between pages", ids == list(range(1, len(ids) + 1)), len(ids))
+    logged = [event["operation"] for event in map(json.loads, filter(lambda line: line.startswith("{"), rig.engine_log.read_text().splitlines()))]
+    kinds = [event["type"] for event in events]
+    report.check("the events are the log", kinds == logged[:len(kinds)], len(logged))
+    ends = {event["details"]["code"]: event["details"]["duration_ms"] for event in events if event["type"] == "alarm_cleared"}
+    report.check("each end says how long it lasted", all(ends.get(code, 0) > 500 for code, _ in wanted), ends)
+    _, other_run = rig.request("GET", "/v1/events?run_id=1&after=9")
+    report.check("a reader of another run starts over", other_run["events"][0]["id"] == 1)
+
+    _, config = rig.request("GET", "/v1/config")
+    _, info = rig.request("GET", "/v1/info")
+    report.check("configuration", config["destinations"][1]["key_env"] == "RTMP_KEY" and info["encoders"], info)
+    shown = json.dumps([config, info, events, rig.status()])
+    leaked = [name for name, secret in (("token", TOKEN), ("passphrase", PASSPHRASE), ("key", STREAM_KEY)) if secret in shown]
+    report.check("no secret in any answer", not leaked, leaked or "")
+    report.check("nothing without the token", rig.request("GET", "/v1/events", token="x" * 20)[0] == 401)
+    finish(report, rig)
+
+
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
     rig.start_rtmp_server()
@@ -963,6 +1078,8 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
         "fade_through_mapping": (fade_through_mapping, {}),
         "private_sound": (private_sound, {}),
         "kept_off_air": (kept_off_air, {"keeps_state": True}),
+        "crash_recovery": (crash_recovery, {"keeps_state": True}),
+        "alarms_and_events": (alarms_and_events, {}),
         "waiting_peers": (waiting_peers, {"is_output_listener": True}),
         "caller_input": (caller_input, {"calls_sender": True}),
         "full_range_input": (full_range_input, {}),
@@ -1004,7 +1121,7 @@ def main() -> int:
     args = parser.parse_args()
     available = scenarios(args.encoder)
     if args.skip_thread_stall:
-        del available["hanging_encoder"], available["stuck_encoder"]
+        del available["hanging_encoder"], available["stuck_encoder"], available["crash_recovery"]
     selected = args.scenario or list(available)
     unknown = set(selected) - set(available)
     if unknown:
