@@ -106,7 +106,7 @@ Each profile is encoded **once**, however many destinations use it.
 | Field | Meaning |
 |---|---|
 | `id` | Used by the API and the metrics |
-| `protocol` | `srt`, `rtmp`, or `ertmp` (Enhanced RTMP, for AV1) |
+| `protocol` | `srt`, `rtmp`, or `ertmp` (Enhanced RTMP, for H.265 and AV1) |
 | `url_env`, `key_env`, `passphrase_env` | Address, RTMP stream key, and SRT passphrase |
 | `video_profile` | One of the profiles above |
 | `tracks` | The audio mix: see [Audio matrix](audio-matrix.md). RTMP takes one track |
