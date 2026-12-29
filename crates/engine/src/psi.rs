@@ -94,16 +94,17 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     Some(pids)
 }
 
-/// Program clock reference in 27 MHz ticks, if the packet carries one.
+/// Program clock reference in 27 MHz ticks, if the packet carries a valid one.
 fn clock_reference(packet: &[u8]) -> Option<u64> {
     let has_adaptation = packet[3] & 0x20 != 0;
     let has_reference = has_adaptation && packet[4] >= 7 && packet[5] & 0x10 != 0;
-    has_reference.then(|| {
+    let extension = has_reference.then(|| u64::from(be16(packet, 10) & 0x01FF))?;
+    (extension < 300).then(|| {
         let base = (u64::from(u32::from_be_bytes([
             packet[6], packet[7], packet[8], packet[9],
         ])) << 1)
             | u64::from(packet[10] >> 7);
-        base * 300 + u64::from(be16(packet, 10) & 0x01FF)
+        base * 300 + extension
     })
 }
 
@@ -137,6 +138,11 @@ impl ProgramMapReader {
                 continue;
             }
             let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
+            // The sender's receiver marked it as damaged: not even its PID can be trusted.
+            if packet[1] & 0x80 != 0 {
+                at += PACKET_LEN;
+                continue;
+            }
             if self.clock_pid == Some(be16(&packet, 1) & 0x1FFF) {
                 if packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x80 != 0 {
                     found.discontinuity = true;
@@ -277,6 +283,12 @@ mod tests {
             reader.push(&[p.clone(), p].concat()).references,
             vec![last, last]
         );
+        let mut damaged = reference(0x100);
+        damaged[1] |= 0x80;
+        let mut impossible = reference(0x100);
+        impossible[11] = 0xFF;
+        let refused = reader.push(&[damaged, impossible].concat());
+        assert_eq!(refused, Found::default());
         let mut restart = reference(0x100);
         restart[5] |= 0x80;
         let found = reader.push(&[reference(0x100), restart].concat());
