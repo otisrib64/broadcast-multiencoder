@@ -378,8 +378,10 @@ impl Destination {
     fn run(self) {
         while let Ok(command) = self.commands.recv() {
             match command {
-                DestinationCommand::Action(DestinationAction::Stop) => {}
-                DestinationCommand::Action(_) => {
+                DestinationCommand::Action(
+                    DestinationAction::Stop | DestinationAction::Reconnect,
+                ) => {}
+                DestinationCommand::Action(DestinationAction::Start) => {
                     if self.stay_on_air().is_err() {
                         return;
                     }
@@ -457,7 +459,11 @@ impl Destination {
             self.open_inlet(&mut waiting);
         }
         let started = pipeline.set_state(gst::State::Playing);
-        (self.request_keyframe)();
+        // A listener asks when a receiver comes. Asking at every attempt to open a taken port would
+        // cost quality to the destinations that share the encoder.
+        if started.is_ok() && receivers.is_none() {
+            (self.request_keyframe)();
+        }
         let end = match started {
             Ok(_) => {
                 let mut session = Monitored {

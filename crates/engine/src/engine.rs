@@ -398,13 +398,16 @@ impl Engine {
             EngineCommand::SetAudioMapping { update } => {
                 let mut mapping = lock(&self.audio_mapping);
                 *mapping = mapping.updated(&update)?;
-                self.program.apply_mapping(&mapping, update.ramp_ms);
+                let is_changed = |id: &str| update.destinations.iter().any(|d| d.id == id);
+                self.program
+                    .apply_mapping(&mapping, update.ramp_ms, is_changed);
                 self.mapping_store.save(&mapping);
             }
             EngineCommand::ResetAudioMapping => {
                 let mut mapping = lock(&self.audio_mapping);
                 mapping.clone_from(self.mapping_store.configured());
-                self.program.apply_mapping(&mapping, DEFAULT_RAMP_MS);
+                self.program
+                    .apply_mapping(&mapping, DEFAULT_RAMP_MS, |_| true);
                 self.mapping_store.save(&mapping);
             }
             EngineCommand::Destination { id, action } => {
@@ -430,12 +433,17 @@ impl Engine {
     }
 
     fn command_destinations(&self, ids: &[String], action: DestinationAction) {
-        let is_stopped = action == DestinationAction::Stop;
         let send = || {
             let targets = self.destinations.iter();
             for target in targets.filter(|d| ids.contains(&d.inlet.status().id)) {
                 let _ = target.commands.send(DestinationCommand::Action(action));
             }
+        };
+        let is_stopped = match action {
+            DestinationAction::Start => false,
+            DestinationAction::Stop => true,
+            // Neither puts a stopped destination on air nor takes one off.
+            DestinationAction::Reconnect => return send(),
         };
         self.stop_store
             .record(ids.iter().map(String::as_str), is_stopped, send);
