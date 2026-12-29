@@ -14,6 +14,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - **An encoder stuck for good kept the engine from ending, so nothing restarted it.** The process now ends about 7 s after the encoder stops (`release_stuck` in the log).
 - **After a sender hung or its delay changed, the sound could stay up to 100 ms away from the picture for tens of seconds, and a lasting delay of 0.6 s could silence it for 8 s.** The arrival of the input was smoothed twice, here and in the demuxer. A clock that stepped back by less than 1 s had the same effect. Now sound and picture stay within 10 ms of each other in the same tests ([measurements](docs/measurements.md#late-sender)).
 - A destination that waits for a long picture delay is no longer reconnected.
+- **A destination that kept reconnecting cost the others picture quality.** Every attempt asked all encoders for an extra keyframe. Now it asks only its own.
+- A picture that Enhanced RTMP cannot carry is logged once, not once per frame, and the destination waits for the next keyframe.
+- When a thread does not end in time, the process leaves without running the destructors that could crash it.
+- Packets marked as damaged, and impossible clock values, are ignored when reading the input. A few late packets of a lost audio track no longer count as its return.
+- A program file that names a channel twice is refused when the two gains add up to more than +24 dB, as the API already did.
 - An edited program file no longer makes the storage of the audio mapping report `failed`.
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
 

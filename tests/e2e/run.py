@@ -95,6 +95,16 @@ def check_continuous(report: Report, name: str, capture: Path, interlaced: bool 
                      f"{line.packets} units, max step {line.max_gap_ms:.2f} ms, {line.non_monotonic_dts} regressions")
 
 
+def check_keyframe_pace(report: Report, name: str, capture: Path) -> None:
+    """A keyframe out of turn takes bits from the pictures around it."""
+    packets = json.loads(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "json", str(capture)],
+        capture_output=True, text=True, check=True, timeout=60).stdout)["packets"]
+    times = [float(packet["pts_time"]) for packet in packets if "K" in packet["flags"]]
+    steps = [later - earlier for earlier, later in zip(times, times[1:])]
+    report.check(f"{name}: regular keyframes", max(steps) - min(steps) < 0.02, f"every {min(steps):.2f} to {max(steps):.2f} s")
+
+
 def check_codec(report: Report, name: str, capture: Path, codec: str) -> None:
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "json", str(capture)],
@@ -398,6 +408,8 @@ def destination_loss(rig: Rig, report: Report) -> None:
     finish(report, rig)
     check_transport(report, capture)
     check_continuous(report, "SRT", capture)
+    if rig.codecs["SRT"] != rig.codecs["RTMP"]:  # Otherwise one encode serves both.
+        check_keyframe_pace(report, "SRT", capture)
     recordings = rig.rtmp_recordings()
     report.check("RTMP: reconnected with a new session", len(recordings) >= 3, f"{len(recordings)} recordings")
     check_continuous(report, "RTMP last session", recordings[-1], is_dts_recomputed=rig.is_rtmp_dts_recomputed)
