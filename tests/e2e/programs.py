@@ -29,6 +29,8 @@ from run import (PORTS_PER_SCENARIO, SETTLE_S, Report, check_channels, check_con
 
 BASE_PORT: Final[int] = 25000
 CHANNELS: Final[int] = 16
+# Only this input channel carries the beep that measures sync.
+BEEP_CHANNEL: Final[int] = 1
 SECOND_ORDER_AT_S: Final[float] = 9
 CRASH_AT_S: Final[float] = 16
 END_AT_S: Final[float] = 22
@@ -57,7 +59,8 @@ class Program:
 
 def random_order(source: random.Random) -> Order:
     channels = list(range(1, CHANNELS + 1))
-    return Order(tuple(source.sample(channels, CHANNELS)), tuple(source.sample(channels, 2)))
+    stereo = [BEEP_CHANNEL, source.choice(channels[1:])]
+    return Order(tuple(source.sample(channels, CHANNELS)), tuple(source.sample(stereo, 2)))
 
 
 def set_order(program: Program, order: Order) -> None:
@@ -103,7 +106,7 @@ def analyze(program: Program, is_crashed: bool) -> None:
         after = cut(path, at + SECOND_ORDER_AT_S + 1 + SETTLE_S, 4, f"{name}_second.ts")
         for label, part, order in (("first order", before, first), ("second order", after, second)):
             check_channels(report, f"{name}: {label}", part, expected_positions(order))
-            check_sync(report, f"{name}: {label}", part)
+            check_sync(report, f"{name}: {label}", part, beep_position=order.index(BEEP_CHANNEL))
 
 
 def for_each(programs: list[Program], action: Callable[[Program], None], at_once: int) -> None:

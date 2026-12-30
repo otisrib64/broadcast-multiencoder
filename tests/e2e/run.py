@@ -135,18 +135,20 @@ def check_channels(report: Report, name: str, capture: Path, expected: dict) -> 
     report.check(f"{name}: channel identity and level", ok, "" if ok else f"\n{output}")
 
 
-def measure_offsets(capture: Path) -> list[float]:
+def measure_offsets(capture: Path, beep_position: int = 0) -> list[float]:
     path = capture.with_suffix(".sync.json")
-    _, output = run_tool("measure_sync.py", str(capture), "--json", str(path))
+    _, output = run_tool("measure_sync.py", str(capture), "--json", str(path),
+                         "--position", str(beep_position))
     if not path.exists():
         raise CheckFailed(f"measure sync: {output}")
     return [pair["offset_ms"] for pair in json.loads(path.read_text())["pairs"]]
 
 
-def check_sync(report: Report, name: str, capture: Path, interlaced: bool = False, added_ms: float = 0) -> None:
+def check_sync(report: Report, name: str, capture: Path, interlaced: bool = False, added_ms: float = 0,
+               beep_position: int = 0) -> None:
     """The recorded feed itself measures 0 ms, so any offset is the engine's: frame lock moves
     the picture by at most 0.75 frame, the audio servo settles within 2 ms, and the meter resolves 1 ms."""
-    offsets = [o - added_ms for o in measure_offsets(capture)]
+    offsets = [o - added_ms for o in measure_offsets(capture, beep_position)]
     worst = max((abs(o) for o in offsets), default=float("inf"))
     detail = f"{len(offsets)} markers, error {min(offsets, default=0):+.1f}..{max(offsets, default=0):+.1f} ms"
     report.check(f"{name}: A/V sync ({added_ms:+.0f} ms requested)",
