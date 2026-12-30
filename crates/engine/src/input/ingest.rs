@@ -18,15 +18,15 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use serde_json::json;
 
-use crate::clock::{running_time_ns, ProgramClock};
-use crate::input_clock::InputClock;
-use crate::mixer::{route_to_bus, Route};
-use crate::program::{describe_error, lock, read_f32, ProgramFeed};
-use crate::psi::ProgramMapReader;
-use crate::servo::ClockServo;
+use crate::input::input_clock::InputClock;
+use crate::input::psi::ProgramMapReader;
+use crate::input::servo::ClockServo;
+use crate::input::stamp_guard::StampGuard;
+use crate::program::clock::{running_time_ns, ProgramClock};
+use crate::program::mixer::{route_to_bus, Route};
+use crate::program::pipeline::{describe_error, lock, read_f32, ProgramFeed};
 use crate::settings::{Endpoint, InputSource};
 use crate::srt_link::{self, Side};
-use crate::stamp_guard::StampGuard;
 
 const NEVER: i64 = -1;
 const SRT_SOURCE: &str = "srt";
@@ -764,7 +764,7 @@ impl AudioPlayback {
         samples: &[f32],
         at: i64,
         is_settling: bool,
-    ) -> Option<crate::servo::ServoBlock> {
+    ) -> Option<crate::input::servo::ServoBlock> {
         let channels = key.1;
         if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
             return None;
@@ -1013,7 +1013,7 @@ mod tests {
     fn rejects_a_different_capture_rate_before_conversion() {
         gst::init().unwrap();
         let cfg = ProgramConfig::from_yaml_str(include_str!(
-            "../../../config/examples/program-4x-8ch-cbr.yaml"
+            "../../../../config/examples/program-4x-8ch-cbr.yaml"
         ))
         .unwrap();
         for (num, den, ok) in [(60000, 1001, true), (60, 1, false)] {

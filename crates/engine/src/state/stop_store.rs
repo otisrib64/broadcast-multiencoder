@@ -13,8 +13,8 @@ use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::program::lock;
-use crate::state_file::{file_name, Writer, FILE_VERSION};
+use crate::program::pipeline::lock;
+use crate::state::state_file::{file_name, Writer, FILE_VERSION};
 
 #[derive(Serialize, Deserialize)]
 struct SavedStops {

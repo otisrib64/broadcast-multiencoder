@@ -9,7 +9,7 @@ use bme_core::PreviousRun;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::state_file::{file_name, warn, write_atomically, FILE_VERSION};
+use crate::state::state_file::{file_name, warn, write_atomically, FILE_VERSION};
 
 #[derive(Serialize, Deserialize)]
 struct SavedRun {

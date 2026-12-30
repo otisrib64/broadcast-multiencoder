@@ -26,7 +26,7 @@ At SDK level, check input detection support before enabling format notifications
 | Signal transitions | Pull and restore cable, change scan and rate, inject short relocks and audio-only loss. Record signal, first usable picture, actual frozen position, return count, sound and downstream continuity |
 | Shared resources | Start all 4 and 8 inputs in turn. Restart one engine and disconnect one cable while measuring the other programs. Track PCIe throughput, CPU, RAM, GPU, VRAM and late blocks for the [distribution cases](architecture.md#capacity-model) |
 
-The DeckLink session listens for bus errors and EOS. It bypasses SRT inactivity timeouts. Include a stalled capture with no error message to establish whether the device resumes or requires reopening. [Ingest supervision](../crates/engine/src/ingest.rs)
+The DeckLink session listens for bus errors and EOS. It bypasses SRT inactivity timeouts. Include a stalled capture with no error message to establish whether the device resumes or requires reopening. [Ingest supervision](../crates/engine/src/input/ingest.rs)
 
 ## Sizing
 

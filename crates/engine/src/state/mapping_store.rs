@@ -12,8 +12,8 @@ use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::program::lock;
-use crate::state_file::{file_name, warn, Writer, FILE_VERSION};
+use crate::program::pipeline::lock;
+use crate::state::state_file::{file_name, warn, Writer, FILE_VERSION};
 
 #[derive(Serialize, Deserialize)]
 struct SavedMapping {
@@ -172,7 +172,7 @@ mod tests {
     use bme_core::{AudioMappingUpdate, ProgramConfig};
     use std::path::PathBuf;
 
-    const YAML: &str = include_str!("../../../config/examples/program-4x-8ch-cbr.yaml");
+    const YAML: &str = include_str!("../../../../config/examples/program-4x-8ch-cbr.yaml");
 
     fn configured(yaml: &str) -> AudioMapping {
         AudioMapping::from_config(&ProgramConfig::from_yaml_str(yaml).expect("valid example"))

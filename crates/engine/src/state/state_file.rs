@@ -12,7 +12,7 @@ use bme_core::MappingStorage;
 use bme_service::{log_event, Level};
 use serde_json::json;
 
-use crate::program::lock;
+use crate::program::pipeline::lock;
 
 pub(crate) const FILE_VERSION: u32 = 1;
 

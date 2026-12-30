@@ -19,15 +19,15 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
-use crate::absent_tracks::AbsentTracks;
-use crate::av_sync::SyncMeter;
-use crate::clock::{running_time_ns, ProgramClock};
-use crate::contingency::{AirSwitch, Contingency, Medium, OnAir};
-use crate::encoder;
-use crate::mixer::TrackMixer;
-use crate::servo::ServoBlock;
-use crate::stamp_guard::MAX_LEAD_NS;
-use crate::timeline::{FrameLock, Stamp};
+use crate::input::servo::ServoBlock;
+use crate::input::stamp_guard::MAX_LEAD_NS;
+use crate::program::absent_tracks::AbsentTracks;
+use crate::program::av_sync::SyncMeter;
+use crate::program::clock::{running_time_ns, ProgramClock};
+use crate::program::contingency::{AirSwitch, Contingency, Medium, OnAir};
+use crate::program::encoder;
+use crate::program::mixer::TrackMixer;
+use crate::program::timeline::{FrameLock, Stamp};
 
 /// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
 const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
@@ -1053,7 +1053,7 @@ mod tests {
     fn freezes_on_the_configured_frame_and_keeps_no_more_than_it_needs() {
         gst::init().unwrap();
         let mut config = ProgramConfig::from_yaml_str(include_str!(
-            "../../../config/examples/program-example.yaml"
+            "../../../../config/examples/program-example.yaml"
         ))
         .unwrap();
         for frame in 1..=FREEZE_HISTORY {

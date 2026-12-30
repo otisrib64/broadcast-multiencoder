@@ -18,10 +18,10 @@ use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
 
-use crate::clock::ProgramClock;
-use crate::output_meter::{Arrival, OutputMeter};
-use crate::program::{AccessUnit, StreamKey};
-use crate::timeline::{Retimed, Retimer, NS_PER_MS, TIMELINE_ORIGIN_NS};
+use crate::output::output_meter::{Arrival, OutputMeter};
+use crate::program::clock::ProgramClock;
+use crate::program::pipeline::{AccessUnit, StreamKey};
+use crate::program::timeline::{Retimed, Retimer, NS_PER_MS, TIMELINE_ORIGIN_NS};
 
 const AAC_FRAME_NS: i64 =
     AAC_FRAME_SAMPLES as i64 * 1_000_000_000 / CANONICAL_AUDIO_SAMPLE_RATE_HZ as i64;
@@ -272,8 +272,8 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::program::lock;
-    use crate::timeline::Stamp;
+    use crate::program::pipeline::lock;
+    use crate::program::timeline::Stamp;
 
     const FRAME_NS: i64 = 20 * NS_PER_MS;
     const STALL_MS: u64 = 150;

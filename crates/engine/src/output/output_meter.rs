@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use bme_core::{OutputBufferConfig, OutputBufferStatus};
 
-use crate::program::{lock, StreamKey};
-use crate::timeline::NS_PER_MS;
+use crate::program::pipeline::{lock, StreamKey};
+use crate::program::timeline::NS_PER_MS;
 
 /// Starting an encoder takes longer than any later frame.
 const WARM_UP_NS: i64 = 5_000 * NS_PER_MS;

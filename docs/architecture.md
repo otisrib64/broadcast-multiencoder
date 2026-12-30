@@ -43,15 +43,15 @@ flowchart LR
 
 | Part | Source | Responsibility |
 |---|---|---|
-| Ingest | `ingest.rs`, `psi.rs` | DeckLink capture or SRT session, PID order and decode |
-| Input clock | `input_clock.rs` | Smooths the arrival of the sender's clock (pure, unit tested) |
-| Sync alarm | `av_sync.rs` | Compares internal timing corrections for audio and video |
-| Program | `program.rs`, `encoder.rs`, `mixer.rs` | Compositing, encoders, audio matrix |
-| Audio clock servo | `servo.rs` | Resamples decoded audio to stay on its timestamps (pure, unit tested) |
-| Timeline | `timeline.rs` | Frame lock, retiming, GOP-aware gate (pure, unit tested) |
-| Contingency | `contingency.rs` | What is on air (pure, unit tested) |
-| Fan-out | `fanout.rs`, `output_meter.rs` | Delay line, output buffer, and delivery |
-| Destination | `destination.rs` | Session, timeouts, backoff |
+| Ingest | `input/ingest.rs`, `input/psi.rs` | DeckLink capture or SRT session, PID order and decode |
+| Input clock | `input/input_clock.rs` | Smooths the arrival of the sender's clock (pure, unit tested) |
+| Sync alarm | `program/av_sync.rs` | Compares internal timing corrections for audio and video |
+| Program | `program/pipeline.rs`, `program/encoder.rs`, `program/mixer.rs` | Compositing, encoders, audio matrix |
+| Audio clock servo | `input/servo.rs` | Resamples decoded audio to stay on its timestamps (pure, unit tested) |
+| Timeline | `program/timeline.rs` | Frame lock, retiming, GOP-aware gate (pure, unit tested) |
+| Contingency | `program/contingency.rs` | What is on air (pure, unit tested) |
+| Fan-out | `output/fanout.rs`, `output/output_meter.rs` | Delay line, output buffer, and delivery |
+| Destination | `output/destination.rs` | Session, timeouts, backoff |
 
 ## Programs, encodes and destinations
 
@@ -63,7 +63,7 @@ A **configuration profile** names a recipe. For example, 1920×1080 at 60000/100
 
 ## Capacity model
 
-Assume one used video profile per program. Each SRT destination in the multichannel case takes eight AAC stereo pairs. The stereo case takes one pair per destination. Counts follow [plan_destinations](../crates/engine/src/engine.rs) and [build_track_encoder](../crates/engine/src/program.rs). Network examples assume 9 Mbps per unicast TS including audio, before IP, SRT and retransmissions.
+Assume one used video profile per program. Each SRT destination in the multichannel case takes eight AAC stereo pairs. The stereo case takes one pair per destination. Counts follow [plan_destinations](../crates/engine/src/engine.rs) and [build_track_encoder](../crates/engine/src/program/pipeline.rs). Network examples assume 9 Mbps per unicast TS including audio, before IP, SRT and retransmissions.
 
 | Programs | Local channels | Video encodes | Destinations | AAC encodes, stereo | AAC encodes, 16 channels | TS payload |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -80,15 +80,15 @@ The [density tests](measurements.md#density) used SRT and eight audio channels. 
 
 | Observed mechanism | Risk to verify | Experiment |
 |---|---|---|
-| [Destination](../crates/engine/src/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. The gate also checks 64 MiB aggregate queued payload before admission. An empty track suspends the stall timer only with an open gate | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
-| [Fan-out](../crates/engine/src/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 16384-unit channel now signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
-| [Program](../crates/engine/src/program.rs) branches have five-buffer video queues. A keyframe request targets all video encoders | A stalled branch can backpressure the common tee. Reconnects can alter GOPs on other profiles | Stall one encoder, then reconnect one destination repeatedly. Inspect sibling GOPs and output cadence |
+| [Destination](../crates/engine/src/output/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/program/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. The gate also checks 64 MiB aggregate queued payload before admission. An empty track suspends the stall timer only with an open gate | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
+| [Fan-out](../crates/engine/src/output/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 16384-unit channel now signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
+| [Program](../crates/engine/src/program/pipeline.rs) branches have five-buffer video queues. A keyframe request targets all video encoders | A stalled branch can backpressure the common tee. Reconnects can alter GOPs on other profiles | Stall one encoder, then reconnect one destination repeatedly. Inspect sibling GOPs and output cadence |
 | The watchdog checks every video and AAC encoder | A single stalled encoder still fails the whole program | Check progress per profile and per decoded receiver independently |
 | One process per program shares GPU, CPU, PCIe, NIC and card resources with peers | Saturation or a shared card profile change can disturb multiple programs | Load one program at a time and measure all others. Repeat with simultaneous reconnects |
 
 ### Memory and processing
 
-Raw audio is collected into float vectors, routed into bus buffers, mixed per track and serialized back into bytes. [Enhanced FLV](../crates/engine/src/enhanced_flv.rs) also materializes tag bytes. Video buffer copies can share payload memory. Count allocations, retained buffers and actual host/device transfers before estimating copy cost. At 1080p59.94, eight 8-bit 4:2:0 streams represent about 1.49 GB/s per raw pass. Ten retained frames per program represent about 249 MB total before padding and pool overhead.
+Raw audio is collected into float vectors, routed into bus buffers, mixed per track and serialized back into bytes. [Enhanced FLV](../crates/engine/src/output/enhanced_flv.rs) also materializes tag bytes. Video buffer copies can share payload memory. Count allocations, retained buffers and actual host/device transfers before estimating copy cost. At 1080p59.94, eight 8-bit 4:2:0 streams represent about 1.49 GB/s per raw pass. Ten retained frames per program represent about 249 MB total before padding and pool overhead.
 
 For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), preserve the source description and branch before irreversible downsampling. The first used encoder currently selects an 8-bit 4:2:0 canvas. A later 4:2:2 branch cannot recover discarded chroma. Compare scaling before and after rate reduction on progressive inputs. Check field handling separately. Keep device selection local to the program so future GPU placement can be evaluated independently of failover.
 
@@ -96,7 +96,7 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 
 - Within one engine, pipelines share a clock and base time. Each program starts its own timeline. Compare timestamps across programs only after establishing a common reference.
 - On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The demuxer sees only the sender's own clock: it has a filter of its own, and the correction goes on each unit after it. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
-- Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`servo.rs`).
+- Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`input/servo.rs`).
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
 - A frame may arrive up to **150 ms** (`input.reserve_ms`) after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
 - The program composes a frame as soon as all of its input is there, and waits up to the reserve when something is missing. The pace of the output therefore varies, unless the [output buffer](configuration.md#output_buffer) is on: then each unit leaves at a time that depends only on its timestamp.

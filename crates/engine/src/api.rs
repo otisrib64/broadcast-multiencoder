@@ -14,8 +14,8 @@ use bme_service::{protect, ApiToken};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 
-use crate::encoder;
 use crate::engine::Engine;
+use crate::program::encoder;
 
 /// Within the time that `bme-control` waits for a command.
 const SAVE_WAIT: Duration = Duration::from_secs(1);

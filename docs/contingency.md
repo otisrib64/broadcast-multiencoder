@@ -12,7 +12,7 @@
 - An engine starts on the slate: the live input has to prove itself first.
 - Black video or silent audio is **not** a signal failure.
 
-Implementation: `crates/engine/src/contingency.rs` decides; `program.rs` applies the decision to the compositor and mixer pads. The live and slate branches are always running, so the cut never waits for anything.
+Implementation: `crates/engine/src/program/contingency.rs` decides; `program/pipeline.rs` applies the decision to the compositor and mixer pads. The live and slate branches are always running, so the cut never waits for anything.
 
 Acceptance test: `tests/e2e/run.py input_loss` kills a real SRT sender and starts another. No video frame or AAC unit is missing from the outputs.
 

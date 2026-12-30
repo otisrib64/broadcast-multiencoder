@@ -1,41 +1,44 @@
 //! Live program engine: SRT or DeckLink ingest, slate contingency, one encode per profile,
 //! and isolated SRT/RTMP destinations.
 
-// Entry and orchestration
 pub mod api;
-mod clock;
 pub mod engine;
-
-// Ingest and clock
-mod ingest;
-mod input_clock;
-mod psi;
-mod servo;
-mod srt_link;
-mod stamp_guard;
-
-// Program and DSP
-mod absent_tracks;
-mod av_sync;
-mod contingency;
-mod encoder;
-mod mixer;
-mod program;
-mod timeline;
-
-// Fan-out and delivery
-mod destination;
-mod enhanced_flv;
-mod fanout;
-mod hevc_flv;
-mod output_meter;
-
-// Persistence
-mod mapping_store;
-pub mod run_record;
-mod state_file;
-mod stop_store;
-
-// Settings
 mod settings;
+mod srt_link;
+
+mod input {
+    pub(crate) mod ingest;
+    pub(crate) mod input_clock;
+    pub(crate) mod psi;
+    pub(crate) mod servo;
+    pub(crate) mod stamp_guard;
+}
+
+mod program {
+    pub(crate) mod absent_tracks;
+    pub(crate) mod av_sync;
+    pub(crate) mod clock;
+    pub(crate) mod contingency;
+    pub(crate) mod encoder;
+    pub(crate) mod mixer;
+    pub(crate) mod pipeline;
+    pub(crate) mod timeline;
+}
+
+mod output {
+    pub(crate) mod destination;
+    pub(crate) mod enhanced_flv;
+    pub(crate) mod fanout;
+    pub(crate) mod hevc_flv;
+    pub(crate) mod output_meter;
+}
+
+mod state {
+    pub(crate) mod mapping_store;
+    pub mod run_record;
+    pub(crate) mod state_file;
+    pub(crate) mod stop_store;
+}
+
 pub use settings::ensure_supported;
+pub use state::run_record;

@@ -8,7 +8,7 @@ use bme_core::VideoCodec;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::hevc_flv;
+use crate::output::hevc_flv;
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;

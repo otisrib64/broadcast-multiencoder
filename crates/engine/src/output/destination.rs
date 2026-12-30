@@ -21,12 +21,12 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::json;
 
-use crate::enhanced_flv;
-use crate::fanout::UnitConsumer;
-use crate::program::{describe_error, lock, AccessUnit, StreamKey};
+use crate::output::enhanced_flv;
+use crate::output::fanout::UnitConsumer;
+use crate::program::pipeline::{describe_error, lock, AccessUnit, StreamKey};
+use crate::program::timeline::{Gate, UnitKind};
 use crate::settings::Endpoint;
 use crate::srt_link::{self, Side};
-use crate::timeline::{Gate, UnitKind};
 
 const LINK_INTERVAL: Duration = Duration::from_secs(1);
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
@@ -212,7 +212,7 @@ impl UnitConsumer for Inlet {
 
 fn queue_pressure(ns: u64, bytes: u64) -> i64 {
     if bytes >= 64 * 1024 * 1024 {
-        return crate::timeline::CONGESTED_LEVEL_NS;
+        return crate::program::timeline::CONGESTED_LEVEL_NS;
     }
     i64::try_from(ns).unwrap_or(i64::MAX)
 }
@@ -721,7 +721,7 @@ mod tests {
             stream,
             caps: gst::Caps::new_empty_simple("video/x-av1"),
             buffer: gst::Buffer::from_slice([0u8; 4]),
-            stamp: crate::timeline::Stamp { pts: 7, dts: 7 },
+            stamp: crate::program::timeline::Stamp { pts: 7, dts: 7 },
             is_keyframe,
         };
         inlet.deliver(&unit(StreamKey::Video(0), true));

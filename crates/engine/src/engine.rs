@@ -20,17 +20,17 @@ use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
 
-use crate::av_sync::SyncAlarm;
-use crate::clock::ProgramClock;
-use crate::contingency::OnAir;
-use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
-use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
-use crate::ingest::{Ingest, IngestMonitor};
-use crate::mapping_store::MappingStore;
-use crate::output_meter::OutputMeter;
-use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
+use crate::input::ingest::{Ingest, IngestMonitor};
+use crate::output::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
+use crate::output::fanout::{Fanout, FanoutInput, UnitConsumer};
+use crate::output::output_meter::OutputMeter;
+use crate::program::av_sync::SyncAlarm;
+use crate::program::clock::ProgramClock;
+use crate::program::contingency::OnAir;
+use crate::program::pipeline::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
-use crate::stop_store::StopStore;
+use crate::state::mapping_store::MappingStore;
+use crate::state::stop_store::StopStore;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const ALARM_INTERVAL_MS: u64 = 250;
@@ -77,7 +77,7 @@ impl Engine {
     ) -> Result<Arc<Self>> {
         settings::ensure_supported(cfg)?;
         gst::init().context("initialize GStreamer")?;
-        program::check_elements(cfg)?;
+        pipeline::check_elements(cfg)?;
         let input = settings::input_endpoint(cfg, lookup)?;
         let clock = ProgramClock::start();
         let profiles = used_profiles(cfg);
