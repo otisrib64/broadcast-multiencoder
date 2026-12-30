@@ -1,4 +1,8 @@
+//! Parse one program before starting input, encoders and destinations.
 //! Start at `ProgramConfig::from_yaml_str` for parsing and validation.
+//! Fields ending in `_env` name environment variables read at engine startup.
+//! Names start with an uppercase ASCII letter or underscore. Subsequent
+//! characters can also be digits.
 //! The schema also covers settings reserved for future use. The engine checks
 //! which inputs and encoder settings it can run in `ensure_supported`.
 
@@ -17,28 +21,39 @@ use crate::media::{FrameRate, Resolution, VideoFormat};
 const DEFAULT_STEREO_AUDIO_KBPS: u32 = 192;
 const BACKOFF_JITTER: f64 = 0.2;
 
+/// One input, its shared audio channels and the outputs that use them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgramConfig {
+    /// Schema version. Only version 1 is accepted.
     pub config_version: u32,
     pub program: ProgramMeta,
     pub input: InputConfig,
+    /// Optional labels by program channel number, 1 to 64. A label can extend the
+    /// audio bus, the shared set of channels available to every destination.
     #[serde(default)]
     pub channels: BTreeMap<u16, String>,
+    /// Independent holds on encoded sound and picture, each 0 to 10,000 ms.
     #[serde(default)]
     pub delays: DelayConfig,
+    /// Optional fixed pacing of encoded media. Disabled by default.
     #[serde(default)]
     pub output_buffer: OutputBufferConfig,
     pub contingency: ContingencyConfig,
+    /// Defaults to resuming eligible destinations at startup.
     #[serde(default)]
     pub on_restart: RestartPolicy,
+    /// Recipes keyed by name. Destinations using the same key share one video encoder.
     pub video_profiles: BTreeMap<String, VideoProfile>,
+    /// At least one output. Each ID must be unique within the program.
     pub destinations: Vec<DestinationConfig>,
 }
 
+/// Identity used by control and by the engine’s restart files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgramMeta {
+    /// Nonempty ASCII letters, digits, hyphens or underscores.
     pub id: String,
     pub name: String,
 }
@@ -53,35 +68,41 @@ pub enum InputType {
     St2110,
 }
 
+/// Capture device or SRT connection and the expected layout of decoded media.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputConfig {
     #[serde(rename = "type")]
     pub input_type: InputType,
+    /// DeckLink device index, required for card input and forbidden otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_number: Option<u16>,
+    /// SRT connection role. Defaults to listener.
     #[serde(default)]
     pub mode: SrtMode,
-    /// UDP port for `mode: listener`.
+    /// Variable holding the UDP port, required for an SRT listener.
     #[serde(default)]
     pub port_env: Option<String>,
-    /// Remote `srt://` URL for `mode: caller`.
+    /// Variable holding the remote `srt://` URL, required for an SRT caller.
     #[serde(default)]
     pub url_env: Option<String>,
-    /// SRT AES passphrase. Without it, anyone reaching the port can feed the program.
+    /// Optional variable holding an SRT passphrase of 10 to 79 bytes.
     #[serde(default)]
     pub passphrase_env: Option<String>,
+    /// SRT receive window in milliseconds, 0 to 10,000. Defaults to 300.
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
-    /// How late a frame may arrive and still go on air. It adds latency only while something is
-    /// missing, or with the output buffer on.
+    /// Mixer timing allowance in milliseconds, 100 to 1,000. Defaults to 150.
+    /// The engine counts later arrivals and includes this budget in output pacing.
     #[serde(default = "default_reserve_ms")]
     pub reserve_ms: u32,
     pub video: InputVideoConfig,
+    /// Only mapped input tracks feed the mixer. Each program channel has at most one source.
     #[serde(default)]
     pub audio_map: Vec<AudioMapEntry>,
 }
 
+/// A listener accepts incoming senders. A caller connects to a remote sender.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SrtMode {
@@ -110,10 +131,12 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
+    /// True for either high dynamic range transfer function.
     pub fn is_hdr(self) -> bool {
         matches!(self, Self::HdrHlg | Self::HdrPq)
     }
 
+    /// Canonical configuration spelling, including when parsed from an alias.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bt709Limited => "bt709-limited",
@@ -123,16 +146,19 @@ impl ColorSpace {
     }
 }
 
+/// Picture size, frame rate, scan and color expected at the input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputVideoConfig {
     pub format: VideoFormat,
+    /// Order of the two fields when keeping interlaced video.
     #[serde(default)]
     pub field_order: FieldOrder,
     pub color: ColorSpace,
 }
 
-/// Field dominance of interlaced input; 1080-line broadcast is top field first.
+/// An interlaced frame has two fields of alternating lines. Tff displays the top
+/// field first (default) and Bff the bottom field first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldOrder {
@@ -142,22 +168,29 @@ pub enum FieldOrder {
 }
 
 impl InputVideoConfig {
+    /// Whether the declared format carries two fields per frame.
     pub fn is_interlaced(&self) -> bool {
         self.format.interlaced
     }
 }
 
+/// Route one input channel to a program channel. Source indices start at zero
+/// and program channel numbers start at one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioMapEntry {
-    /// Zero-based position among the program's audio PIDs in ascending PID order.
+    /// Zero-based position by ascending audio packet identifier (PID) for SRT.
+    /// Each PID identifies one stream in the incoming transport.
+    /// DeckLink carries all embedded channels on track zero.
     pub track: u16,
-    /// Zero-based channel inside the track.
+    /// Zero-based channel inside the track, 0 to 63 for SRT or 0 to 15 for DeckLink.
     pub channel: u16,
     /// One-based discrete program channel.
     pub to: u16,
 }
 
+/// Automatic recovery waits for stable pictures. Manual recovery needs an
+/// operator request to go live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryMode {
@@ -165,8 +198,7 @@ pub enum RecoveryMode {
     Manual,
 }
 
-/// What the engine does with the destinations when it starts. One that the operator stopped stays
-/// off air under both.
+/// Startup policy for destinations. Both choices respect restored operator stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartPolicy {
@@ -176,17 +208,22 @@ pub enum RestartPolicy {
     StayOffAir,
 }
 
+/// Decide what viewers see and hear when live pictures stop or return.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyConfig {
+    /// Omission enables the default freeze. Explicit null selects the slate on loss.
     #[serde(default = "default_freeze")]
     pub freeze: Option<FreezeConfig>,
-    /// PNG shown while the input is lost; black when absent.
+    /// Path to the standby picture (slate). The engine uses black without a PNG.
     #[serde(default)]
     pub slate: Option<String>,
+    /// Gap before leaving live video, 100 to 60,000 ms.
     pub failover_confirm_ms: u64,
+    /// Continuous input needed for automatic return from the slate, 100 to 60,000 ms.
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
+    /// Treatment of incoming sound during freeze or slate. Defaults to Preserve.
     #[serde(default)]
     pub audio: ContingencyAudio,
 }
@@ -195,12 +232,18 @@ fn default_freeze() -> Option<FreezeConfig> {
     Some(FreezeConfig::default())
 }
 
+/// Upper bound for both the retained frame position and the recovery count.
 pub const FREEZE_HISTORY: usize = 10;
 
+/// Hold a recent input picture until enough new frames arrive or the operator intervenes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FreezeConfig {
+    /// Count back from the newest frame, 1 to 10. Defaults to 1. With less history
+    /// the oldest available picture is used.
     pub frame: usize,
+    /// Consecutive input pictures needed for automatic return from freeze, 1 to 10.
+    /// Defaults to 5. Repeats generated by the mixer do not count.
     pub recovery_frames: usize,
 }
 
@@ -213,6 +256,7 @@ impl Default for FreezeConfig {
     }
 }
 
+/// Preserve keeps the live sound path open. Silence mutes it outside live video.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContingencyAudio {
@@ -221,6 +265,7 @@ pub enum ContingencyAudio {
     Silence,
 }
 
+/// Compressed video format sent to every destination using this profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
@@ -229,6 +274,7 @@ pub enum VideoCodec {
     Av1,
 }
 
+/// Implementation that turns raw pictures into the selected codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
@@ -239,6 +285,8 @@ pub enum VideoEncoder {
     Openh264,
 }
 
+/// Preserve keeps both fields at the input size and frame rate. Deinterlace
+/// composes one progressive picture per field before output rate conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterlacePolicy {
@@ -246,7 +294,8 @@ pub enum InterlacePolicy {
     Deinterlace,
 }
 
-/// The engine rejects CQP because it would ignore the target bitrate.
+/// CBR targets a constant bitrate. VBR allows a variable rate on NVENC.
+/// The engine rejects constant quantizer mode (CQP) because it ignores the bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateControlMode {
@@ -255,7 +304,8 @@ pub enum RateControlMode {
     Cqp,
 }
 
-/// The engine encodes only 4:2:0.
+/// Chroma sampling sets the resolution of color relative to brightness.
+/// The engine encodes only 4:2:0, with half the color resolution on each axis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChromaSubsampling {
@@ -265,6 +315,8 @@ pub enum ChromaSubsampling {
     Yuv444,
 }
 
+/// One video encoding recipe. The engine validates all recipes and builds only
+/// those selected by a destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoProfile {
@@ -277,20 +329,34 @@ pub struct VideoProfile {
     #[serde(default)]
     pub chroma: ChromaSubsampling,
     pub rate_control: RateControlMode,
+    /// Target video rate in kilobits per second, 1 to 1,000,000, excluding audio.
     pub bitrate_kbps: u32,
+    /// Decoder buffer model (VBV) expressed as 100 to 10,000 ms of video.
+    /// NVENC and x264 use 1,000 ms if omitted.
     #[serde(default)]
     pub vbv_buffer_ms: Option<u32>,
+    /// Group of pictures (GOP) length in frames, 1 to 600. A requested keyframe
+    /// can start a new group early.
     pub gop_frames: u32,
+    /// NVENC speed and quality setting, p1 through p7.
     pub preset: String,
+    /// NVENC tuning for quality (hq), low latency (ll) or ultra-low latency (ull).
     pub tune: String,
+    /// Pictures that can depend on later pictures in display order. Defaults to zero.
+    /// Maximum 7 for NVENC, 16 for x264 and zero for OpenH264.
     #[serde(default)]
     pub bframes: u8,
+    /// Frames of encoder lookahead requested, zero by default. Maximum 32 for
+    /// NVENC, 250 for x264 and zero for OpenH264.
     #[serde(default)]
     pub lookahead: u8,
+    /// None inherits the input color for destination checks.
     #[serde(default)]
     pub output_color: Option<ColorSpace>,
 }
 
+/// Classic RTMP uses H.264. Enhanced RTMP also carries H.265 or AV1.
+/// SRT outputs use a transport stream with H.264 or H.265.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationProtocol {
@@ -300,6 +366,7 @@ pub enum DestinationProtocol {
 }
 
 impl DestinationProtocol {
+    /// Lowercase protocol name used in configuration and errors.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rtmp => "rtmp",
@@ -309,28 +376,40 @@ impl DestinationProtocol {
     }
 }
 
+/// One independently controlled connection with a video profile and stereo mixes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationConfig {
+    /// Stable destination ID for commands and saved state. Same character rules as the program ID.
     pub id: String,
     pub protocol: DestinationProtocol,
+    /// Variable holding the destination URL, including any transport options.
     pub url_env: String,
+    /// Optional variable holding the stream key appended to an RTMP URL.
     #[serde(default)]
     pub key_env: Option<String>,
+    /// Optional variable holding an SRT passphrase of 10 to 79 bytes.
     #[serde(default)]
     pub passphrase_env: Option<String>,
+    /// Name of an entry in the program’s video profiles.
     pub video_profile: String,
+    /// Shorthand for consecutive stereo pairs. Mutually exclusive with nonempty tracks.
     #[serde(default)]
     pub audio_format: Option<AudioLayout>,
+    /// Optional fixed SRT transport rate in kbps. Must cover video plus audio
+    /// and at least 5% overhead. None selects variable transport rate.
     #[serde(default)]
     pub transport_bitrate_kbps: Option<u32>,
+    /// Explicit stereo mixes in delivery order. RTMP permits one track.
     #[serde(default)]
     pub tracks: Vec<AudioTrackMix>,
+    /// None uses a 1,000 ms initial retry and a 30,000 ms base cap for callers.
     #[serde(default)]
     pub reconnect: Option<ReconnectPolicy>,
 }
 
-/// Discrete multichannel layout: stereo AAC PID `k` carries channels `2k-1, 2k`.
+/// Pack consecutive program channels into stereo AAC pairs. Pair one carries
+/// channels 1 and 2 at unity gain. The layouts produce four or eight pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioLayout {
     #[serde(rename = "aac-4x2")]
@@ -340,6 +419,7 @@ pub enum AudioLayout {
 }
 
 impl AudioLayout {
+    /// Number of stereo tracks generated for this layout.
     pub fn stereo_pairs(self) -> u16 {
         match self {
             Self::Aac4x2 => 4,
@@ -348,17 +428,20 @@ impl AudioLayout {
     }
 }
 
+/// Compression used for a destination audio track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
     Aac,
 }
 
+/// One stereo output. Contributions on each side add together. An empty side is silent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioTrackMix {
     pub name: String,
     pub codec: AudioCodec,
+    /// Combined rate for the stereo pair, 32 to 512 kbps.
     pub bitrate_kbps: u32,
     #[serde(rename = "L", default)]
     pub left: Vec<ChannelContribution>,
@@ -366,17 +449,24 @@ pub struct AudioTrackMix {
     pub right: Vec<ChannelContribution>,
 }
 
+/// One source in the sum for the left or right output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelContribution {
+    /// One-based program channel up to the declared channel count.
     pub channel: u16,
+    /// Finite gain in decibels. Zero preserves amplitude. Each gain and the
+    /// combined gain for repeated channels must be at most +24 dB.
     pub gain_db: f64,
 }
 
+/// Exponential retry settings for outgoing connections. SRT listeners use separate waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectPolicy {
+    /// Positive first retry base in milliseconds, at most the maximum base.
     pub initial_backoff_ms: u64,
+    /// Upper bound before jitter. The final wait can exceed it.
     pub max_backoff_ms: u64,
 }
 
@@ -389,7 +479,8 @@ impl Default for ReconnectPolicy {
     }
 }
 
-/// Computes exponential reconnect backoff with cap and ±20% jitter.
+/// Return the retry wait in milliseconds. Attempts zero and one use the initial
+/// base. Double at most 20 times and cap the base before adding ±20% jitter.
 /// `jitter_unit` is in `[0.0, 1.0]` (`0.5` yields zero jitter).
 pub fn next_backoff_ms(policy: ReconnectPolicy, attempt: u32, jitter_unit: f64) -> u64 {
     let shift = attempt.saturating_sub(1).min(20);
@@ -420,7 +511,8 @@ fn discrete_pair(index: u16) -> AudioTrackMix {
 }
 
 impl ProgramConfig {
-    /// Parses and validates a program, trying JSON first and then YAML.
+    /// Parse and validate a program, trying JSON first and then YAML. If neither
+    /// parses, report the YAML error. Environment values are resolved later.
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
         // JSON object keys are strings, including numeric channel IDs.
         let cfg: Self = serde_json::from_str(raw)
@@ -430,7 +522,8 @@ impl ProgramConfig {
         Ok(cfg)
     }
 
-    /// Reads, parses, and validates a JSON or YAML program file from disk.
+    /// Read a UTF-8 file synchronously and validate its contents. Read errors
+    /// include the file path. Parse and configuration errors propagate.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path_ref = path.as_ref();
         let raw = fs::read_to_string(path_ref).map_err(|e| CoreError::Io {
@@ -453,8 +546,8 @@ impl ProgramConfig {
         max_named.max(max_mapped).max(2)
     }
 
-    /// Resolves a destination's audio into concrete stereo tracks:
-    /// explicit `tracks`, else the discrete `audio_format` pairs, else channels 1-2.
+    /// Use explicit tracks first, then the requested channel pairs. With neither,
+    /// send channels 1 and 2. Generated pairs use 192 kbps each.
     pub fn destination_tracks(&self, dest: &DestinationConfig) -> Vec<AudioTrackMix> {
         if !dest.tracks.is_empty() {
             return dest.tracks.clone();
@@ -470,7 +563,8 @@ impl ProgramConfig {
             .fold(0, |total, track| total.saturating_add(track.bitrate_kbps))
     }
 
-    /// Whether interlaced fields survive to the encoders. Mixed policies are rejected.
+    /// Whether interlaced fields survive to the encoders. Interlaced input requires
+    /// all profiles to agree on the policy.
     pub fn output_interlaced(&self) -> bool {
         self.input.video.is_interlaced()
             && self

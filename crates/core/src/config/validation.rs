@@ -1,5 +1,6 @@
 //! Check the parsed program before resolving endpoints or starting media.
 //! Checks run in order. The caller receives the first configuration error.
+//! A transport stream combines video, audio, timing and program tables.
 
 use std::collections::HashSet;
 
@@ -19,7 +20,8 @@ const MIN_CONFIRM_MS: u64 = 100;
 const MAX_CONFIRM_MS: u64 = 60_000;
 const MAX_GOP_FRAMES: u32 = 600;
 const MAX_INPUT_LATENCY_MS: u32 = 10_000;
-/// Decoding 1080i takes up to 66 ms; decoded frames beyond a second would not fit the queue.
+/// The minimum leaves room for decoding (up to 66 ms measured at 1080i).
+/// The maximum stays below the program’s raw video queue limit.
 const INPUT_RESERVE_MS: std::ops::RangeInclusive<u32> = 100..=1_000;
 const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
@@ -53,12 +55,13 @@ fn validate_channel(channel: u16) -> Result<(), CoreError> {
 
 fn min_transport_bitrate_kbps(video_kbps: u32, audio_kbps: u32) -> u32 {
     let elementary = u64::from(video_kbps) + u64::from(audio_kbps);
-    // Reserve at least 5% MPEG-TS packetization, PAT/PMT/PCR, and null-packet CBR headroom.
+    // Allow 5% for packet headers, program tables, clock references and padding.
     let required = (elementary.saturating_mul(105)).div_ceil(100);
     u32::try_from(required).unwrap_or(u32::MAX)
 }
 
 impl ProgramConfig {
+    /// Check the whole program, including unreferenced profiles, before resolving variables.
     pub(super) fn validate(&self) -> Result<(), CoreError> {
         for id in std::iter::once(&self.program.id).chain(self.destinations.iter().map(|d| &d.id)) {
             if id.is_empty()
@@ -95,6 +98,7 @@ impl ProgramConfig {
         self.validate_destinations()
     }
 
+    /// Check the device, variable names, timing budget and routes without opening the input.
     pub(super) fn validate_input(&self) -> Result<(), CoreError> {
         let input = &self.input;
         self.validate_input_device()?;
@@ -130,6 +134,8 @@ impl ProgramConfig {
                 format!("must be in {INPUT_RESERVE_MS:?}"),
             ));
         }
+        // Each input is expanded onto the shared bus before addition. Duplicate targets
+        // would let two sources feed the same program channel.
         let mut routed = HashSet::with_capacity(input.audio_map.len());
         for entry in &input.audio_map {
             validate_channel(entry.to)?;
