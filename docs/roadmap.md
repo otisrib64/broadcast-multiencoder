@@ -1,5 +1,7 @@
 # Roadmap and limitations
 
+For broadcast and project terms, see the [glossary](glossary.md).
+
 ## Status
 
 **Pre-release.** Four SRT programs with eight audio channels ran for 27 hours on one GPU and recovered from 162 injected failures. Eight programs ran in a separate density test. The [16-channel CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) failed all three content checks in 301 seconds at 1080p59.94. A short 720p replay passed. Physical SDI and the complete eight-program system await field evidence.

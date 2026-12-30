@@ -11,6 +11,8 @@
 | Mix audio channels per destination | [Audio matrix](audio-matrix.md) |
 | Know what viewers see when the input fails | [Contingency](contingency.md) |
 | Tune SRT and RTMP outputs | [Outputs](outputs-srt-rtmp.md) |
+| Diagnose failures and alarms | [Troubleshooting](troubleshooting.md) |
+| Look up broadcast and project terms | [Glossary](glossary.md) |
 | Check what to expect on air | [Known limitations](roadmap.md#known-limitations) |
 
 ## Integrators
@@ -26,6 +28,7 @@
 | I want to | Read |
 |---|---|
 | Find the code for a pipeline stage | [Architecture](architecture.md) and [repository map](../CONTRIBUTING.md#map-of-the-repository) |
+| Set up, build, test, and extend the repo | [Development](development.md) |
 | Understand the design decisions | [ADR 0001, media engine](adr/0001-media-engine.md) and [ADR 0002, live engine](adr/0002-live-engine-architecture.md) |
 | Review integration findings and release blockers | [Integration audit](integration-audit.md) |
 

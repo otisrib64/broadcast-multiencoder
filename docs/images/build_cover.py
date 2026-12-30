@@ -1,6 +1,10 @@
-"""Generate the README cover, the quality chart, and the social preview. Text becomes outlines because GitHub loads no web fonts.
+"""Generate the README cover, quality chart, and social preview HTML.
 
-uv run --with fonttools --with brotli docs/images/build_cover.py <fonts-dir>
+Converts text to SVG path outlines because GitHub loads no web fonts.
+Reads `barlow-condensed-700.woff2` and `barlow-500.woff2` from `<fonts-dir>`,
+writes `cover{,.pt-BR}.svg` and `quality{,.pt-BR}.svg` next to this script,
+and optionally writes a static 1280x640 HTML page to `sys.argv[2]`.
+Usage: uv run --with fonttools --with brotli docs/images/build_cover.py <fonts-dir> [out.html]
 """
 import sys
 from pathlib import Path
@@ -17,6 +21,7 @@ SANS = TTFont(FONTS / "barlow-500.woff2")
 GROUND, CHASSIS, SLOT, WHITE, SOFT = "#00214c", "#001533", "#0d2f5e", "#ffffff", "#b4c6de"
 CABLES = ["#ffffff", "#c9c9c9", "#e0d21a", "#16c8d2", "#1fc83c", "#d43bd4", "#ee3030", "#4d74ff"]
 
+# Cover SVG canvas and layout coordinates (SVG user units / pixels).
 WIDTH, HEIGHT = 1280, 580
 ENGINE_LEFT, ENGINE_RIGHT, FIRST_ROW, PITCH = 430, 806, 226, 32
 CHANNELS, OUTPUTS = 16, 4
@@ -42,8 +47,10 @@ QUALITY = [
     ("1080p59.94", "2 Mbps", [("H.264", "#e0d21a", 56.2, 56.7), ("H.265", "#16c8d2", 65.1, 65.8), ("AV1", "#1fc83c", 66.2, 66.9)]),
     ("720p59.94", "1 Mbps", [("H.264", "#e0d21a", 42.5, 43.6), ("H.265", "#16c8d2", 48.0, 52.1), ("AV1", "#1fc83c", 49.1, 52.3)]),
 ]
+# VMAF chart layout dimensions (SVG user units / pixels; score scale 0..100).
 QUALITY_HEIGHT, QUALITY_PITCH = 930, 390
 BAR_LEFT, BAR_WIDTH, BAR_HEIGHT = 92, 392, 32
+# Title strings repeat the VMAF numbers in QUALITY and must be updated alongside it.
 QUALITY_COPY = {
     "": {
         "title": "Picture quality in VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8. 1080p59.94 at 2 Mbps: H.264 56.2 and 56.7, H.265 65.1 and 65.8, AV1 66.2 and 66.9. 720p59.94 at 1 Mbps: H.264 42.5 and 43.6, H.265 48.0 and 52.1, AV1 49.1 and 52.3.",
@@ -63,6 +70,7 @@ QUALITY_COPY = {
 
 
 def text(font: TTFont, x: float, y: float, size: float, fill: str, value: str) -> str:
+    """Render `value` as a single SVG `<path>` of outlined glyphs positioned at baseline `(x, y)`."""
     glyphs, cmap = font.getGlyphSet(), font.getBestCmap()
     scale = size / font["head"].unitsPerEm
     pen = SVGPathPen(glyphs, ntos=lambda n: f"{n:.1f}".rstrip("0").rstrip("."))
@@ -74,21 +82,25 @@ def text(font: TTFont, x: float, y: float, size: float, fill: str, value: str) -
 
 
 def text_width(font: TTFont, size: float, value: str) -> float:
+    """Return the horizontal advance width (SVG units) of `value` rendered at `size`."""
     glyphs, cmap = font.getGlyphSet(), font.getBestCmap()
     return sum(glyphs[cmap[ord(char)]].width for char in value) * size / font["head"].unitsPerEm
 
 
 def curve(x1: float, y1: float, x2: float, y2: float) -> str:
+    """Return a horizontal cubic Bézier SVG path string connecting `(x1, y1)` to `(x2, y2)`."""
     middle = (x1 + x2) / 2
     return f"M{x1} {y1:.1f}C{middle} {y1:.1f} {middle} {y2:.1f} {x2} {y2:.1f}"
 
 
 def cable(path: str, color: str, width: float, delay: float) -> str:
+    """Draw a colored cable `<path>` plus an animated dark pulse overlay (`.s`) for signal flow."""
     return (f'<path d="{path}" stroke="{color}" stroke-width="{width}"/>'
             f'<path class="s" style="animation-delay:-{delay:.2f}s" d="{path}" stroke="{GROUND}" stroke-opacity=".45" stroke-width="{width + .5}"/>')
 
 
 def outputs(row: int, y: float, color: str) -> str:
+    """Draw the fan-out cables from engine row `row` to two paired trunks and four outputs."""
     step = (FAN_BOTTOM - FAN_TOP) / (len(CABLES) * OUTPUTS - 1)
     ends = [FAN_TOP + (row * OUTPUTS + i) * step for i in range(OUTPUTS)]
     pairs = [(ends[0] + ends[1]) / 2, (ends[2] + ends[3]) / 2]
@@ -98,6 +110,7 @@ def outputs(row: int, y: float, color: str) -> str:
 
 
 def meters(row: int, y: float, color: str) -> str:
+    """Draw 16 deterministic faux audio level meter bars across the chassis slot for one row."""
     bars = ""
     for channel in range(CHANNELS):
         x, seed = ENGINE_LEFT + 22 + channel * 21, (row * 7 + channel * 5) % 13
@@ -108,6 +121,7 @@ def meters(row: int, y: float, color: str) -> str:
 
 
 def cover(copy: dict, height: int, animated: bool) -> str:
+    """Build the full cover SVG document (`height` 580 for README, 640 for social preview)."""
     rows = [(i, FIRST_ROW + i * PITCH, color) for i, color in enumerate(CABLES)]
     inputs = "".join(cable(f"M0 {y}H{ENGINE_LEFT}", color, 9, i * .53) for i, y, color in rows)
     fans = "".join(outputs(i, y, color) for i, y, color in rows)
@@ -138,6 +152,7 @@ def cover(copy: dict, height: int, animated: bool) -> str:
 
 
 def score_bar(x: float, y: float, name: str, color: str, score: float, decimal: str) -> str:
+    """Draw one horizontal VMAF bar (0..100 scale) with label placed inside if it fits."""
     end, middle = x + BAR_WIDTH * score / 100, y + BAR_HEIGHT / 2
     flow = f"M{x + 212} {middle}H{end:.1f}" if end > x + 212 else ""
     fits = x + 12 + text_width(SANS, 17, name) < end - 6
@@ -150,6 +165,7 @@ def score_bar(x: float, y: float, name: str, color: str, score: float, decimal: 
 
 
 def quality(copy: dict) -> str:
+    """Build the full VMAF comparison chart SVG document for one language dictionary."""
     body = ""
     for place, ((raster, bitrate, codecs), verdict) in enumerate(zip(QUALITY, copy["verdicts"])):
         left, top = (54, 680)[place % 2], place // 2 * QUALITY_PITCH

@@ -1,6 +1,6 @@
 # Connecting your equipment
 
-What to type on each side. The engine's side was tested; the menus of other products come from their manuals, linked below, and **were not tested with this engine yet**. [Tell us](../CONTRIBUTING.md) what worked.
+What to type on each side. The engine's side was tested; the menus of other products come from their manuals, linked below, and **were not tested with this engine yet**. [Tell us](../CONTRIBUTING.md) what worked. For term definitions, see the [glossary](glossary.md).
 
 ## Three traps
 
@@ -20,11 +20,11 @@ The examples use a server at `192.0.2.10` whose program listens on UDP port 9001
 srt://192.0.2.10:9001?mode=caller&latency=300000&passphrase=your-passphrase
 ```
 
-Set OBS to 1920×1080, 59.94 fps, 48 kHz audio, and a 2 s keyframe interval. In the program file: `format: 1080p5994`. [OBS guide](https://obsproject.com/kb/srt-protocol-streaming-guide)
+Set OBS to 1920×1080, 59.94 fps, 48 kHz audio, and a 2 s keyframe interval. Notice that OBS puts `passphrase=` in the URL, whereas `bme-engine` keeps passphrases in `passphrase_env`. In the program file: `format: 1080p5994`. [OBS guide](https://obsproject.com/kb/srt-protocol-streaming-guide)
 
 ### FFmpeg
 
-FFmpeg does not keep an even pace when it reads a file: it strays by up to 0.5 s from its own clock. The engine keeps sound and picture together (at most 10 ms apart in our test), but skips a frame every few seconds. For a test, that is fine. For anything on air, use an encoder with a steady clock.
+FFmpeg does not keep an even pace when it reads a file: it strays by up to 0.5 s from its own clock. The engine keeps sound and picture together (at most 10 ms apart in our test), but skips a frame every few seconds. Real-time file replay flags help smooth output in tests, though FFmpeg is still not a substitute for an encoder with a steady hardware clock on air.
 
 ### vMix
 
@@ -45,7 +45,7 @@ The engine numbers the tracks by ascending PID. Check with `ffprobe` what your e
 
 ### YouTube, Facebook, Twitch, and others
 
-Use `protocol: rtmp`. The address goes in `url_env` and the stream key in `key_env`, never together. `rtmps://` addresses are encrypted, and the server's certificate is checked:
+Use `protocol: rtmp` (`ertmp` for H.265/AV1 has not been tested on YouTube yet; see [Which codec goes where](outputs-srt-rtmp.md#which-codec-goes-where)). The address goes in `url_env` and the stream key in `key_env`, never together. `rtmps://` addresses are encrypted, and the server's certificate is checked:
 
 ```
 PGM1_RTMP_A_URL=rtmps://a.rtmps.youtube.com:443/live2
@@ -66,8 +66,8 @@ Copy the address from the platform's own page, since it can change. For YouTube,
 
 | Receiver | It should |
 |---|---|
-| Waits (`listener`) | Have an open port. The engine calls: `srt://receiver:9001?mode=caller&latency=300` |
-| Calls (`caller`) | Call the engine, which waits: `srt://:9001?mode=listener&latency=300` |
+| Waits (`listener`) | Have an open port. Set the engine's `url_env` to `srt://receiver:9001?mode=caller&latency=300` (plus `passphrase_env` if encrypted) |
+| Calls (`caller`) | Receiver calls the engine. Set the engine's `url_env` to `srt://:9001?mode=listener&latency=300` (plus `passphrase_env` if encrypted) |
 
 In a container, a port on which the engine waits must also be in `ports:` with `/udp`.
 
@@ -81,10 +81,4 @@ The channels leave as stereo AAC tracks, in order ([why](outputs-srt-rtmp.md#srt
 
 ## It does not connect
 
-| You see | Look at |
-|---|---|
-| `input_last_frame_age_ms` stays `null`, slate on air | Firewall, UDP port, who calls whom, passphrase |
-| Input connects and drops every 8 s | Data without decodable video: wrong codec, or no keyframes |
-| `Unacceptable TLS certificate` | The address is not the platform's, or something intercepts the connection |
-| `'publish' cmd failed` | The server answered and refused: wrong or expired stream key |
-| Sound on the wrong channel | PID order: run `ffprobe` on the sender |
+See [Troubleshooting](troubleshooting.md#input-and-ingest) for connection failures, ingest timeouts, TLS/RTMP publish errors, and audio PID ordering.

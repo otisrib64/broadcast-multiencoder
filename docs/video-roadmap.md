@@ -1,5 +1,7 @@
 # Video engineering and qualification plan
 
+Intended for video engineers; see the [glossary](glossary.md) for core broadcast terms.
+
 The reference path is limited-range BT.709 SDR, 8-bit 4:2:0. Every new path must pass the reference regression suite alongside it. [Measured results](measurements.md) apply only to the machines, formats and durations listed there.
 
 ## Operational priorities

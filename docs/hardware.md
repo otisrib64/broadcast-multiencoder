@@ -1,5 +1,7 @@
 # Hardware
 
+For definitions of SDI, DeckLink, chroma subsampling, and interlacing terms, see the [glossary](glossary.md).
+
 ## What has been tested
 
 | | Status |

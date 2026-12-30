@@ -77,7 +77,7 @@ cd broadcast-multiencoder
 docker compose -f docker/compose.demo.yml up --build -d
 ```
 
-A primeira compilação leva vários minutos. Abra as duas transmissões e ouça uma de cada vez. O encoder codifica o vídeo uma vez para as duas transmissões. A [configuração da demonstração](config/examples/demo.yaml) mistura um pulso diferente em cada faixa de áudio.
+A primeira compilação leva vários minutos. O serviço `server` (MediaMTX) entrega as duas saídas RTMP por HTTP em `http://localhost:8888/live/...`. Abra as duas transmissões e ouça uma de cada vez. O encoder codifica o vídeo uma vez para as duas transmissões. A [configuração da demonstração](config/examples/demo.yaml) mistura um pulso diferente em cada faixa de áudio.
 
 - http://localhost:8888/live/portuguese — pulso lento
 - http://localhost:8888/live/english — pulso rápido
@@ -177,7 +177,7 @@ Se for usar um servidor com GPU, leia antes o [guia de hardware](docs/hardware.m
 
 ## Desenvolvimento
 
-Você precisa do Rust estável e dos pacotes de desenvolvimento do GStreamer, versão 1.24 ou mais nova.
+Você precisa do Rust estável (o CI fixa a versão `1.100.1`) e dos pacotes de desenvolvimento do GStreamer, versão 1.24 ou mais nova. Veja o [guia de desenvolvimento em inglês](docs/development.md) para preparação, opções de linha de comando e como estender testes, configuração ou alarmes.
 
 ```bash
 cargo fmt --all -- --check

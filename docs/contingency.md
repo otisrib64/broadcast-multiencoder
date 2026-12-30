@@ -12,24 +12,23 @@
 - An engine starts on the slate: the live input has to prove itself first.
 - Black video or silent audio is **not** a signal failure.
 
-Implementation: `crates/engine/src/program/contingency.rs` decides; `program/pipeline.rs` applies the decision to the compositor and mixer pads. The live and slate branches are always running, so the cut never waits for anything.
+Implementation: `crates/engine/src/program/contingency.rs` decides; `program/pipeline.rs` applies the decision to the compositor and mixer pads. The live and slate branches are always running, so the cut never waits for anything. For term definitions, see the [glossary](glossary.md).
 
 Acceptance test: `tests/e2e/run.py input_loss` kills a real SRT sender and starts another. No video frame or AAC unit is missing from the outputs.
 
 ## Freeze and recovery
 
-Omitting the freeze setting now selects the last picture. To use the previous picture, configure the program as follows and restart the engine.
+Omitting `freeze` selects the last picture. To use the previous picture, configure the program as follows and restart the engine.
 
-```json
-{
-  "contingency": {
-    "failover_confirm_ms": 1000,
-    "recovery_confirm_ms": 3000,
-    "recovery": "automatic",
-    "audio": "preserve",
-    "freeze": { "frame": 2, "recovery_frames": 5 }
-  }
-}
+```yaml
+contingency:
+  failover_confirm_ms: 1000
+  recovery_confirm_ms: 3000
+  recovery: automatic
+  audio: preserve
+  freeze:
+    frame: 2
+    recovery_frames: 5
 ```
 
 An empty freeze object selects frame 1 and recovery count 5. The compositor holds the most recent picture during the confirmation window. Once loss is confirmed, the engine holds the selected picture. Audio continues by default, even during a forced slate. Explicit `audio: silence` mutes in either contingency. Missing samples can still result in silence. Frame 1 is the latest, 2 the previous one, and 10 the oldest in the ten-frame history. If the history is shorter, the oldest available frame is used.

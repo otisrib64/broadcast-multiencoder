@@ -16,7 +16,7 @@ Open an issue with the version or commit, the configuration, and the engine log.
 
 1. Fork the repository and branch from `main`, for example `fix/srt-reconnect`.
 2. Add a test that fails without your change.
-3. Run the checks listed in the [README](README.md#development). CI repeats them and tests the production image end to end; everything must pass before a merge.
+3. Follow the [development guide](docs/development.md#test) to set up your environment and run all checks. CI repeats them and tests the production image end to end; everything must pass before a merge.
 4. Use [Conventional Commits](https://www.conventionalcommits.org/) in lowercase, for example `fix(engine): keep the session when audio tracks change`.
 5. Open the pull request and say what changed, why, and how you tested it.
 
@@ -38,7 +38,7 @@ Three rules protect whoever is on air:
 | [tests/media](tests/media/) | Generate test signals and measure channel identity and sync |
 | [tests/e2e](tests/e2e/) | Choose a scenario in [run.py](tests/e2e/run.py), see the processes in [rig.py](tests/e2e/rig.py) and the assertions in [checks.py](tests/e2e/checks.py) |
 | [bench](bench/README.md) | Qualify a host and compare encoders |
-| [docs](docs/README.md) | Operating guides, API, design decisions and results |
+| [docs](docs/README.md) | Operating guides, [development](docs/development.md), [glossary](docs/glossary.md), [troubleshooting](docs/troubleshooting.md), API, design decisions and results |
 
 ## License of contributions
 

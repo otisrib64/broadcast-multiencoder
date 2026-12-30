@@ -2,9 +2,9 @@
 
 ## SRT
 
-SRT is transport only: it carries MPEG-TS, and the receiver has to understand what is inside. Several audio channels travel as **stereo AAC tracks**, one PID each, in a fixed order: track 1 is channels 1–2, track 2 is channels 3–4, and so on. FFmpeg and MediaMTX read this layout. SMPTE 302M, Opus, and 8-channel AAC are not implemented.
+SRT is transport only: it carries MPEG-TS, and the receiver has to understand what is inside. Several audio channels travel as **stereo AAC tracks**, one PID each, in a fixed order: track 1 is channels 1–2, track 2 is channels 3–4, and so on. FFmpeg and [MediaMTX](glossary.md#broadcast-and-media-terms) (an open-source SRT/RTMP media server) read this layout. SMPTE 302M, Opus, and 8-channel AAC are not implemented. For other broadcast terms, see the [glossary](glossary.md).
 
-The address, in the environment variable, takes the usual SRT parameters: `srt://host:port?mode=caller&latency=300&streamid=…`. The passphrase has its own variable.
+The address, in the environment variable, takes the usual SRT parameters: `srt://host:port?mode=caller&latency=300&streamid=…` (`streamid` is an optional identifier servers use to route or label a stream). The passphrase has its own variable.
 
 With `mode=listener` (or no host: `srt://:9000`) the engine waits for the receiver to call. Until then the destination stays in `connecting`, and nothing is queued.
 
@@ -47,10 +47,10 @@ Each destination runs in its own pipeline: `stopped → connecting → streaming
 
 | Rule | Value |
 |---|---|
-| Not connected in time | 10 s; a listener waits forever |
+| Not connected in time | 10 s (60 s if starved — e.g. waiting for a delay line or first keyframe); a listener waits forever |
 | Connected but the peer accepts no bytes | 5 s. A delay that is filling up does not count |
-| Backoff | exponential with jitter, reset after 20 s of healthy streaming; at most 1 s for a listener |
-| Destination slower than the stream | above 2 s queued, everything up to the next keyframe is dropped and counted |
+| Backoff | exponential with ±20% jitter, reset after 20 s of healthy streaming; 200 ms for attempts 1–3, then 1 s for a listener |
+| Destination slower than the stream | at or above 2 s queued video or 64 MiB total queued bytes, everything up to the next keyframe is dropped and counted; reopens on a keyframe at ≤ 500 ms and < 64 MiB |
 
 A new session starts on a keyframe. Its audio may begin up to 0.4 s after the picture, because audio is held back until that keyframe. A failure on one destination never interrupts the others (`tests/e2e/run.py destination_loss`).
 
@@ -58,4 +58,4 @@ A new session starts on a keyframe. Its audio may begin up to 0.4 s after the pi
 
 With `transport_bitrate_kbps`, SRT carries a constant-muxrate MPEG-TS (null packets fill the rest). Packets leave in one burst per frame, not evenly spaced; the receiver's SRT window absorbs it.
 
-**Known problem: leave it out unless the receiver requires a constant rate.** When a still picture becomes busy, the clock of the MPEG-TS (PCR) runs up to about 1 s ahead of the frames, and a hardware receiver may drop them or lose sync. Without this option the clock stayed right in the same test.
+**Known problem: leave it out unless the receiver requires a constant rate.** When a still picture becomes busy, the clock of the MPEG-TS (PCR) runs up to about 1 s ahead of the frames, and a hardware receiver may drop them or lose sync. Without this option the clock stayed right in the same test. See [Troubleshooting](troubleshooting.md#outputs-and-network).

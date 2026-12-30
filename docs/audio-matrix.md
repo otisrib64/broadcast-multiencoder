@@ -35,7 +35,7 @@ destinations:
 ## Rules
 
 - Mixing runs in 32-bit floating point, so nothing clips inside.
-- What goes above full scale is clipped at the mixer and counted in audio_clipped_samples_total.
+- What goes above full scale is clipped at the mixer and counted in `audio_clipped_samples_total`.
 - There is no automatic gain, limiter, compressor, or loudness correction. Two channels at 0 dB add up: leave room.
 
 The end-to-end tests give each channel its own tone and look for exactly the expected tones, at the expected level, in every output.
@@ -75,6 +75,8 @@ Run `python3 tests/e2e/soak.py --encoder nvenc --channels 16 --seconds 97200 --f
 The analyzer inspects TS continuity, PCR and all eight AAC timelines. Deep checks sample tone identity and gain on all channels and measure flash/beep offset on the first audio pair. Fault windows are excluded from periodic content scoring. Separately inspect the last tone before loss, expected silence, first returned tone, channel order and offset after each recovery. Require no unexplained gaps, timestamp reversals, substitutions or level errors and absolute A/V error within the rig's 21 ms budget. Continuous per-channel PCM dropout analysis and per-pair flash markers remain qualification work.
 
 ## What synchronization would mean
+
+For general definitions of drift (`ppm`), clock servo, and `FrameLock`, see the [glossary](glossary.md). Cross-program synchronization would require settling each property below:
 
 - **A/V sync** measures the offset of the same event in picture and sound. Use a flash/beep at capture and after decoding. The current frame lock and audio servo operate inside one program.
 - **Inter-source alignment** requires a common physical event or a shared time reference. Equal local timestamps from two containers can describe different instants. Measure correlation with a shared impulse on both sources.
