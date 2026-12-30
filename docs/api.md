@@ -159,7 +159,7 @@ This covers the changes of single gains too. Delays and the slate still go back 
 | `destination_down` | critical | Off for more than 3 s, although nobody stopped it. `warning` until the first failure, as for a listener that waits for its first receiver |
 | `input_degraded` | warning | Sound is missing under a live picture, or the format is wrong |
 | `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart, while the input is on air |
-| `state_not_saved` | warning | A restart would lose the stops or the audio mapping |
+| `state_not_saved` | warning, critical | A restart would lose the audio mapping (`warning`), or put a stopped destination back on air (`critical`). Also when the disk takes more than 1 s to save |
 
 An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred.
 

@@ -12,8 +12,10 @@ const UNEVEN_NS: i64 = 50_000_000;
 /// An alarm stays on until the trouble has been gone for this long.
 const CALM_MS: u64 = 5_000;
 
+/// No frame or block of this sender yet.
+const UNKNOWN_SHIFT: i64 = i64::MIN;
+
 /// Written by the streaming threads, read by status and the supervisor.
-#[derive(Default)]
 pub struct SyncMeter {
     /// Presentation minus timestamp of the latest frame and of the latest audio block.
     video_shift_ns: AtomicI64,
@@ -24,7 +26,26 @@ pub struct SyncMeter {
     repeated_frames: AtomicU64,
 }
 
+impl Default for SyncMeter {
+    fn default() -> Self {
+        Self {
+            video_shift_ns: AtomicI64::new(UNKNOWN_SHIFT),
+            audio_shift_ns: AtomicI64::new(UNKNOWN_SHIFT),
+            jitter_ns: AtomicI64::default(),
+            clock_jumps: AtomicU64::default(),
+            skipped_frames: AtomicU64::default(),
+            repeated_frames: AtomicU64::default(),
+        }
+    }
+}
+
 impl SyncMeter {
+    pub fn forget_shifts(&self) {
+        self.video_shift_ns.store(UNKNOWN_SHIFT, Ordering::Relaxed);
+        self.audio_shift_ns.store(UNKNOWN_SHIFT, Ordering::Relaxed);
+        self.jitter_ns.store(0, Ordering::Relaxed);
+    }
+
     pub fn video_shifted(&self, shift_ns: i64, repeated: bool) {
         self.video_shift_ns.store(shift_ns, Ordering::Relaxed);
         self.repeated_frames
@@ -46,7 +67,12 @@ impl SyncMeter {
 
     /// Positive when the sound is late.
     fn offset_ns(&self) -> i64 {
-        self.audio_shift_ns.load(Ordering::Relaxed) - self.video_shift_ns.load(Ordering::Relaxed)
+        let audio = self.audio_shift_ns.load(Ordering::Relaxed);
+        let video = self.video_shift_ns.load(Ordering::Relaxed);
+        if audio == UNKNOWN_SHIFT || video == UNKNOWN_SHIFT {
+            return 0;
+        }
+        audio - video
     }
 
     pub fn status(&self, level: SyncLevel) -> InputSyncStatus {
@@ -85,8 +111,11 @@ impl SyncAlarm {
         self.level
     }
 
-    pub fn reset(&mut self) {
+    /// Back to steady; the level, only when it changed.
+    pub fn reset(&mut self) -> Option<SyncLevel> {
+        let was_steady = self.level == SyncLevel::Steady;
         self.change(SyncLevel::Steady);
+        (!was_steady).then_some(SyncLevel::Steady)
     }
 
     /// The new level, only when it changed.
@@ -149,6 +178,16 @@ mod tests {
             alarm.tick(0, meter);
             assert_eq!(alarm.level(), *expected, "case {index}");
         }
+    }
+
+    #[test]
+    fn measures_a_new_sender_only_against_itself() {
+        let meter = meter(300, 0, 60);
+        meter.forget_shifts();
+        meter.video_shifted(500 * MS, false);
+        assert_eq!(meter.status(SyncLevel::Steady).av_offset_ms, 0.0);
+        meter.audio_shifted(501 * MS);
+        assert_eq!(meter.status(SyncLevel::Steady).av_offset_ms, 1.0);
     }
 
     #[test]

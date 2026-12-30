@@ -126,7 +126,7 @@ impl Contingency {
             return self.mode == ContingencyMode::ForceLive && self.healthy_since_ms.is_some();
         }
         self.healthy_since_ms
-            .is_some_and(|since| now_ms - since >= self.recovery_confirm_ms)
+            .is_some_and(|since| now_ms.saturating_sub(since) >= self.recovery_confirm_ms)
     }
 }
 

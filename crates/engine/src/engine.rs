@@ -255,6 +255,10 @@ impl Engine {
         if *previous == on_air {
             return;
         }
+        if *previous == OnAir::Live {
+            // The next sender must not be measured against the last block of this one.
+            self.program.feed.sync.forget_shifts();
+        }
         *previous = on_air;
         self.program.set_on_air(on_air);
         let switches = self.slate_switches.fetch_add(1, Ordering::Relaxed) + 1;
@@ -271,14 +275,17 @@ impl Engine {
     }
 
     fn update_sync_alarm(&self) {
-        // Nothing to measure while nobody sees the input.
-        if *lock(&self.on_air) != OnAir::Live {
-            // The next sender must not inherit the alarm of this one.
-            lock(&self.sync_alarm).reset();
-            return;
-        }
         let meter = &self.program.feed.sync;
-        let Some(level) = lock(&self.sync_alarm).tick(self.clock.now_ms(), meter) else {
+        let is_live = *lock(&self.on_air) == OnAir::Live;
+        let mut alarm = lock(&self.sync_alarm);
+        let change = if is_live {
+            alarm.tick(self.clock.now_ms(), meter)
+        } else {
+            // Nobody sees the input, and the next sender must not inherit the alarm of this one.
+            alarm.reset()
+        };
+        drop(alarm);
+        let Some(level) = change else {
             return;
         };
         let severity = if level == SyncLevel::Steady {
@@ -316,9 +323,8 @@ impl Engine {
             return;
         }
         self.alarms_checked_ms.store(now, Ordering::Relaxed);
-        let now_ms = unix_ms();
-        let conditions = alarms::conditions(&self.status(), now_ms);
-        let changes = lock(&self.alarms).update(now_ms, conditions);
+        let conditions = alarms::conditions(&self.status(), unix_ms());
+        let changes = lock(&self.alarms).update(now, conditions);
         for change in changes {
             log_alarm(change);
         }
@@ -360,6 +366,11 @@ impl Engine {
 
     pub fn is_saving_stops(&self) -> bool {
         self.stop_store.storage() == MappingStorage::Saving
+    }
+
+    /// Whether anything that a restart must find is still on its way to the disk.
+    pub fn is_saving(&self) -> bool {
+        self.is_saving_stops() || self.mapping_store.storage() == MappingStorage::Saving
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -465,24 +476,28 @@ impl Engine {
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
-                *mapping = mapping.with_gain(&update)?;
+                // Saved first: a refused command must change nothing on air.
+                let next = mapping.with_gain(&update)?;
+                self.mapping_store.save(&next)?;
+                *mapping = next;
                 self.program.apply_gain(&update);
-                self.mapping_store.save(&mapping)?;
             }
             EngineCommand::SetAudioMapping { update } => {
                 let mut mapping = lock(&self.audio_mapping);
-                *mapping = mapping.updated(&update)?;
+                let next = mapping.updated(&update)?;
+                self.mapping_store.save(&next)?;
+                *mapping = next;
                 let is_changed = |id: &str| update.destinations.iter().any(|d| d.id == id);
                 self.program
                     .apply_mapping(&mapping, update.ramp_ms, is_changed);
-                self.mapping_store.save(&mapping)?;
             }
             EngineCommand::ResetAudioMapping => {
                 let mut mapping = lock(&self.audio_mapping);
-                mapping.clone_from(self.mapping_store.configured());
+                let configured = self.mapping_store.configured();
+                self.mapping_store.save(configured)?;
+                mapping.clone_from(configured);
                 self.program
                     .apply_mapping(&mapping, DEFAULT_RAMP_MS, |_| true);
-                self.mapping_store.save(&mapping)?;
             }
             EngineCommand::Destination { id, action } => {
                 if !self.destinations.iter().any(|d| d.inlet.status().id == id) {

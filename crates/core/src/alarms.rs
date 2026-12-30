@@ -56,7 +56,8 @@ impl AlarmCode {
 pub enum Severity {
     /// The audience is not affected yet.
     Warning,
-    /// The audience of at least one destination is affected.
+    /// The audience of at least one destination is affected, or a restart would put on air what the
+    /// operator stopped.
     Critical,
 }
 
@@ -97,6 +98,7 @@ struct Tracked {
     alarm: Alarm,
     /// The worst that was announced; `None` before the alarm is raised.
     announced: Option<Severity>,
+    first_seen_ms: u64,
     last_seen_ms: u64,
 }
 
@@ -107,7 +109,8 @@ pub struct AlarmBook {
 }
 
 impl AlarmBook {
-    /// `now_ms` is Unix time, and a clock set backwards starts the count again.
+    /// `now_ms` never jumps, unlike the Unix time in the alarms: a machine clock that is set must
+    /// neither raise nor end an alarm.
     pub fn update(&mut self, now_ms: u64, conditions: Vec<Alarm>) -> Vec<AlarmChange> {
         for condition in conditions {
             let known = self
@@ -123,6 +126,7 @@ impl AlarmBook {
                 None => self.tracked.push(Tracked {
                     alarm: condition,
                     announced: None,
+                    first_seen_ms: now_ms,
                     last_seen_ms: now_ms,
                 }),
             }
@@ -130,11 +134,9 @@ impl AlarmBook {
         let mut changes = Vec::new();
         self.tracked.retain_mut(|tracked| {
             let is_present = tracked.last_seen_ms == now_ms;
-            tracked.alarm.since_ms = tracked.alarm.since_ms.min(now_ms);
-            tracked.last_seen_ms = tracked.last_seen_ms.min(now_ms);
             let alarm = &tracked.alarm;
             if tracked.announced.is_none() {
-                let held_ms = now_ms.saturating_sub(alarm.since_ms);
+                let held_ms = now_ms.saturating_sub(tracked.first_seen_ms);
                 if is_present && held_ms >= alarm.code.raise_after_ms() {
                     tracked.announced = Some(alarm.severity);
                     changes.push(AlarmChange::Raised(alarm.clone()));
@@ -151,7 +153,7 @@ impl AlarmBook {
             }
             changes.push(AlarmChange::Cleared {
                 alarm: alarm.clone(),
-                duration_ms: tracked.last_seen_ms.saturating_sub(alarm.since_ms),
+                duration_ms: tracked.last_seen_ms.saturating_sub(tracked.first_seen_ms),
             });
             false
         });
@@ -163,6 +165,8 @@ impl AlarmBook {
         raised.map(|t| t.alarm.clone()).collect()
     }
 }
+
+const STOPS: &str = "stopped destinations";
 
 /// Everything wrong in `status`. A destination that the operator stopped is not wrong.
 pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
@@ -224,17 +228,26 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
     }
     let storages = [
         ("audio mapping", status.audio_mapping.storage),
-        ("stopped destinations", status.recovery.stops),
+        (STOPS, status.recovery.stops),
     ];
-    for (what, storage) in storages {
-        if matches!(storage, MappingStorage::Failed | MappingStorage::Disabled) {
-            let reason = format!("a restart would lose the {what}");
-            let alarm = program(AlarmCode::StateNotSaved, Severity::Warning, reason);
-            // One alarm for both, and the stops matter more.
-            found.retain(|a| a.code != AlarmCode::StateNotSaved);
-            found.push(alarm);
-        }
-    }
+    let unsaved = storages.into_iter().filter_map(|(what, storage)| {
+        let reason = match storage {
+            MappingStorage::Saved => return None,
+            // Normally for a few milliseconds, too short to be raised.
+            MappingStorage::Saving => format!("the disk is slow to save the {what}"),
+            MappingStorage::Failed | MappingStorage::Disabled => {
+                format!("a restart would lose the {what}")
+            }
+        };
+        let severity = if what == STOPS && storage == MappingStorage::Failed {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        };
+        Some(program(AlarmCode::StateNotSaved, severity, reason))
+    });
+    // One alarm for both; the last one wins a tie, and the stops matter more.
+    found.extend(unsaved.max_by_key(|alarm| alarm.severity));
     found.extend(status.destinations.iter().filter_map(|destination| {
         // A listener that waits for its first receiver has not lost anybody.
         let severity = if destination.failures_total == 0 {
@@ -298,14 +311,20 @@ mod tests {
     }
 
     #[test]
-    fn counts_again_when_the_clock_is_set_backwards() {
+    fn ignores_a_machine_clock_that_is_set() {
         let mut book = AlarmBook::default();
-        book.update(100_000, vec![down("srt", 100_000)]);
-        assert!(book.update(40_000, vec![down("srt", 40_000)]).is_empty());
-        let raised = book.update(43_000, vec![down("srt", 43_000)]);
-        assert_eq!(raised, [AlarmChange::Raised(down("srt", 40_000))]);
-        assert!(book.update(10_000, vec![]).is_empty());
-        assert_eq!(book.update(13_000, vec![]).len(), 1);
+        let began = down("srt", 900_000);
+        assert!(book.update(1_000, vec![began.clone()]).is_empty());
+        assert!(book.update(2_000, vec![down("srt", 990_000)]).is_empty());
+        let raised = book.update(4_000, vec![down("srt", 5)]);
+        assert_eq!(raised, [AlarmChange::Raised(began.clone())]);
+        assert!(book.update(5_000, vec![]).is_empty());
+        let duration_ms = 3_000;
+        let cleared = AlarmChange::Cleared {
+            alarm: began,
+            duration_ms,
+        };
+        assert_eq!(book.update(7_000, vec![]), [cleared]);
     }
 
     #[test]
