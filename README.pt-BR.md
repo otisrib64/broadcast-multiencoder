@@ -13,7 +13,7 @@ O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/)
 | Objetivo | Resultados até agora |
 |---|---|
 | **Estabilidade** | Em 27 h de teste, provocamos 162 falhas e o sistema se recuperou das 162. Quando uma entrada ou um destino falha, o programa continua |
-| **Distribuição** | Um programa alimenta vários destinos SRT e RTMP, cada um com a própria conexão e a própria mixagem de áudio |
+| **Capilaridade** | Um programa alimenta vários destinos SRT e RTMP, cada um com a própria conexão e a própria mixagem de áudio |
 | **Escalabilidade** | Precisa de mais um programa? Inicie outro container. Com [o preset ou codec certo](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti), 8 programas em 1080p59.94 rodaram juntos em uma RTX 4070 Ti |
 | **Áudio** | Até 64 canais discretos por programa, 8 nos testes longos. A meta é testar 16 canais por vários dias com sinal SDI real |
 | **Controle** | Destinos, ganhos, delays e mapa de áudio mudam no ar, por uma [API HTTP e WebSocket](docs/api.md). Métricas para o Prometheus |
@@ -133,7 +133,7 @@ flowchart LR
 
 Destinos com o mesmo perfil compartilham o vídeo codificado. O áudio pode ser mixado em estéreo ou seguir em canais separados. Os canais são discretos: têm número e nome, e nunca são tratados como surround. Os ganhos mudam no ar, sem estalo. [Matriz de áudio](docs/audio-matrix.md)
 
-## Testes com falhas provocadas
+## Testado na base da pancada
 
 Quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
 
