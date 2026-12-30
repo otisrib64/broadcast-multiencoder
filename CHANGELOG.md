@@ -4,6 +4,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Changed
+- The code is organized by stage of the signal (`input`, `program`, `output`, `state`), and the documents by reader: operators, integrators, and developers. Nothing changes in what the program does.
+
 ## [0.3.0] - 2026-12-30 (pre-release)
 
 What the operator stopped stays off air, alarms and events in the API, 16 channels with free mapping, H.265 and AV1 over Enhanced RTMP, and sound that stays with the picture when a sender hangs.

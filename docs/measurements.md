@@ -192,7 +192,7 @@ Twenty cases of hangs, delays, and clock jumps, 24 or 25 runs of each per versio
 
 **This was not the code of the release.** The battery ran on the revision `test: measure how many programs one card carries`. About 14 fixes came after it, from another review: requests for keyframes, alarms, the state on disk, and the way the engine ends. The release passed the unit tests, and the end-to-end tests of CI with software encoders.
 
-Still to run on the card with the release: `hanging_encoder`, which needs a faster machine than the virtual machine where it failed, `stuck_encoder`, and two hours of everything at once. Run them before you put 0.3.0 on air.
+Still to run on the card with the release: `hanging_encoder`, which needs a faster machine than the virtual machine where it failed, `stuck_encoder`, `uneven_sender` and `uneven_track`, which failed once in three runs on the same virtual machine, and two hours of everything at once. Run them before you put 0.3.0 on air.
 
 ## Memory after reconnections
 
