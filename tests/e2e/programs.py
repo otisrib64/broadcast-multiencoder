@@ -33,7 +33,7 @@ CHANNELS: Final[int] = 16
 BEEP_CHANNEL: Final[int] = 1
 SECOND_ORDER_AT_S: Final[float] = 9
 CRASH_AT_S: Final[float] = 16
-END_AT_S: Final[float] = 22
+END_AT_S: Final[float] = 38
 # Decoding eight recordings of 1080p at once would starve itself.
 ANALYSES: Final[int] = 3
 
@@ -55,6 +55,7 @@ class Program:
     first: Order
     second: Order
     capture: Path = Path()
+    after_crash: Path = Path()
 
 
 def random_order(source: random.Random) -> Order:
@@ -80,12 +81,14 @@ def crash_and_return(program: Program) -> None:
     for name in ("sender", "srt_receiver"):
         rig.signal(name, signal.SIGKILL)
         rig.wait_exit(name, 5)
-    rig.start_srt_receiver("after_crash.ts")
+    program.after_crash = rig.start_srt_receiver("after_crash.ts")
     time.sleep(0.5)
     rig.start_engine()
     rig.wait_streaming("srt", "rtmp")
     mapping = rig.status()["audio_mapping"]["destinations"]
     program.report.check("comes back with its order after a crash", mapping == program.second.mapping())
+    rig.start_sender(END_AT_S)
+    rig.wait_live()
 
 
 def analyze(program: Program, is_crashed: bool) -> None:
@@ -107,6 +110,15 @@ def analyze(program: Program, is_crashed: bool) -> None:
         for label, part, order in (("first order", before, first), ("second order", after, second)):
             check_channels(report, f"{name}: {label}", part, expected_positions(order))
             check_sync(report, f"{name}: {label}", part, beep_position=order.index(BEEP_CHANNEL))
+
+
+def analyze_return(program: Program) -> None:
+    """What the engine says about its order is not proof: it is heard in the recording."""
+    report, capture = program.report, program.after_crash
+    at = live_spans(report, "SRT after the crash", capture)[0][0]
+    part = cut(capture, at + 2 + SETTLE_S, 4, "after_crash_part.ts")
+    check_channels(report, "SRT after the crash", part, expected_positions(program.second.srt))
+    check_sync(report, "SRT after the crash", part, beep_position=program.second.srt.index(BEEP_CHANNEL))
 
 
 def for_each(programs: list[Program], action: Callable[[Program], None], at_once: int) -> None:
@@ -134,6 +146,7 @@ def run(programs: list[Program]) -> None:
     wait_until(END_AT_S)
     for_each(programs, lambda p: finish(p.report, p.rig), everyone)
     for_each(programs, lambda p: analyze(p, p is crashed), ANALYSES)
+    for_each([crashed], analyze_return, 1)
     for program in healthy:
         restarts = [e for e in program.rig.events("destination_state") if e["status"]["state"] == "reconnecting"]
         program.report.check("did not notice the crash of its neighbour", not restarts, len(restarts))
