@@ -3,16 +3,17 @@
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bme_control::{build_router, ControlStore, EngineClient};
 use bme_core::{
-    AudioMapping, AudioMappingStatus, DestinationState, DestinationStatus, EngineCommand,
-    EngineStatus, IngestHealth, MappingStorage, ProgramConfig,
+    Alarm, AlarmCode, AudioMapping, AudioMappingStatus, DestinationState, DestinationStatus,
+    EngineCommand, EngineStatus, IngestHealth, MappingStorage, ProgramConfig, Severity,
 };
+use bme_service::events::EventQuery;
 use bme_service::{protect, ApiToken};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -41,6 +42,7 @@ fn engine_status(program_id: &str) -> EngineStatus {
             bytes_sent_total: 1234,
             failures_total: 0,
             dropped_units_total: 0,
+            srt: None,
         })
         .collect();
     EngineStatus {
@@ -60,6 +62,9 @@ fn engine_status(program_id: &str) -> EngineStatus {
                 .destinations()
                 .to_vec(),
         },
+        recovery: Default::default(),
+        input_srt: None,
+        alarms: vec![],
     }
 }
 
@@ -99,8 +104,34 @@ async fn fake_command(
     Json(status.clone()).into_response()
 }
 
+/// Two events, of a run that began at 7.
+async fn fake_events(Query(query): Query<EventQuery>) -> Json<Value> {
+    let is_known = query.run_id == Some(7);
+    let events: Vec<_> = [1, 2]
+        .into_iter()
+        .filter(|id| !is_known || *id > query.after)
+        .map(|id| {
+            json!({
+                "id": id, "at_ms": 1000 + id, "level": "ERROR", "type": "alarm_raised",
+                "details": { "code": "input_lost" }
+            })
+        })
+        .collect();
+    Json(json!({ "run_id": 7, "events": events, "missed": 0, "next_after": 2 }))
+}
+
 /// Starts a fake engine and returns it with its base URL and server task.
 async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (engine, server) = serve_engine(program_id, listener);
+    (engine, url, server)
+}
+
+fn serve_engine(
+    program_id: &str,
+    listener: TcpListener,
+) -> (FakeEngine, tokio::task::JoinHandle<()>) {
     let engine = FakeEngine {
         status: Arc::new(Mutex::new(engine_status(program_id))),
         commands: Arc::default(),
@@ -111,15 +142,19 @@ async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::Joi
     let router = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/command", post(fake_command))
+        .route("/v1/config", get(|| async { Json(example_config()) }))
+        .route(
+            "/v1/info",
+            get(|| async { Json(json!({ "version": "fake" })) }),
+        )
+        .route("/v1/events", get(fake_events))
         .with_state(engine.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         axum::serve(listener, protect(router, Some(token())))
             .await
             .unwrap();
     });
-    (engine, url, server)
+    (engine, server)
 }
 
 fn store_for(engine_url: Option<&str>) -> ControlStore {
@@ -359,4 +394,171 @@ fn rejects_ambiguous_engine_wiring() {
     assert!(ControlStore::new(one, vec![client("other")]).is_err());
     assert!(ControlStore::new(one, vec![client("pgm1"), client("pgm1")]).is_err());
     assert!(ControlStore::new(&[cfg.clone(), cfg], vec![]).is_err());
+}
+
+#[tokio::test]
+async fn serves_every_operation_of_the_openapi_document() {
+    let document: Value =
+        serde_yaml_ng::from_str(include_str!("../openapi.yaml")).expect("valid YAML");
+    let paths = document["paths"].as_object().expect("paths");
+    // The program exists and has no engine, so nothing here is a 404 but an unknown path.
+    let store = store_for(None);
+    for (path, operations) in paths {
+        let uri = path
+            .replace("{id}", "pgm1")
+            .replace("{dest_id}", "rtmp-a")
+            .replace("{action}", "stop");
+        let methods = operations.as_object().expect("operations").keys();
+        for method in methods.filter(|key| *key != "parameters") {
+            if uri == "/api/v1/events/stream" {
+                continue;
+            }
+            let method: Method = method.to_uppercase().parse().unwrap();
+            let (status, _) = send(&store, method.clone(), &uri, None).await;
+            assert!(
+                status != StatusCode::NOT_FOUND && status != StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}: {status}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lists_the_alarms_of_every_program() {
+    let (engine, url, _server) = spawn_engine("pgm1").await;
+    engine.status.lock().unwrap().alarms = vec![Alarm {
+        code: AlarmCode::DestinationDown,
+        severity: Severity::Critical,
+        destination: Some("rtmp-a".into()),
+        reason: "refused".into(),
+        since_ms: 5,
+    }];
+    let store = store_for(Some(&url));
+    store.poll("pgm1").await;
+    let (_, body) = send(&store, Method::GET, "/api/v1/alarms", None).await;
+    let expected = json!([{
+        "program": "pgm1", "code": "destination_down", "severity": "critical",
+        "destination": "rtmp-a", "reason": "refused", "since_ms": 5
+    }]);
+    assert_eq!(parse(&body), expected);
+    let (_, metrics) = send(&store, Method::GET, "/metrics", None).await;
+    assert!(metrics.contains(
+        "bme_alarm_active{program=\"pgm1\",alarm=\"destination_down\",severity=\"critical\",destination=\"rtmp-a\"} 1"
+    ));
+}
+
+#[tokio::test]
+async fn keeps_the_time_at_which_an_engine_stopped_answering() {
+    let store = store_for(Some(UNUSED_ADDRESS));
+    store.poll("pgm1").await;
+    let (_, first) = send(&store, Method::GET, "/api/v1/alarms", None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    store.poll("pgm1").await;
+    let (_, second) = send(&store, Method::GET, "/api/v1/alarms", None).await;
+    let (first, second) = (parse(&first), parse(&second));
+    assert_eq!(first[0]["code"], "engine_unreachable");
+    assert!(first[0]["since_ms"].as_u64() > Some(0));
+    assert_eq!(first[0]["since_ms"], second[0]["since_ms"]);
+}
+
+#[tokio::test]
+async fn announces_once_that_an_engine_does_not_answer_and_when_it_does() {
+    let mut cfg = example_config();
+    cfg.program.id = "silent".into();
+    let id = cfg.program.id.clone();
+    let events = |kind: &str| {
+        let page = bme_service::events::history().page(0, None, 2_000);
+        let of_kind = |e: &&std::sync::Arc<bme_service::events::Event>| {
+            e.kind == kind && e.program.as_deref() == Some("silent")
+        };
+        page.events.iter().filter(of_kind).count()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let client = EngineClient::new(&id, &format!("http://{address}"), Some(token())).unwrap();
+    let store = ControlStore::new(&[cfg], vec![client]).unwrap();
+    store.poll(&id).await;
+    store.poll(&id).await;
+    assert_eq!((events("alarm_raised"), events("alarm_cleared")), (1, 0));
+    let _engine = serve_engine(&id, TcpListener::bind(address).await.unwrap());
+    store.poll(&id).await;
+    assert_eq!((events("alarm_raised"), events("alarm_cleared")), (1, 1));
+}
+
+#[tokio::test]
+async fn asks_the_engine_for_its_configuration() {
+    let (_engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    let uri = "/api/v1/programs/pgm1/config";
+    let (status, body) = send(&store, Method::GET, uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let config: ProgramConfig = serde_json::from_str(&body).expect("a program file");
+    assert_eq!(config, example_config());
+    let (_, body) = send(&store, Method::GET, "/api/v1/programs/pgm1/info", None).await;
+    assert_eq!(parse(&body)["version"], "fake");
+}
+
+/// Reads the stream until the wanted number of messages about `program` came.
+async fn read_stream(store: &ControlStore, last_id: Option<&str>, wanted: usize) -> Vec<Value> {
+    let mut request = Request::builder()
+        .uri("/api/v1/events/stream")
+        .header("authorization", format!("Bearer {TOKEN}"));
+    if let Some(id) = last_id {
+        request = request.header("last-event-id", id);
+    }
+    let app = build_router(store.clone(), Some(token()));
+    let response = app
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let mut text = String::new();
+    let mut found = Vec::new();
+    let read = async {
+        while found.len() < wanted {
+            let frame = body.frame().await.expect("endless").unwrap();
+            text.push_str(std::str::from_utf8(frame.data_ref().unwrap()).unwrap());
+            found = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(parse)
+                .filter(|event| event["program"] == "pgm1" && event["type"] == "alarm_raised")
+                .collect();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("events in time");
+    found
+}
+
+#[tokio::test]
+async fn copies_the_events_of_the_engine_once_and_streams_them() {
+    let (_engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    store.spawn_pollers();
+    let streamed = read_stream(&store, None, 2).await;
+    assert_eq!(streamed[0]["at_ms"], 1001);
+    assert_eq!(streamed[1]["details"]["code"], "input_lost");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    let (_, body) = send(&store, Method::GET, "/api/v1/events/history", None).await;
+    let page = parse(&body);
+    // The history is shared with the tests that run beside this one.
+    let is_alarm = |event: &&Value| {
+        event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
+    };
+    let alarms: Vec<_> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(is_alarm)
+        .collect();
+    assert_eq!(alarms.len(), 2, "copied once: {alarms:?}");
+
+    let last = format!("{}.{}", page["run_id"], streamed[0]["id"]);
+    let resumed = read_stream(&store, Some(&last), 1).await;
+    assert_eq!(resumed[0], streamed[1]);
 }

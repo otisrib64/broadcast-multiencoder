@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use bme_core::{
-    validate_delays, AudioMapping, AudioMappingStatus, CoreError, DelayConfig, DestinationAction,
-    EngineCommand, EngineStatus, FrameRate, LivenessMetrics, ProgramConfig, SyncLevel,
+    alarms, validate_delays, AlarmBook, AlarmChange, AudioMapping, AudioMappingStatus, CoreError,
+    DelayConfig, DestinationAction, EngineCommand, EngineStatus, FrameRate, LivenessMetrics,
+    MappingStorage, PreviousRun, ProgramConfig, RecoveryStatus, RestartPolicy, Severity, SyncLevel,
     VideoProfile, AAC_FRAME_SAMPLES, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_RAMP_MS,
 };
+use bme_service::events::unix_ms;
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
@@ -28,8 +30,10 @@ use crate::mapping_store::MappingStore;
 use crate::output_meter::OutputMeter;
 use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
+use crate::stop_store::StopStore;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
+const ALARM_INTERVAL_MS: u64 = 250;
 /// The encoder is clock-driven: silence this long means it is wedged.
 const ENCODER_STALL_MS: u64 = 5_000;
 const ENCODER_START_GRACE_MS: u64 = 15_000;
@@ -43,16 +47,22 @@ fn stalled(now: u64, last: i64) -> bool {
 }
 
 pub struct Engine {
-    program_id: String,
+    config: ProgramConfig,
+    previous_run: PreviousRun,
     clock: ProgramClock,
     program: Arc<ProgramPipeline>,
     on_air: Mutex<OnAir>,
     sync_alarm: Mutex<SyncAlarm>,
+    /// Input tracks that the log last named as missing.
+    missing_tracks: Mutex<Vec<usize>>,
     delays: Mutex<DelayConfig>,
     output_meter: Arc<OutputMeter>,
     /// Held while a change is applied and saved, so both always see the same order.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
+    stop_store: StopStore,
+    alarms: Mutex<AlarmBook>,
+    alarms_checked_ms: AtomicU64,
     fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
@@ -62,6 +72,23 @@ pub struct Engine {
     overflow: Arc<AtomicBool>,
     slate_switches: AtomicU64,
     shutdown: Arc<AtomicBool>,
+}
+
+fn log_alarm(change: AlarmChange) {
+    match change {
+        AlarmChange::Raised(alarm) => {
+            let level = match alarm.severity {
+                Severity::Warning => Level::Warn,
+                Severity::Critical => Level::Error,
+            };
+            log_event(level, "alarm_raised", json!(alarm));
+        }
+        AlarmChange::Cleared { alarm, duration_ms } => {
+            let mut details = json!(alarm);
+            details["duration_ms"] = json!(duration_ms);
+            log_event(Level::Info, "alarm_cleared", details);
+        }
+    }
 }
 
 fn frame_ns(rate: FrameRate) -> i64 {
@@ -97,6 +124,7 @@ impl Engine {
         cfg: &ProgramConfig,
         lookup: EnvLookup,
         state_dir: Option<&Path>,
+        previous_run: PreviousRun,
     ) -> Result<Arc<Self>> {
         settings::ensure_supported(cfg)?;
         gst::init().context("initialize GStreamer")?;
@@ -107,6 +135,8 @@ impl Engine {
         let (specs, tracks) = plan_destinations(cfg, &profiles, lookup)?;
         let (mapping_store, audio_mapping) =
             MappingStore::open(state_dir, &cfg.program.id, AudioMapping::from_config(cfg))?;
+        let ids: Vec<String> = cfg.destinations.iter().map(|d| d.id.clone()).collect();
+        let stop_store = StopStore::open(state_dir, &cfg.program.id, &ids)?;
 
         let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
@@ -135,7 +165,10 @@ impl Engine {
 
         let destinations = specs
             .into_iter()
-            .map(|spec| destination::spawn(spec, keyframe_requester(&program)))
+            .map(|spec| {
+                let requester = keyframe_requester(&program, Some(spec.video));
+                destination::spawn(spec, requester)
+            })
             .collect::<Result<Vec<_>>>()?;
         let output_meter = Arc::new(OutputMeter::new(cfg.output_buffer));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -154,7 +187,7 @@ impl Engine {
                 .iter()
                 .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
                 .collect(),
-            request_keyframe: keyframe_requester(&program),
+            request_keyframe: keyframe_requester(&program, None),
             progress: progress.clone(),
         };
         let fanout_thread = thread::Builder::new()
@@ -162,7 +195,7 @@ impl Engine {
             .spawn(move || fanout.run(receiver))?;
 
         program.play()?;
-        let monitor = Arc::new(IngestMonitor::new(clock.clone()));
+        let monitor = Arc::new(IngestMonitor::new(clock.clone(), &cfg.input.audio_map));
         let ingest_thread = Ingest::new(
             cfg,
             input,
@@ -173,15 +206,20 @@ impl Engine {
         .spawn(shutdown.clone())?;
 
         let engine = Arc::new(Self {
-            program_id: cfg.program.id.clone(),
+            config: cfg.clone(),
+            previous_run,
             clock,
             program,
             on_air: Mutex::new(OnAir::Slate),
             sync_alarm: Mutex::new(SyncAlarm::new(frame_ns(cfg.program_frame_rate()))),
+            missing_tracks: Mutex::default(),
             delays: Mutex::new(cfg.delays),
             output_meter,
             audio_mapping: Mutex::new(audio_mapping),
             mapping_store,
+            stop_store,
+            alarms: Mutex::default(),
+            alarms_checked_ms: AtomicU64::new(0),
             fanout: Mutex::new(sender),
             ingest: monitor,
             ingest_thread,
@@ -201,8 +239,11 @@ impl Engine {
             if let Some(error) = self.program.poll_error(SUPERVISOR_TICK) {
                 bail!("program pipeline: {error}");
             }
+            self.program.send_owed_keyframes();
             self.update_contingency();
             self.update_sync_alarm();
+            self.update_sound_alarm();
+            self.update_alarms();
             self.check_encoder_progress()?;
         }
         Ok(())
@@ -213,6 +254,10 @@ impl Engine {
         let on_air = self.program.feed.update_contingency(*previous);
         if *previous == on_air {
             return;
+        }
+        if *previous == OnAir::Live {
+            // The next sender must not be measured against the last block of this one.
+            self.program.feed.sync.forget_shifts();
         }
         *previous = on_air;
         self.program.set_on_air(on_air);
@@ -230,12 +275,17 @@ impl Engine {
     }
 
     fn update_sync_alarm(&self) {
-        // Nothing to measure while nobody sees the input.
-        if *lock(&self.on_air) != OnAir::Live {
-            return;
-        }
         let meter = &self.program.feed.sync;
-        let Some(level) = lock(&self.sync_alarm).tick(self.clock.now_ms(), meter) else {
+        let is_live = *lock(&self.on_air) == OnAir::Live;
+        let mut alarm = lock(&self.sync_alarm);
+        let change = if is_live {
+            alarm.tick(self.clock.now_ms(), meter)
+        } else {
+            // Nobody sees the input, and the next sender must not inherit the alarm of this one.
+            alarm.reset()
+        };
+        drop(alarm);
+        let Some(level) = change else {
             return;
         };
         let severity = if level == SyncLevel::Steady {
@@ -244,6 +294,40 @@ impl Engine {
             Level::Warn
         };
         log_event(severity, "input_sync", json!(meter.status(level)));
+    }
+
+    fn update_sound_alarm(&self) {
+        let Some(missing) = self.ingest.tracks_without_sound() else {
+            return;
+        };
+        let mut known = lock(&self.missing_tracks);
+        if *known == missing {
+            return;
+        }
+        let severity = if missing.is_empty() {
+            Level::Info
+        } else {
+            Level::Warn
+        };
+        log_event(
+            severity,
+            "input_sound",
+            json!({ "missing_tracks": missing }),
+        );
+        *known = missing;
+    }
+
+    fn update_alarms(&self) {
+        let now = self.clock.now_ms();
+        if now.saturating_sub(self.alarms_checked_ms.load(Ordering::Relaxed)) < ALARM_INTERVAL_MS {
+            return;
+        }
+        self.alarms_checked_ms.store(now, Ordering::Relaxed);
+        let conditions = alarms::conditions(&self.status(), unix_ms());
+        let changes = lock(&self.alarms).update(now, conditions);
+        for change in changes {
+            log_alarm(change);
+        }
     }
 
     fn encoded_age_ms(&self) -> Option<u64> {
@@ -272,7 +356,21 @@ impl Engine {
     }
 
     pub fn program_id(&self) -> &str {
-        &self.program_id
+        &self.config.program.id
+    }
+
+    /// The program file as loaded: it names the variables that hold secrets, never their values.
+    pub fn config(&self) -> &ProgramConfig {
+        &self.config
+    }
+
+    pub fn is_saving_stops(&self) -> bool {
+        self.stop_store.storage() == MappingStorage::Saving
+    }
+
+    /// Whether anything that a restart must find is still on its way to the disk.
+    pub fn is_saving(&self) -> bool {
+        self.is_saving_stops() || self.mapping_store.storage() == MappingStorage::Saving
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -280,7 +378,7 @@ impl Engine {
         let air = *lock(&self.on_air);
         let (open_fds, rss_bytes) = process_usage();
         EngineStatus {
-            program_id: self.program_id.clone(),
+            program_id: self.config.program.id.clone(),
             uptime_ms: now,
             delays: *lock(&self.delays),
             output_buffer: self.output_meter.status(),
@@ -313,15 +411,48 @@ impl Engine {
                 storage: self.mapping_store.storage(),
                 destinations: lock(&self.audio_mapping).destinations().to_vec(),
             },
+            recovery: RecoveryStatus {
+                on_restart: self.config.on_restart,
+                stops: self.stop_store.storage(),
+                previous_run: self.previous_run.clone(),
+            },
+            input_srt: self.ingest.srt_link(),
+            alarms: lock(&self.alarms).active(),
         }
+    }
+
+    /// Starts every destination, except those that the operator had stopped before the restart.
+    pub fn go_on_air(&self) -> Result<(), CoreError> {
+        if self.config.on_restart == RestartPolicy::StayOffAir {
+            log_event(Level::Warn, "waiting_for_operator", json!({}));
+            return Ok(());
+        }
+        let ids = self.destinations.iter().map(|d| d.inlet.status().id);
+        let (held, wanted): (Vec<_>, Vec<_>) = ids.partition(|id| self.stop_store.is_stopped(id));
+        if !held.is_empty() {
+            log_event(
+                Level::Warn,
+                "still_stopped",
+                json!({ "destinations": held }),
+            );
+        }
+        // Nothing to start is no decision of the operator: a damaged file must stay as it is.
+        if !wanted.is_empty() {
+            self.command_destinations(&wanted, DestinationAction::Start)?;
+        }
+        Ok(())
     }
 
     /// Applies one operator command, or explains why it cannot.
     pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
         log_event(Level::Info, "command", json!({ "request": command }));
+        // Accepted now, a stop could miss the disk, and the next run would undo it.
+        if self.shutdown.load(Ordering::Relaxed) {
+            return Err(CoreError::ShuttingDown);
+        }
         match command {
-            EngineCommand::Start => self.command_all(DestinationAction::Start),
-            EngineCommand::Stop => self.command_all(DestinationAction::Stop),
+            EngineCommand::Start => self.command_all(DestinationAction::Start)?,
+            EngineCommand::Stop => self.command_all(DestinationAction::Stop)?,
             EngineCommand::SetContingency { mode } => self.program.feed.set_contingency_mode(mode),
             EngineCommand::SetDelays { delays } => {
                 validate_delays(delays)?;
@@ -345,64 +476,101 @@ impl Engine {
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
-                *mapping = mapping.with_gain(&update)?;
+                // Saved first: a refused command must change nothing on air.
+                let next = mapping.with_gain(&update)?;
+                self.mapping_store.save(&next)?;
+                *mapping = next;
                 self.program.apply_gain(&update);
-                self.mapping_store.save(&mapping);
             }
             EngineCommand::SetAudioMapping { update } => {
                 let mut mapping = lock(&self.audio_mapping);
-                *mapping = mapping.updated(&update)?;
-                self.program.apply_mapping(&mapping, update.ramp_ms);
-                self.mapping_store.save(&mapping);
+                let next = mapping.updated(&update)?;
+                self.mapping_store.save(&next)?;
+                *mapping = next;
+                let is_changed = |id: &str| update.destinations.iter().any(|d| d.id == id);
+                self.program
+                    .apply_mapping(&mapping, update.ramp_ms, is_changed);
             }
             EngineCommand::ResetAudioMapping => {
                 let mut mapping = lock(&self.audio_mapping);
-                mapping.clone_from(self.mapping_store.configured());
-                self.program.apply_mapping(&mapping, DEFAULT_RAMP_MS);
-                self.mapping_store.save(&mapping);
+                let configured = self.mapping_store.configured();
+                self.mapping_store.save(configured)?;
+                mapping.clone_from(configured);
+                self.program
+                    .apply_mapping(&mapping, DEFAULT_RAMP_MS, |_| true);
             }
             EngineCommand::Destination { id, action } => {
-                let target = self.destinations.iter().find(|d| d.inlet.status().id == id);
-                let Some(target) = target else {
+                if !self.destinations.iter().any(|d| d.inlet.status().id == id) {
                     return Err(CoreError::invalid_field(
                         "destination",
                         format!("unknown '{id}'"),
                     ));
-                };
-                let _ = target.commands.send(DestinationCommand::Action(action));
+                }
+                self.command_destinations(&[id], action)?;
             }
         }
         Ok(())
     }
 
-    fn command_all(&self, action: DestinationAction) {
-        for destination in &self.destinations {
-            let _ = destination
-                .commands
-                .send(DestinationCommand::Action(action));
-        }
+    fn command_all(&self, action: DestinationAction) -> Result<(), CoreError> {
+        let ids: Vec<String> = self
+            .destinations
+            .iter()
+            .map(|d| d.inlet.status().id)
+            .collect();
+        self.command_destinations(&ids, action)
     }
 
-    /// Ends every destination cleanly, then releases the pipelines.
-    pub fn stop(&self, grace: Duration) {
+    fn command_destinations(
+        &self,
+        ids: &[String],
+        action: DestinationAction,
+    ) -> Result<(), CoreError> {
+        let send = || {
+            let targets = self.destinations.iter();
+            for target in targets.filter(|d| ids.contains(&d.inlet.status().id)) {
+                let _ = target.commands.send(DestinationCommand::Action(action));
+            }
+        };
+        let is_stopped = match action {
+            DestinationAction::Start => false,
+            DestinationAction::Stop => true,
+            // Neither puts a stopped destination on air nor takes one off.
+            DestinationAction::Reconnect => {
+                send();
+                return Ok(());
+            }
+        };
+        self.stop_store
+            .record(ids.iter().map(String::as_str), is_stopped, send)
+    }
+
+    /// Refuses commands from now on: one accepted while the process ends could miss the disk.
+    pub fn refuse_commands(&self) {
         self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
+    /// ended: with one left behind, a normal exit would race the destructors of its libraries.
+    pub fn stop(&self, grace: Duration) -> bool {
+        self.refuse_commands();
         for destination in &self.destinations {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }
-        let saver = self.mapping_store.close();
+        let savers = [self.mapping_store.close(), self.stop_store.close()];
         let worker = lock(&self.fanout_thread).take();
         let _ = lock(&self.fanout).try_send(FanoutInput::Shutdown);
         let has_finished = || {
             self.has_finished()
                 && worker.as_ref().is_none_or(|t| t.is_finished())
-                && saver.as_ref().is_none_or(|thread| thread.is_finished())
+                && savers.iter().flatten().all(|thread| thread.is_finished())
         };
         let deadline = std::time::Instant::now() + grace;
-        // Leaving a network thread behind would race the global destructors of libsrt and GnuTLS.
         while !has_finished() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if !has_finished() {
+        let is_complete = has_finished();
+        if !is_complete {
             let grace_ms = grace.as_millis() as u64;
             log_event(
                 Level::Warn,
@@ -416,6 +584,7 @@ impl Engine {
             }
         }
         self.program.stop();
+        is_complete
     }
 
     fn has_finished(&self) -> bool {
@@ -423,11 +592,19 @@ impl Engine {
     }
 }
 
-fn keyframe_requester(program: &Arc<ProgramPipeline>) -> Box<dyn Fn() + Send> {
+/// `None` asks the encoders of every video stream.
+fn keyframe_requester(
+    program: &Arc<ProgramPipeline>,
+    video: Option<StreamKey>,
+) -> Box<dyn Fn() + Send> {
     let program = Arc::downgrade(program);
+    let profile = video.and_then(|stream| match stream {
+        StreamKey::Video(index) => Some(index),
+        StreamKey::Audio(_) => None,
+    });
     Box::new(move || {
         if let Some(program) = program.upgrade() {
-            program.request_keyframe();
+            program.request_keyframe(profile);
         }
     })
 }
@@ -471,13 +648,14 @@ fn plan_destinations(
 
 /// Open descriptors and resident memory from procfs; zero where procfs is absent.
 fn process_usage() -> (u64, u64) {
-    const PAGE_BYTES: u64 = 4096;
+    // SAFETY: only reads a constant of the system.
+    let page_bytes = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
     let fds = std::fs::read_dir(Path::new("/proc/self/fd")).map_or(0, |dir| dir.count() as u64);
     let rss_pages = std::fs::read_to_string("/proc/self/statm")
         .ok()
         .and_then(|raw| raw.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or(0);
-    (fds, rss_pages * PAGE_BYTES)
+    (fds, rss_pages * page_bytes)
 }
 
 #[cfg(test)]

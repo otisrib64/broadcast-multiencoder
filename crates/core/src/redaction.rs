@@ -4,13 +4,14 @@ use regex::Regex;
 
 fn userinfo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(://)([^/@\s\x22']+)@").expect("valid userinfo regex"))
+    RE.get_or_init(|| Regex::new(r"(://)([^/\s\x22']+)@").expect("valid userinfo regex"))
 }
 
 fn srt_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(passphrase|streamid)=([^&\s\x22']+)").expect("valid srt secret regex")
+        Regex::new(r#"(?i)(passphrase|streamid)=("[^"]*"|'[^']*'|[^&\s"']+)"#)
+            .expect("valid srt secret regex")
     })
 }
 
@@ -64,6 +65,16 @@ mod tests {
                 "failed at rtmp://cdn.example/live?auth=t0ken-1",
                 "failed at rtmp://cdn.example/live?[REDACTED]",
                 "t0ken-1",
+            ),
+            (
+                "bad option srt_passphrase=\"correct horse battery\" given",
+                "bad option srt_passphrase=[REDACTED] given",
+                "horse",
+            ),
+            (
+                "auth rtmp://operator:p@ss123@ingest.local/live/key99",
+                "auth rtmp://[REDACTED]@ingest.local/live/[REDACTED]",
+                "ss123",
             ),
         ];
 

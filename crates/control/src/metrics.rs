@@ -2,9 +2,9 @@
 
 use std::fmt::Write;
 
-use bme_core::{DestinationState, DestinationStatus, EngineStatus, IngestHealth};
+use bme_core::{DestinationState, DestinationStatus, EngineStatus, IngestHealth, SrtLinkStatus};
 
-use crate::{EngineLink, ProgramSummary};
+use crate::{EngineLink, ProgramAlarm, ProgramSummary};
 
 const DESTINATION_STATES: [&str; 5] = [
     "stopped",
@@ -61,7 +61,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-const PROGRAM_METRICS: [ProgramMetric; 25] = [
+const PROGRAM_METRICS: [ProgramMetric; 28] = [
     (
         "bme_engine_uptime_ms",
         "gauge",
@@ -177,6 +177,24 @@ const PROGRAM_METRICS: [ProgramMetric; 25] = [
         |s| Some(s.input_sync.frames_repeated_total),
     ),
     (
+        "bme_input_srt_rtt_ms",
+        "gauge",
+        "Round trip time of the SRT input; absent while nobody sends.",
+        |s| s.input_srt.map(|link| link.rtt_ms.round() as u64),
+    ),
+    (
+        "bme_input_srt_packets_lost",
+        "gauge",
+        "Packets lost and asked for again since the sender connected.",
+        |s| s.input_srt.map(|link| link.packets_lost),
+    ),
+    (
+        "bme_input_srt_packets_dropped",
+        "gauge",
+        "Packets given up as too late since the sender connected.",
+        |s| s.input_srt.map(|link| link.packets_dropped),
+    ),
+    (
         "bme_audio_encoder_drops_total",
         "counter",
         "Audio blocks dropped before AAC encoding.",
@@ -236,6 +254,41 @@ const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
         |d| d.dropped_units_total,
     ),
 ];
+
+type LinkMetric = (&'static str, &'static str, fn(&SrtLinkStatus) -> u64);
+
+const DESTINATION_LINKS: [LinkMetric; 3] = [
+    (
+        "bme_destination_srt_rtt_ms",
+        "Round trip time of an SRT destination; absent while nothing is connected.",
+        |link| link.rtt_ms.round() as u64,
+    ),
+    (
+        "bme_destination_srt_packets_lost",
+        "Packets the receiver asked for again since it connected.",
+        |link| link.packets_lost,
+    ),
+    (
+        "bme_destination_srt_packets_dropped",
+        "Packets given up as too late since the receiver connected.",
+        |link| link.packets_dropped,
+    ),
+];
+
+fn active_alarms(programs: &[ProgramSummary]) -> Vec<Sample> {
+    let alarms = programs.iter().flat_map(ProgramSummary::alarms);
+    let samples = alarms.map(|ProgramAlarm { program, alarm }| Sample {
+        labels: format!(
+            "program=\"{}\",alarm=\"{}\",severity=\"{}\",destination=\"{}\"",
+            escape_label(&program),
+            alarm.code.as_str(),
+            alarm.severity.as_str(),
+            escape_label(alarm.destination.as_deref().unwrap_or(""))
+        ),
+        value: 1,
+    });
+    samples.collect()
+}
 
 fn live_destinations(programs: &[ProgramSummary]) -> Vec<(String, &DestinationStatus)> {
     programs
@@ -310,6 +363,13 @@ pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
             .collect();
         family(&mut out, name, kind, help, samples);
     }
+    family(
+        &mut out,
+        "bme_alarm_active",
+        "gauge",
+        "1 for each alarm that is active now.",
+        active_alarms(programs),
+    );
     render_configured_bitrates(&mut out, programs);
 
     let destinations = live_destinations(programs);
@@ -338,6 +398,18 @@ pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
             })
             .collect();
         family(&mut out, name, "counter", help, samples);
+    }
+    for (name, help, value) in DESTINATION_LINKS {
+        let samples = destinations
+            .iter()
+            .filter_map(|(labels, d)| {
+                d.srt.as_ref().map(|link| Sample {
+                    labels: labels.clone(),
+                    value: value(link),
+                })
+            })
+            .collect();
+        family(&mut out, name, "gauge", help, samples);
     }
     out
 }

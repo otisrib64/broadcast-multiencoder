@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use bme_core::{
     DestinationAction, DestinationProtocol, DestinationState, DestinationStatus, ReconnectPolicy,
-    VideoCodec,
+    SrtLinkStatus, VideoCodec,
 };
 use bme_service::{log_event, Level};
 use gstreamer as gst;
@@ -25,10 +25,15 @@ use crate::enhanced_flv;
 use crate::fanout::UnitConsumer;
 use crate::program::{describe_error, lock, AccessUnit, StreamKey};
 use crate::settings::Endpoint;
+use crate::srt_link::{self, Side};
 use crate::timeline::{Gate, UnitKind};
 
+const LINK_INTERVAL: Duration = Duration::from_secs(1);
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Our own delay may hold back what a connection needs to begin, but not for this long. Longer than
+/// the longest delay and GOP together.
+const STARVED_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Connected but no byte accepted by the peer for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Streaming this long proves the destination healthy and resets the backoff.
@@ -105,6 +110,7 @@ pub struct Inlet {
     bytes_this_session: AtomicU64,
     failures: AtomicU64,
     dropped_units: AtomicU64,
+    srt: Mutex<Option<SrtLinkStatus>>,
 }
 
 impl Inlet {
@@ -116,6 +122,7 @@ impl Inlet {
             bytes_sent_total: finished + self.bytes_this_session.load(Ordering::Relaxed),
             failures_total: self.failures.load(Ordering::Relaxed),
             dropped_units_total: self.dropped_units.load(Ordering::Relaxed),
+            srt: *lock(&self.srt),
         }
     }
 
@@ -164,6 +171,7 @@ impl UnitConsumer for Inlet {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let previous_origin = session.origin_ns;
         let origin = if self.is_rebased {
             *session.origin_ns.get_or_insert(unit.stamp.dts)
         } else {
@@ -178,6 +186,10 @@ impl UnitConsumer for Inlet {
         let (mut buffer, caps) = match session.muxable(unit, self.enhanced) {
             Ok(muxable) => muxable,
             Err(err) => {
+                // Nothing can follow a refused picture until the next keyframe. An open gate would
+                // log every frame, and queue sound for a muxer that waits for the picture.
+                session.gate = Gate::AwaitingKeyframe;
+                session.origin_ns = previous_origin;
                 self.dropped_units.fetch_add(1, Ordering::Relaxed);
                 let reason = format!("{err:#}");
                 log_event(
@@ -212,6 +224,45 @@ fn closes_a_congested_gate_even_without_video_duration() {
     assert_ne!(gate, Gate::Open);
     assert!(!gate.admit(&UnitKind::Audio, 0));
     assert!(gate.admit(&UnitKind::Keyframe, 0));
+}
+
+#[test]
+fn waits_for_the_next_keyframe_after_a_refused_one() {
+    gst::init().unwrap();
+    let audio = gst_app::AppSrc::builder().build();
+    let inlet = Inlet {
+        id: "web".into(),
+        video: StreamKey::Video(0),
+        audio: vec![StreamKey::Audio(0)],
+        enhanced: Some(VideoCodec::Av1),
+        is_rebased: true,
+        session: Mutex::new(Some(Session {
+            video: gst_app::AppSrc::builder().build(),
+            audio: vec![audio.clone()],
+            gate: Gate::AwaitingKeyframe,
+            origin_ns: None,
+            enhanced_caps: None,
+        })),
+        state: Mutex::new(DestinationState::Streaming),
+        bytes_finished_sessions: AtomicU64::new(0),
+        bytes_this_session: AtomicU64::new(0),
+        failures: AtomicU64::new(0),
+        dropped_units: AtomicU64::new(0),
+        srt: Mutex::default(),
+    };
+    let unit = |stream, is_keyframe| AccessUnit {
+        stream,
+        caps: gst::Caps::new_empty_simple("video/x-av1"),
+        buffer: gst::Buffer::from_slice([0u8; 4]),
+        stamp: crate::timeline::Stamp { pts: 7, dts: 7 },
+        is_keyframe,
+    };
+    inlet.deliver(&unit(StreamKey::Video(0), true));
+    inlet.deliver(&unit(StreamKey::Video(0), false));
+    inlet.deliver(&unit(StreamKey::Audio(0), false));
+    assert_eq!(audio.current_level_buffers(), 0);
+    assert_eq!(inlet.status().dropped_units_total, 3);
+    assert_eq!(lock(&inlet.session).as_ref().unwrap().origin_ns, None);
 }
 
 /// What the supervisor thread watches while a session runs.
@@ -305,6 +356,7 @@ pub fn spawn(
         bytes_this_session: AtomicU64::new(0),
         failures: AtomicU64::new(0),
         dropped_units: AtomicU64::new(0),
+        srt: Mutex::default(),
     });
     let (sender, commands) = std::sync::mpsc::channel();
     let worker = Destination {
@@ -335,8 +387,10 @@ impl Destination {
     fn run(self) {
         while let Ok(command) = self.commands.recv() {
             match command {
-                DestinationCommand::Action(DestinationAction::Stop) => {}
-                DestinationCommand::Action(_) => {
+                DestinationCommand::Action(
+                    DestinationAction::Stop | DestinationAction::Reconnect,
+                ) => {}
+                DestinationCommand::Action(DestinationAction::Start) => {
                     if self.stay_on_air().is_err() {
                         return;
                     }
@@ -350,12 +404,12 @@ impl Destination {
     fn stay_on_air(&self) -> Result<(), ()> {
         let mut attempt = 0;
         loop {
-            self.inlet.set_state(DestinationState::Connecting);
             let mut healthy = false;
-            let end = self
-                .run_session(&mut healthy)
-                .unwrap_or_else(|err| SessionEnd::Failed(format!("{err:#}")));
-            self.finish_session_counters();
+            // A stop that came while the last session ended must not open another one.
+            let end = match self.commands.try_recv() {
+                Ok(command) => SessionEnd::Command(command),
+                Err(_) => self.connect(&mut healthy),
+            };
             let command = match end {
                 SessionEnd::Command(command) => Some(command),
                 SessionEnd::Failed(reason) => {
@@ -376,6 +430,15 @@ impl Destination {
                 }
             }
         }
+    }
+
+    fn connect(&self, healthy: &mut bool) -> SessionEnd {
+        self.inlet.set_state(DestinationState::Connecting);
+        let end = self
+            .run_session(healthy)
+            .unwrap_or_else(|err| SessionEnd::Failed(format!("{err:#}")));
+        self.finish_session_counters();
+        end
     }
 
     fn finish_session_counters(&self) {
@@ -414,7 +477,11 @@ impl Destination {
             self.open_inlet(&mut waiting);
         }
         let started = pipeline.set_state(gst::State::Playing);
-        (self.request_keyframe)();
+        // A listener asks when a receiver comes. Asking at every attempt to open a taken port would
+        // cost quality to the destinations that share the encoder.
+        if started.is_ok() && receivers.is_none() {
+            (self.request_keyframe)();
+        }
         let end = match started {
             Ok(_) => {
                 let mut session = Monitored {
@@ -432,13 +499,19 @@ impl Destination {
             ),
         };
         self.inlet.close();
+        *lock(&self.inlet.srt) = None;
         if let SessionEnd::Command(_) = &end {
             self.inlet.set_state(DestinationState::Stopping);
             finish_stream(&pipeline, &sources);
         }
-        pipeline
-            .set_state(gst::State::Null)
-            .context("stop destination pipeline")?;
+        // How the session ended still counts: an error here would put a stopped destination back on air.
+        if pipeline.set_state(gst::State::Null).is_err() {
+            log_event(
+                Level::Warn,
+                "destination_release_failed",
+                json!({ "destination": self.spec.id }),
+            );
+        }
         Ok(end)
     }
 
@@ -477,6 +550,8 @@ impl Destination {
         let mut streaming_since: Option<Instant> = None;
         let mut last_bytes = 0;
         let mut last_progress = Instant::now();
+        let opened_at = Instant::now();
+        let mut link_read_at = Instant::now();
         loop {
             match self.commands.try_recv() {
                 // Already on air: a repeated Start is idempotent.
@@ -506,6 +581,13 @@ impl Destination {
                 last_bytes = progress.bytes_sent;
                 last_progress = Instant::now();
             }
+            if progress.is_connected
+                && self.spec.protocol == DestinationProtocol::Srt
+                && link_read_at.elapsed() > LINK_INTERVAL
+            {
+                link_read_at = Instant::now();
+                *lock(&self.inlet.srt) = srt_link::read(session.sink, Side::Sender);
+            }
             match streaming_since {
                 None if progress.is_connected => {
                     streaming_since = Some(Instant::now());
@@ -513,7 +595,9 @@ impl Destination {
                     self.inlet.set_state(DestinationState::Streaming);
                 }
                 None if self.spec.endpoint.is_srt_listener() => {}
-                None if last_progress.elapsed() > CONNECT_TIMEOUT => {
+                None if last_progress.elapsed() > CONNECT_TIMEOUT
+                    || opened_at.elapsed() > STARVED_CONNECT_TIMEOUT =>
+                {
                     return SessionEnd::Failed("connect timeout".into());
                 }
                 None => {}

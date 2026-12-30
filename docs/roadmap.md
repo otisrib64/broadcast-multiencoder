@@ -6,6 +6,8 @@
 
 The production target is four or eight independent SDI programs. Each has 16 local channels and one video encode per used profile. The eight-program target distributes to 16, 24, 32 or more destinations. Include asymmetric loads such as 20 on one program and two on another. Establish configurable recommendations from measurement. [Resource model and failure boundaries](architecture.md#capacity-model)
 
+**Open for 0.3.0:** [the last tests on the card](measurements.md#before-030).
+
 ## Engineering priorities
 
 Priority describes operational importance. Qualification applies to a specific input, signal format, hardware, software build, receiver and duration.
@@ -41,7 +43,7 @@ The v1.0 milestone calls for an off-air pilot with eight channels. That pilot pr
 - **Signal policy.** Hold on unexpected DeckLink raster, scan or cadence. Report the mismatch. Verify transitions on real ports and define an explicit operator approval flow for new formats.
 - **Contingency.** Count pictures accepted after deinterlacing. Verify field cadence and continuous audio during video-only loss.
 - **Timing and precision.** Study optional cross-program alignment through NIC transmission. Benchmark high precision against measured latency and density before adopting it globally.
-- **Control.** Preserve REST, snapshot WebSocket, Prometheus, contingency, delay, gain, mapping, buffer and destination commands. Incident history, configurable alarms, OpenAPI, preview, dashboard, dynamic profiles and destinations, transactional changes and a decoder await separate prioritization. Define persistence and rollback before enabling disruptive live changes.
+- **Control.** Preserve REST, snapshot WebSocket, Prometheus, contingency, delay, gain, mapping, buffer and destination commands. Configurable alarms, preview, dashboard, dynamic profiles and destinations, transactional changes and a decoder await separate prioritization. Define persistence and rollback before enabling disruptive live changes.
 - **Network.** Priority is open. Interface binding affects routing and reconnects. Separating media and management requires independent reachability tests under saturation. Redundant paths need a receiver strategy, independent failure domains, bandwidth and a latency budget.
 
 ## Current capabilities and studies
@@ -52,26 +54,11 @@ The eight-channel test is the regression baseline for [16-channel qualification]
 
 It works on air, in one command, through the [API](api.md#audio-mapping). The API shows the mapping in use, and it comes back after a restart. The end-to-end test `audio_mapping` sends the 8 channels out of order and checks every output, before and after a restart.
 
-### Event API study
+### Events and alarms
 
-Event triggers remain under study. Prioritize reporting and operator control. A proposed interface would report each event through the API, almost like a log, and any other system decides what to do with it: play a sound, light a lamp, send a message, or investigate later. The encoder itself does not need to sound anything.
+The API reports [every loss and every return](api.md#events), with place, time, reason, and duration, live and afterwards, and [what is wrong now](api.md#alarms). Another program decides what to do with it: play a sound, light a lamp, or send a message.
 
-A first sketch to discuss, on paper before any code:
-
-| Question | Field | Example |
-|---|---|---|
-| What | `type` | `audio_lost`, `audio_returned`, `input_lost`, `destination_lost` |
-| Where | `program`, `source`, `channels` | `pgm1`, `input`, `[5, 6]` |
-| When | `at`, `duration_ms` | Date and time, and how long it lasted once it ends |
-| How | `details` | The picture went on, two of eight channels stopped |
-| Why | `cause` | `sender_disconnected`, `track_missing`, or `unknown` when the encoder cannot tell |
-
-- **Live and history:** receive events as they happen, and ask for the recent ones afterwards.
-- **Always reported:** every loss and every return. Whoever reads the API chooses which ones to use, so nothing is missed because of a forgotten setting.
-- **Configurable:** what counts as an event. How long a failure lasts before it is reported (default 1 second), how long the signal is steady before it counts as returned (default 3 seconds), and which channels are watched for silence. Audio that **stops arriving** is a failure. Audio that **arrives silent** may be normal, so it is a different event, off until the user picks the channels.
-- **Two ways to configure:** in the program file, read at startup, or by sending the setting through the API while it runs. Both have the same options, and the API shows the ones in use.
-
-Today the API gives the current state and metrics, but no list of events, and it says nothing when the sound is lost and the picture goes on. Audio comes first, and the picture and the destinations use the same format.
+Still open: how long a failure lasts before it is an alarm is fixed, and sound that **arrives silent** is not watched, because it may be normal. The level of every channel is in the state for whoever wants to.
 
 ### From 8 to 16 audio channels
 
@@ -114,7 +101,7 @@ Everything an operator can set should be readable and controllable through the A
 | **Audio mapping** | Any channel to any position of each destination, with its gain, on air | Adding or removing tracks |
 | **Outputs** | Start, stop, and reconnect | Add, remove, and edit |
 | **Resolution, frame rate, and bitrate** | | All: they are in the program file, read at startup |
-| **Monitoring** | State, live updates, per-channel peaks and metrics | Events and picture preview |
+| **Monitoring** | State, alarms, events, SRT connections, per-channel peaks and metrics | Picture preview |
 
 **Each destination selects an address, a video profile and an audio mix.** Editing a shared video profile affects every destination using it. The delay belongs to the program and is the same for all of its destinations.
 
@@ -123,7 +110,7 @@ Changes would come in two kinds:
 - **Real time:** simple and safe on air, applied at once. Examples: freeze, slate, delay, gain, mute, and starting or stopping an output.
 - **Prepared, then confirmed:** complex, or able to interrupt the destinations. The user changes several things, reviews them, and applies them all together with one confirmation. Examples: resolution, frame rate, bitrate, audio tracks, and adding or editing outputs.
 
-The audio mapping is kept after a restart. To decide later: how the other changes are saved. An OpenAPI description would help whoever builds on it.
+The audio mapping is kept after a restart. To decide later: how the other changes are saved.
 
 Any dashboard would then be another program that uses this API. People can build their own, or connect the encoder to the software they already have. An **official dashboard**, also a separate program, may come in the far future.
 
@@ -190,7 +177,6 @@ The current scope covers encoding and distribution. One day a separate project m
 - A destination that reconnects starts with up to 0.4 s without audio.
 - If a sender adds an audio track with a *lower* PID in the middle of a session, the other tracks are renumbered on air. Announce all tracks from the start.
 - If a sender sends wrong timestamps for a moment while its clock stays right, sound can be missing for about 6 s. It recovers by itself.
-- **After the sender hangs for 1 to 2 s, the sound can stay late for a while.** In 47 hangs of 1.5 s, 11 left it more than 40 ms behind the picture: 77 ms at worst, and up to 49 s until it was right again. `input_sync` reports it. While it catches up, the sound plays up to 0.25% faster.
 - The 1080p to 720p conversion is softer than the one in OBS, by about 3 VMAF points. At 1080p the two are level.
 - `rate_control: vbr` has no ceiling yet and can spend more than `bitrate_kbps`: 7.6 Mbps for 6 in one test. Use `cbr` on air.
 - OpenH264 comes from Ubuntu, so Cisco's patent license does not cover it. Check the H.264 patent terms before you distribute an image.

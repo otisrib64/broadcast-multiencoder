@@ -113,16 +113,18 @@ dependencies = [
 
 [[package]]
 name = "bme-control"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
  "bme-core",
  "bme-service",
+ "futures-util",
  "http-body-util",
  "hyper-util",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "thiserror",
  "tokio",
  "tower",
@@ -130,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "bme-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "regex",
  "serde",
@@ -141,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "bme-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -158,10 +160,11 @@ dependencies = [
 
 [[package]]
 name = "bme-service"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "http-body-util",
+ "serde",
  "serde_json",
  "tokio",
  "tower",

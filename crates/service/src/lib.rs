@@ -1,26 +1,36 @@
 //! Process boundary shared by `bme-engine` and `bme-control`: bearer-token auth,
 //! fail-closed bind policy, shutdown signals, and single-line JSON logs.
 
+pub mod events;
+
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::body::to_bytes;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::uri::Authority;
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+use events::{unix_ms, Event};
 
 pub const TOKEN_ENV: &str = "BME_API_TOKEN";
 const MIN_TOKEN_LEN: usize = 16;
+/// Several times the largest audio mapping.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum Level {
     Info,
     Warn,
@@ -80,7 +90,8 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
         }
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 {
-            let line = log_line(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
+            let event = new_event(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
+            let line = log_line(&event);
             let _ = writeln!(output, "{line}");
         }
     }
@@ -88,9 +99,11 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
 
 static STDERR: LazyLock<Logger> = LazyLock::new(|| Logger::start(std::io::stderr()));
 
-/// Queues one JSON log line for stderr. Never blocks.
+/// Queues one JSON log line for stderr and keeps it as an event. Never blocks.
 pub fn log_event(level: Level, operation: &str, fields: Value) {
-    STDERR.write(log_line(level, operation, fields));
+    let event = new_event(level, operation, fields);
+    STDERR.write(log_line(&event));
+    events::history().record(event);
 }
 
 /// Call before the process exits, or the last lines are lost.
@@ -98,17 +111,30 @@ pub fn flush_logs() {
     STDERR.flush(Duration::from_secs(1));
 }
 
-fn log_line(level: Level, operation: &str, fields: Value) -> String {
-    let mut line = Map::new();
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    line.insert("ts_ms".into(), json!(ts_ms));
-    line.insert("level".into(), json!(format!("{level:?}").to_uppercase()));
-    line.insert("operation".into(), json!(operation));
-    if let Value::Object(extra) = fields {
-        line.extend(extra);
+fn new_event(level: Level, operation: &str, fields: Value) -> Event {
+    let details = match fields {
+        Value::Object(details) => details,
+        _ => Map::new(),
+    };
+    Event {
+        id: 0,
+        at_ms: unix_ms(),
+        level,
+        kind: operation.to_owned(),
+        program: details
+            .get("program")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        details,
     }
+}
+
+fn log_line(event: &Event) -> String {
+    let mut line = Map::new();
+    line.insert("ts_ms".into(), json!(event.at_ms));
+    line.insert("level".into(), json!(event.level));
+    line.insert("operation".into(), json!(event.kind));
+    line.extend(event.details.clone());
     Value::Object(line).to_string()
 }
 
@@ -130,7 +156,8 @@ impl ApiToken {
     pub fn from_env() -> Result<Option<Self>, String> {
         match std::env::var(TOKEN_ENV) {
             Ok(raw) if !raw.is_empty() => Self::new(&raw).map(Some),
-            _ => Ok(None),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(err) => Err(format!("{TOKEN_ENV}: {err}")),
         }
     }
 
@@ -193,10 +220,37 @@ async fn require_local_client(request: Request, next: Next) -> Response {
 /// Requires the token on every route of `router`. `None` is possible on loopback only, and still
 /// refuses web pages: any site the operator visits could otherwise command the program.
 pub fn protect(router: Router, token: Option<ApiToken>) -> Router {
-    match token {
+    let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    let router = match token {
         Some(token) => router.layer(from_fn_with_state(token, require_token)),
         None => router.layer(from_fn(require_local_client)),
+    };
+    router.layer(from_fn(explain_errors_in_json))
+}
+
+/// What the framework itself refuses, such as a malformed body, it explains in plain text.
+async fn explain_errors_in_json(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let content_type = response.headers().get(header::CONTENT_TYPE);
+    let is_json = content_type.is_some_and(|kind| kind.as_bytes() == b"application/json");
+    if !status.is_client_error() || is_json {
+        return response;
     }
+    let (mut parts, body) = response.into_parts();
+    let text = to_bytes(body, MAX_ERROR_BYTES).await.unwrap_or_default();
+    let reason = if text.is_empty() {
+        status.canonical_reason().unwrap_or_default().into()
+    } else {
+        String::from_utf8_lossy(&text)
+    };
+    let body = Json(json!({ "error": reason })).into_response();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, body.into_body())
 }
 
 /// Refuses to expose an unauthenticated control surface beyond loopback.
@@ -237,6 +291,24 @@ mod tests {
     use tower::ServiceExt;
 
     const TOKEN: &str = "0123456789abcdef-token";
+
+    #[tokio::test]
+    async fn explains_every_refusal_in_json() {
+        let accept = |Json(_): Json<bool>| async { "ok" };
+        let router = protect(Router::new().route("/", axum::routing::post(accept)), None);
+        for (method, body, code) in [("POST", "{", 415), ("GET", "", 405)] {
+            let request = Request::builder().method(method).uri("/");
+            let request = request.body(Body::from(body)).unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), code);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = to_bytes(response.into_body(), MAX_ERROR_BYTES)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert!(!body["error"].as_str().unwrap().is_empty());
+        }
+    }
 
     async fn status_with(header_value: Option<&str>) -> StatusCode {
         let router = protect(

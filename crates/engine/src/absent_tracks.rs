@@ -9,12 +9,28 @@ const ABSENT_AFTER_MS: u64 = 1_000;
 /// The demuxer hands over the last packet of a track seconds after the track ended. Taking that
 /// for a return would make the mixer wait all over again.
 const RETURN_CONFIRM_MS: u64 = 200;
+/// A few leftovers spread over that time are no return either. An AAC track sends 47 blocks per second.
+const RETURN_CONFIRM_BLOCKS: u32 = 8;
+/// A third of what AAC sends. A trickle below that would keep the mixer waiting for every block.
+const RETURN_BLOCKS_PER_S: u64 = 16;
+/// Tracks are compared over this time. Twice in a row, because after a sender hung the blocks of one
+/// track may all come before those of another.
+const COMPARE_WINDOW_MS: u64 = 1_000;
+const TRICKLE_WINDOWS: u8 = 2;
+/// Counts start over, so that a long trickle does not hold back the real return.
+const RETURN_WINDOW_MS: u64 = 1_000;
 
 pub struct AbsentTracks {
     /// When each track last delivered, or when the wait for it began.
     last_ms: Vec<Option<u64>>,
     is_absent: Vec<bool>,
-    returning_since_ms: Vec<Option<u64>>,
+    /// Since when, and with how many blocks, an absent track is delivering again.
+    returning: Vec<Option<(u64, u32)>>,
+    compared_since_ms: u64,
+    /// Blocks of each track since then.
+    blocks: Vec<u64>,
+    /// How many comparisons in a row each track lost.
+    trickles: Vec<u8>,
 }
 
 /// What to do besides pushing the block that arrived.
@@ -33,7 +49,10 @@ impl AbsentTracks {
         Self {
             last_ms: vec![None; tracks],
             is_absent: vec![false; tracks],
-            returning_since_ms: vec![None; tracks],
+            returning: vec![None; tracks],
+            compared_since_ms: 0,
+            blocks: vec![0; tracks],
+            trickles: vec![0; tracks],
         }
     }
 
@@ -44,8 +63,12 @@ impl AbsentTracks {
             // The whole input was away: every track gets the same chance to come back.
             self.last_ms.fill(Some(now_ms));
             self.is_absent.fill(false);
-            self.returning_since_ms.fill(None);
+            self.returning.fill(None);
+            self.compare_from(now_ms);
+            self.trickles.fill(0);
         }
+        self.blocks[track] += 1;
+        self.drop_trickles(now_ms);
         let was_away = is_overdue(&self.last_ms[track]);
         self.last_ms[track] = Some(now_ms);
         let has_returned = self.is_absent[track] && self.confirm_return(track, was_away, now_ms);
@@ -68,16 +91,47 @@ impl AbsentTracks {
         }
     }
 
+    fn compare_from(&mut self, now_ms: u64) {
+        self.compared_since_ms = now_ms;
+        self.blocks.fill(0);
+    }
+
+    /// A live track that sends less than a third of what another does holds every block back.
+    fn drop_trickles(&mut self, now_ms: u64) {
+        let elapsed_ms = now_ms.saturating_sub(self.compared_since_ms);
+        if elapsed_ms < COMPARE_WINDOW_MS {
+            return;
+        }
+        let most = self.blocks.iter().copied().max().unwrap_or(0);
+        let is_steady = most * 1_000 >= RETURN_BLOCKS_PER_S * elapsed_ms;
+        for (track, blocks) in self.blocks.iter().enumerate() {
+            let is_trickle = is_steady && blocks * 3 < most;
+            let lost = &mut self.trickles[track];
+            *lost = if is_trickle {
+                lost.saturating_add(1)
+            } else {
+                0
+            };
+            if *lost == TRICKLE_WINDOWS && !self.is_absent[track] {
+                self.is_absent[track] = true;
+                self.returning[track] = None;
+            }
+        }
+        self.compare_from(now_ms);
+    }
+
     fn confirm_return(&mut self, track: usize, was_away: bool, now_ms: u64) -> bool {
-        let since = &mut self.returning_since_ms[track];
-        if was_away {
-            *since = None;
-        }
-        let since_ms = *since.get_or_insert(now_ms);
-        let is_confirmed = now_ms.saturating_sub(since_ms) >= RETURN_CONFIRM_MS;
-        if is_confirmed {
-            *since = None;
-        }
+        let returning = &mut self.returning[track];
+        let (since_ms, blocks) = returning
+            .filter(|(since_ms, _)| {
+                !was_away && now_ms.saturating_sub(*since_ms) <= RETURN_WINDOW_MS
+            })
+            .map_or((now_ms, 1), |(since_ms, blocks)| (since_ms, blocks + 1));
+        let elapsed_ms = now_ms.saturating_sub(since_ms);
+        let is_confirmed = elapsed_ms >= RETURN_CONFIRM_MS
+            && blocks >= RETURN_CONFIRM_BLOCKS
+            && u64::from(blocks) * 1_000 >= RETURN_BLOCKS_PER_S * elapsed_ms;
+        *returning = (!is_confirmed).then_some((since_ms, blocks));
         is_confirmed
     }
 
@@ -141,6 +195,94 @@ mod tests {
             assert_eq!(tracks.delivered(0, leftover_ms).fill, [1]);
             run(&mut tracks, leftover_ms, leftover_ms + 2_900, &[0]);
         }
+    }
+
+    #[test]
+    fn keeps_filling_when_leftovers_are_spread_over_the_confirmation_time() {
+        let mut tracks = AbsentTracks::new(2);
+        run(&mut tracks, 0, 1_000, &[0, 1]);
+        run(&mut tracks, 1_000, 4_000, &[0]);
+        for leftover_ms in [4_000, 4_300, 4_600] {
+            assert!(tracks.delivered(1, leftover_ms).is_unconfirmed);
+            tracks.delivered(0, leftover_ms);
+        }
+    }
+
+    #[test]
+    fn keeps_filling_through_a_trickle_and_takes_back_what_follows_it() {
+        for every_ms in [100, 300, 620] {
+            let mut tracks = AbsentTracks::new(2);
+            run(&mut tracks, 0, 1_000, &[0, 1]);
+            run(&mut tracks, 1_000, 4_000, &[0]);
+            for now_ms in (4_000..12_000).step_by(20) {
+                tracks.delivered(0, now_ms);
+                if (now_ms - 4_000) % every_ms == 0 {
+                    let trickle = tracks.delivered(1, now_ms);
+                    assert!(trickle.is_unconfirmed, "{every_ms} ms, at {now_ms}");
+                }
+            }
+            let back = (12_000..13_500).step_by(20).filter(|&at| {
+                tracks.delivered(0, at);
+                tracks.delivered(1, at).has_returned
+            });
+            assert_eq!(back.count(), 1, "{every_ms} ms");
+        }
+    }
+
+    #[test]
+    fn fills_a_live_track_that_turns_into_a_trickle() {
+        let mut tracks = AbsentTracks::new(2);
+        run(&mut tracks, 0, 2_000, &[0, 1]);
+        for now_ms in (2_000..12_000).step_by(20) {
+            let speaker = tracks.delivered(0, now_ms);
+            let is_filled = speaker.fill == [1];
+            assert!(is_filled || now_ms < 5_000, "at {now_ms}");
+            assert!(!is_filled || now_ms > 3_500, "at {now_ms}");
+            if now_ms % 300 == 0 {
+                assert_eq!(tracks.delivered(1, now_ms).is_unconfirmed, is_filled);
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_every_track_of_a_sender_that_hangs() {
+        for hang_ms in [300, 600, 960] {
+            let mut tracks = AbsentTracks::new(2);
+            run(&mut tracks, 0, 2_000, &[0, 1]);
+            for hang in 0..20 {
+                let from = 2_000 + hang * 1_500;
+                let back = from + hang_ms;
+                // The decoder of one track runs through its share before the other begins.
+                for track in [0, 1] {
+                    for _ in 0..hang_ms / 20 {
+                        assert_eq!(tracks.delivered(track, back), Attendance::default());
+                    }
+                }
+                let after = run(&mut tracks, back, from + 1_500, &[0, 1]);
+                assert!(after.iter().all(|a| *a == Attendance::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_tracks_whose_codecs_have_blocks_of_other_lengths() {
+        let mut tracks = AbsentTracks::new(2);
+        for now_ms in (0..20_000).step_by(21) {
+            assert!(tracks.delivered(0, now_ms).fill.is_empty());
+            if now_ms % 42 == 0 {
+                assert!(!tracks.delivered(1, now_ms).is_unconfirmed);
+            }
+        }
+    }
+
+    #[test]
+    fn takes_back_a_track_that_arrives_in_bursts() {
+        let mut tracks = AbsentTracks::new(2);
+        run(&mut tracks, 0, 1_000, &[0, 1]);
+        run(&mut tracks, 1_000, 4_000, &[0]);
+        let bursts = [4_000, 4_300].into_iter().flat_map(|at| [at; 14]);
+        let returns = bursts.filter(|&at| tracks.delivered(1, at).has_returned);
+        assert_eq!(returns.count(), 1);
     }
 
     #[test]

@@ -7,13 +7,14 @@ use bme_core::config::{next_backoff_ms, InputType, SrtMode};
 use bme_core::{
     redact_secrets, validate_rtmp_uri, validate_srt_uri, with_default_srt_latency,
     ChromaSubsampling, CoreError, DestinationConfig, DestinationProtocol, ProgramConfig,
-    ReconnectPolicy, VideoCodec, VideoEncoder,
+    RateControlMode, ReconnectPolicy, VideoCodec, VideoEncoder, VideoProfile,
 };
 
 /// Quick enough that the peer's next attempt lands.
 const LISTENER_RETRY: Duration = Duration::from_millis(200);
 /// After repeated failures, such as a port already in use.
 const LISTENER_RETRY_SLOW: Duration = Duration::from_secs(1);
+const MIN_QUERY_SECRET_LEN: usize = 6;
 const SRT_PASSPHRASE_LEN: std::ops::RangeInclusive<usize> = 10..=79;
 
 /// Removes this process's own secrets verbatim, then applies pattern redaction.
@@ -96,7 +97,15 @@ fn embedded_secrets(uri: &str) -> Vec<String> {
         let path = address[authority.len()..].trim_start_matches('/');
         let key = Some(path.split_once(['/', '?']).map_or(path, |(_, key)| key));
         let last_segment = key.and_then(|key| key.rsplit('/').next());
-        key.into_iter().chain(last_segment).collect::<Vec<_>>()
+        let without_query = last_segment.and_then(|key| key.split('?').next());
+        let query_values = key.into_iter().flat_map(|key| {
+            let pieces = key.split(['?', '&', '/']);
+            let values = pieces.filter_map(|piece| piece.split_once('=').map(|(_, value)| value));
+            // Not the 1 of `?ds=1`, whose removal would erase whole messages.
+            values.filter(|value| value.len() >= MIN_QUERY_SECRET_LEN)
+        });
+        let parts = key.into_iter().chain(last_segment).chain(without_query);
+        parts.chain(query_values).collect::<Vec<_>>()
     };
     let secrets = found.into_iter().chain(password);
     secrets
@@ -177,6 +186,60 @@ pub fn destination_endpoint(
     Ok(Endpoint::new(uri, key, passphrase))
 }
 
+/// The limits of the encoders in general. A card may accept less, which shows when it starts.
+fn ensure_encoder_settings(profile: &VideoProfile) -> Result<(), CoreError> {
+    let is_nvenc = profile.encoder == VideoEncoder::Nvenc;
+    let (max_bframes, max_lookahead) = match profile.encoder {
+        VideoEncoder::Nvenc => (7, 32),
+        VideoEncoder::X264 => (16, 250),
+        VideoEncoder::Openh264 => (0, 0),
+    };
+    let rate_controls: &[RateControlMode] = if is_nvenc {
+        &[RateControlMode::Cbr, RateControlMode::Vbr]
+    } else {
+        &[RateControlMode::Cbr]
+    };
+    let has_known_preset = matches!(
+        profile.preset.as_str(),
+        "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7"
+    );
+    let has_known_tune = matches!(profile.tune.as_str(), "hq" | "ll" | "ull");
+    let checks = [
+        (
+            "rate_control",
+            rate_controls.contains(&profile.rate_control),
+            "use cbr, or vbr on nvenc: cqp would ignore bitrate_kbps".to_owned(),
+        ),
+        (
+            "bframes",
+            profile.bframes <= max_bframes,
+            format!("this encoder takes at most {max_bframes}"),
+        ),
+        (
+            "lookahead",
+            profile.lookahead <= max_lookahead,
+            format!("this encoder takes at most {max_lookahead}"),
+        ),
+        (
+            "preset",
+            !is_nvenc || has_known_preset,
+            "expected p1 to p7".to_owned(),
+        ),
+        (
+            "tune",
+            !is_nvenc || has_known_tune,
+            "expected hq, ll, or ull".to_owned(),
+        ),
+    ];
+    let broken = checks.into_iter().find(|(_, is_valid, _)| !is_valid);
+    broken.map_or(Ok(()), |(field, _, reason)| {
+        Err(CoreError::invalid_field(
+            format!("video_profiles.{field}"),
+            reason,
+        ))
+    })
+}
+
 /// Fails closed on valid configuration that this engine version does not implement.
 pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
     let unsupported = |field: &str, what: &str| {
@@ -192,14 +255,7 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
         return unsupported("input.video.color", "HDR");
     }
     for profile in cfg.video_profiles.values() {
-        if profile.encoder == VideoEncoder::Openh264 && profile.bframes > 0 {
-            return unsupported("video_profiles.bframes", "OpenH264 with B-frames");
-        }
-        if profile.encoder == VideoEncoder::X264
-            && profile.rate_control != bme_core::RateControlMode::Cbr
-        {
-            return unsupported("video_profiles.rate_control", "x264 outside CBR");
-        }
+        ensure_encoder_settings(profile)?;
         if profile.chroma != ChromaSubsampling::Yuv420 {
             return unsupported("video_profiles.chroma", "4:2:2/4:4:4 encoding");
         }
@@ -257,6 +313,20 @@ mod tests {
             assert_eq!(endpoint.redactor.apply("bad hidden-key"), "bad [REDACTED]");
         }
     }
+
+    #[test]
+    fn protects_a_key_quoted_without_its_query() {
+        for uri in [
+            "rtmps://example/rtmp/hidden-key?ds=1",
+            "rtmp://example/live?auth=hidden-key&ds=1",
+            "rtmp://example/live?auth=hidden-key/other",
+        ] {
+            let endpoint = Endpoint::new(uri.into(), None, None);
+            let quoted = endpoint.redactor.apply("1 stream 'hidden-key' refused");
+            assert_eq!(quoted, "1 stream '[REDACTED]' refused", "{uri}");
+        }
+    }
+
     #[test]
     fn resolves_endpoints_and_redacts_their_secrets_verbatim() {
         let cfg = ProgramConfig::from_yaml_str(YAML).unwrap();
@@ -290,6 +360,41 @@ mod tests {
             assert!(ensure_supported(&cfg).is_err());
         }
     }
+
+    #[test]
+    fn accepts_only_settings_that_the_encoder_has() {
+        let nvenc = VideoEncoder::Nvenc;
+        let cases = [
+            (nvenc, "p5", "hq", 7, 32, "vbr", true),
+            (nvenc, "p1", "ull", 2, 20, "cbr", true),
+            (nvenc, "p99", "hq", 0, 0, "cbr", false),
+            (nvenc, "p5", "lossless", 0, 0, "cbr", false),
+            (nvenc, "p5", "hq", 8, 0, "cbr", false),
+            (nvenc, "p5", "hq", 0, 33, "cbr", false),
+            (nvenc, "p5", "hq", 0, 0, "cqp", false),
+            (VideoEncoder::X264, "any", "any", 16, 250, "cbr", true),
+            (VideoEncoder::X264, "p5", "hq", 17, 0, "cbr", false),
+            (VideoEncoder::Openh264, "any", "any", 0, 0, "cbr", true),
+            (VideoEncoder::Openh264, "p5", "hq", 0, 0, "vbr", false),
+            (VideoEncoder::Openh264, "p5", "hq", 0, 1, "cbr", false),
+        ];
+        let base = ProgramConfig::from_yaml_str(YAML).unwrap();
+        for (encoder, preset, tune, bframes, lookahead, rate_control, expected) in cases {
+            let mut profile = base.video_profiles.values().next().unwrap().clone();
+            profile.encoder = encoder;
+            profile.preset = preset.into();
+            profile.tune = tune.into();
+            profile.bframes = bframes;
+            profile.lookahead = lookahead;
+            profile.rate_control = serde_json::from_value(rate_control.into()).unwrap();
+            assert_eq!(
+                ensure_encoder_settings(&profile).is_ok(),
+                expected,
+                "{encoder:?} {preset} {tune} {bframes} {lookahead} {rate_control}"
+            );
+        }
+    }
+
     #[test]
     fn accepts_a_codec_only_where_it_can_be_sent() {
         let cases = [

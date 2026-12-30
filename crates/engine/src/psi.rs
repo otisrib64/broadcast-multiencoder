@@ -14,6 +14,15 @@ const CRC_LEN: usize = 4;
 /// MPEG-1/2 audio, ADTS AAC, LATM AAC, AC-3, E-AC-3.
 const AUDIO_STREAM_TYPES: [u8; 6] = [0x03, 0x04, 0x0F, 0x11, 0x81, 0x87];
 
+/// DVB sends these as private data and names the codec in a descriptor.
+const PRIVATE_STREAM_TYPE: u8 = 0x06;
+const REGISTRATION_TAG: u8 = 0x05;
+const REGISTERED_AUDIO: [&[u8]; 7] = [
+    b"AC-3", b"EAC3", b"AC-4", b"Opus", b"BSSD", b"DTS1", b"DTS2",
+];
+/// DVB descriptors: AC-3, E-AC-3, DTS, AAC.
+const AUDIO_DESCRIPTOR_TAGS: [u8; 4] = [0x6A, 0x7A, 0x7B, 0x7C];
+
 /// CRC-32/MPEG-2; zero over a whole section means it is intact.
 fn crc32_mpeg(data: &[u8]) -> u32 {
     data.iter().fold(u32::MAX, |crc, &byte| {
@@ -31,6 +40,11 @@ fn be16(bytes: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
+/// A sender may announce the next table before it applies.
+fn is_current(section: &[u8]) -> bool {
+    section[5] & 1 != 0
+}
+
 /// Reassembles one PSI section spread over several TS packets.
 #[derive(Default)]
 struct SectionAssembler {
@@ -39,18 +53,30 @@ struct SectionAssembler {
 }
 
 impl SectionAssembler {
-    fn push(&mut self, payload: &[u8], starts_section: bool) -> Option<Vec<u8>> {
-        let mut body = payload;
-        if starts_section {
-            let pointer = usize::from(*payload.first()?);
-            body = payload.get(1 + pointer..)?;
-            self.buffer.clear();
-            self.collecting = true;
+    /// The packet that starts a section may first carry the end of the one before, so up to two
+    /// sections end in it.
+    fn push(&mut self, payload: &[u8], starts_section: bool) -> [Option<Vec<u8>>; 2] {
+        if !starts_section {
+            return [self.append(payload), None];
         }
+        let parts = payload
+            .split_first()
+            .and_then(|(pointer, rest)| rest.split_at_checked(usize::from(*pointer)));
+        let Some((tail, body)) = parts else {
+            self.collecting = false;
+            return [None, None];
+        };
+        let finished = self.append(tail);
+        self.buffer.clear();
+        self.collecting = true;
+        [finished, self.append(body)]
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
         if !self.collecting {
             return None;
         }
-        self.buffer.extend_from_slice(body);
+        self.buffer.extend_from_slice(bytes);
         if self.buffer.len() < 3 {
             return None;
         }
@@ -77,6 +103,23 @@ fn first_pmt_pid(pat: &[u8]) -> Option<u16> {
         .map(|entry| be16(entry, 2) & 0x1FFF)
 }
 
+/// A track that cannot be decoded still takes its number: skipping it would put the next language
+/// in its place.
+fn names_audio(mut descriptors: &[u8]) -> bool {
+    while let [tag, length, rest @ ..] = descriptors {
+        let Some((body, next)) = rest.split_at_checked(usize::from(*length)) else {
+            return false;
+        };
+        let is_registered =
+            *tag == REGISTRATION_TAG && REGISTERED_AUDIO.iter().any(|id| body.starts_with(id));
+        if is_registered || AUDIO_DESCRIPTOR_TAGS.contains(tag) {
+            return true;
+        }
+        descriptors = next;
+    }
+    false
+}
+
 fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     let end = pmt.len() - CRC_LEN;
     if end < 12 {
@@ -85,25 +128,32 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     let mut at = 12 + usize::from(be16(pmt, 10) & 0x0FFF);
     let mut pids = Vec::new();
     while at + 5 <= end {
-        if AUDIO_STREAM_TYPES.contains(&pmt[at]) {
+        let next = at + 5 + usize::from(be16(pmt, at + 3) & 0x0FFF);
+        let is_private_audio = pmt[at] == PRIVATE_STREAM_TYPE
+            && pmt[at + 5..end]
+                .get(..next - at - 5)
+                .is_some_and(names_audio);
+        if is_private_audio || AUDIO_STREAM_TYPES.contains(&pmt[at]) {
             pids.push(be16(pmt, at + 1) & 0x1FFF);
         }
-        at += 5 + usize::from(be16(pmt, at + 3) & 0x0FFF);
+        at = next;
     }
     pids.sort_unstable();
+    pids.dedup();
     Some(pids)
 }
 
-/// Program clock reference in 27 MHz ticks, if the packet carries one.
+/// Program clock reference in 27 MHz ticks, if the packet carries a valid one.
 fn clock_reference(packet: &[u8]) -> Option<u64> {
     let has_adaptation = packet[3] & 0x20 != 0;
     let has_reference = has_adaptation && packet[4] >= 7 && packet[5] & 0x10 != 0;
-    has_reference.then(|| {
+    let extension = has_reference.then(|| u64::from(be16(packet, 10) & 0x01FF))?;
+    (extension < 300).then(|| {
         let base = (u64::from(u32::from_be_bytes([
             packet[6], packet[7], packet[8], packet[9],
         ])) << 1)
             | u64::from(packet[10] >> 7);
-        base * 300 + u64::from(be16(packet, 10) & 0x01FF)
+        base * 300 + extension
     })
 }
 
@@ -137,6 +187,11 @@ impl ProgramMapReader {
                 continue;
             }
             let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
+            // The sender's receiver marked it as damaged: not even its PID can be trusted.
+            if packet[1] & 0x80 != 0 {
+                at += PACKET_LEN;
+                continue;
+            }
             if self.clock_pid == Some(be16(&packet, 1) & 0x1FFF) {
                 if packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x80 != 0 {
                     found.discontinuity = true;
@@ -163,18 +218,19 @@ impl ProgramMapReader {
             _ => return None,
         };
         if pid == PAT_PID {
-            let section = self.pat.push(payload, starts_section)?;
-            if section[0] == PAT_TABLE_ID {
-                self.pmt_pid = first_pmt_pid(&section);
+            let sections = self.pat.push(payload, starts_section);
+            for section in sections.iter().flatten() {
+                if section[0] == PAT_TABLE_ID && is_current(section) {
+                    self.pmt_pid = first_pmt_pid(section).or(self.pmt_pid);
+                }
             }
             return None;
         }
-        let section = self.pmt.push(payload, starts_section)?;
-        if section[0] != PMT_TABLE_ID {
-            return None;
-        }
-        self.clock_pid = Some(be16(&section, 8) & 0x1FFF);
-        audio_pids(&section)
+        let sections = self.pmt.push(payload, starts_section);
+        let is_map = |s: &&Vec<u8>| s[0] == PMT_TABLE_ID && is_current(s);
+        let latest = sections.iter().flatten().rfind(is_map)?;
+        self.clock_pid = Some(be16(latest, 8) & 0x1FFF);
+        audio_pids(latest)
     }
 }
 
@@ -185,10 +241,14 @@ mod tests {
     const PMT_PID: u16 = 0x20;
 
     fn section(table_id: u8, body: &[u8]) -> Vec<u8> {
+        versioned_section(table_id, 0xC1, body)
+    }
+
+    fn versioned_section(table_id: u8, version: u8, body: &[u8]) -> Vec<u8> {
         let length = (5 + body.len() + CRC_LEN) as u16;
         let mut out = vec![table_id];
         out.extend((0xB000 | length).to_be_bytes());
-        out.extend([0, 1, 0xC1, 0, 0]);
+        out.extend([0, 1, version, 0, 0]);
         out.extend(body);
         let crc = crc32_mpeg(&out);
         out.extend(crc.to_be_bytes());
@@ -243,6 +303,44 @@ mod tests {
     }
 
     #[test]
+    fn counts_audio_that_only_a_descriptor_names() {
+        let ac3: &[u8] = &[0x05, 4, b'A', b'C', b'-', b'3', 0x6A, 3, 0xC0, 0x42, 0x08];
+        let cases: [(&[u8], bool); 7] = [
+            (ac3, true),
+            (&[0x0A, 4, b'p', b'o', b'r', 0, 0x7A, 1, 0], true),
+            (&[0x05, 4, b'B', b'S', b'S', b'D'], true),
+            (&[0x59, 8, b'p', b'o', b'r', 0x10, 0, 1, 0, 1], false),
+            (&[0x05, 4, b'K', b'L', b'V', b'A'], false),
+            (&[0x0A, 9, 0x6A], false),
+            (&[], false),
+        ];
+        for (descriptors, is_audio) in cases {
+            let mut body = vec![0xE1, 0x00, 0xF0, 0x00];
+            let streams: [(u8, u16, &[u8]); 3] = [
+                (0x0F, 0x101, &[]),
+                (0x06, 0x102, descriptors),
+                (0x0F, 0x103, &[]),
+            ];
+            for (stream_type, pid, info) in streams {
+                body.push(stream_type);
+                body.extend((0xE000 | pid).to_be_bytes());
+                body.extend((0xF000 | info.len() as u16).to_be_bytes());
+                body.extend(info);
+            }
+            let mut reader = ProgramMapReader::default();
+            reader.push(&pat());
+            let map = packets(PMT_PID, &section(PMT_TABLE_ID, &body));
+            let expected = if is_audio {
+                vec![0x101, 0x102, 0x103]
+            } else {
+                vec![0x101, 0x103]
+            };
+            let found = reader.push(&map).audio_pids;
+            assert_eq!(found, Some(expected), "{descriptors:02x?}");
+        }
+    }
+
+    #[test]
     fn reassembles_multi_packet_pmt_from_misaligned_chunks() {
         let streams: Vec<(u8, u16)> = (0..16).map(|n| (0x0F, 0x200 + n)).collect();
         let map = pmt(&streams, 20);
@@ -256,6 +354,38 @@ mod tests {
             .filter_map(|c| reader.push(c).audio_pids)
             .last();
         assert_eq!(found.map(|pids| pids.len()), Some(16));
+    }
+
+    #[test]
+    fn waits_until_an_announced_map_applies() {
+        let mut reader = ProgramMapReader::default();
+        reader.push(&pat());
+        let body = [0xE1, 0, 0xF0, 0, 0x0F, 0xE1, 1, 0xF0, 0];
+        let next = versioned_section(PMT_TABLE_ID, 0xC0, &body);
+        assert_eq!(reader.push(&packets(PMT_PID, &next)), Found::default());
+        let twice = pmt(&[(0x0F, 0x101), (0x0F, 0x101), (0x0F, 0x102)], 0);
+        assert_eq!(reader.push(&twice).audio_pids, Some(vec![0x101, 0x102]));
+    }
+
+    #[test]
+    fn reads_both_sections_of_a_shared_packet() {
+        let mut reader = ProgramMapReader::default();
+        reader.push(&pat());
+        let map = pmt(&[(0x0F, 0x101)], 180);
+        let (first, second) = map.split_at(PACKET_LEN);
+        // Header, body, and CRC, less what fits after the pointer of the first packet.
+        let tail_len = 8 + 4 + 5 + 180 + CRC_LEN - 183;
+        let mut shared = second[..4].to_vec();
+        shared[1] |= 0x40;
+        shared.push(tail_len as u8);
+        shared.extend(&second[4..4 + tail_len]);
+        let body = [0xE1, 0, 0xF0, 0, 0x0F, 0xE1, 2, 0xF0, 0];
+        shared.extend(section(PMT_TABLE_ID, &body));
+        shared.resize(PACKET_LEN, 0xFF);
+        assert_eq!(reader.push(first), Found::default());
+        assert_eq!(reader.push(&shared).audio_pids, Some(vec![0x102]));
+        let last = reader.push(&pmt(&[(0x0F, 0x103)], 0));
+        assert_eq!(last.audio_pids, Some(vec![0x103]));
     }
 
     #[test]
@@ -277,6 +407,12 @@ mod tests {
             reader.push(&[p.clone(), p].concat()).references,
             vec![last, last]
         );
+        let mut damaged = reference(0x100);
+        damaged[1] |= 0x80;
+        let mut impossible = reference(0x100);
+        impossible[11] = 0xFF;
+        let refused = reader.push(&[damaged, impossible].concat());
+        assert_eq!(refused, Found::default());
         let mut restart = reference(0x100);
         restart[5] |= 0x80;
         let found = reader.push(&[reference(0x100), restart].concat());

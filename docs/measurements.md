@@ -34,16 +34,27 @@ With four engines the encoder stays at 35–45%, the card at 51 W and 45 °C.
 
 ### How many fit on one RTX 4070 Ti
 
-One container per engine, 14 CPU threads, 20 s each, same settings (`p5`, `hq`, two B-frames):
+One container per engine, 14 CPU threads, 1080p59.94, `hq`, two B-frames, 60 s each. Every profile takes one NVENC session, however many destinations share it. Lower profiles are 720p and 480p.
 
-| Engines | Encoder load | Frames dropped |
-|---|---|---|
-| 8 | 80% | 0 |
-| 10 | 99% | 0 |
-| 11 | 100% | 161 to 315 in each engine |
-| 12 | 100% | about 1000 in each engine |
+| Programs | Profiles each | Destinations each | Codec, preset | Encoder load | Frames dropped |
+|---|---|---|---|---|---|
+| 4 | 1 | 2 | H.264, `p5` | 42% | 0 |
+| 4 | 1 | 8 | H.264, `p5` | 42% | 0 |
+| 4 | 3 | 3 | H.264, `p5` | 67% | 0 |
+| 6 | 1 | 2 | H.264, `p5` | 59% | 0 |
+| 7 | 1 | 2 | H.264, `p5` | 70% | 0 |
+| 8 | 1 | 2 | H.264, `p5` | 76% | **7,248** |
+| 8 | 1 | 2 | H.264, `p4` | 45% | 0 |
+| 8 | 1 | 4 | H.264, `p4` | 48% | 0 |
+| 6 | 2 | 2 | H.264, `p4` | 52% | 0 |
+| 8 | 1 | 2 | H.265, `p5` | 56% | 0 |
+| 8 | 1 | 2 | AV1, `p5` | 53% | 0 |
 
-**Plan for 8.** Ten fit with no room left, and one more damages all of them.
+**For 8 programs in H.264 use `p4`, or change to H.265 or AV1. With `p5` plan for 7.** Runs of 200 s with 7 programs in `p5`, and with 8 in H.264 `p4` and in H.265, lost nothing either.
+
+Eight in H.264 `p5` are at the limit, and the average load does not show it. In 15 runs of 40 s or more, 11 lost pictures, with and without the changes of 0.3.0. The loss begins after some 25 s. An earlier version of this page said that eight and even ten fit: those runs took 20 s and ended before the loss began.
+
+Measured with `tests/e2e/capacity.py`. For AV1 it reads the counters of the engine only; the other codecs also have their output recorded and checked.
 
 The card has two NVENC units, and the driver shares the work between them without any setting. Measured with FFmpeg at full speed and the same encoder settings: one encode reaches 379 frames per second, two reach 712 together, and three only 735. A single encode uses one unit.
 
@@ -117,7 +128,71 @@ RTX 4070 Ti, night of 27 to 28 December 2026, with the code of the next version.
 | Alignment of the audio tracks, 3 times | A recording can start and end in the middle of a group of packets. The test accepted one of the two, not both | Under load, 4 of 105 new connections started that way, with right timestamps and no gap |
 | Packets lost on the bad network, once | The 120 ms SRT window was too short for that network | Plain SRT, without the engine, lost packets in 8 of 10 runs at 120 ms and in 0 of 5 at 300 ms |
 
-The original recordings of the last two were already overwritten, so those causes were reproduced and not read from the failure itself. The night also showed a real limitation: [late sound after a hang](roadmap.md#known-limitations).
+The original recordings of the last two were already overwritten, so those causes were reproduced and not read from the failure itself. The night also showed a real fault: after 11 of 47 hangs of 1.5 s the sound stayed more than 40 ms late, 77 ms at worst, for up to 49 s. It is corrected in the next section.
+
+## Late sender
+
+28 December 2026, 720p59.94 with OpenH264 in an ARM virtual machine, not on the GPU. A flash and a beep were compared in the recorded SRT output, from 2 s after the sender had caught up. Three runs of each case per engine; the worst mark of the three is shown.
+
+| Sender | Before | After |
+|---|---|---|
+| Hangs 1.5 s, catches up at 1.6 times real time | 58 ms | 9 ms |
+| Hangs 1.5 s, catches up at 2 times | 101 ms | 8 ms |
+| Hangs 1.5 s, catches up at 2.5 times | 89 ms | 10 ms |
+| Hangs 0.9 s, catches up at 1.3 times | 97 ms | 9 ms |
+| Becomes 0.6 s late for good | 96 ms | 9 ms |
+| Longest silence in that last case | 8.1 s | 1.4 s |
+
+**Cause:** the engine smooths the arrival of the sender's clock, and the demuxer smoothed the result once more, over 125 references. While that second filter followed a correction, sound and picture were timed by different clocks. The demuxer now gets the sender's own even clock, and the correction is added to each unit when it leaves the demuxer.
+
+`slow_catch_up` and `lasting_delay` in `tests/e2e/run.py` repeat two of the cases. A sender that sends everything it owes at once, as in `long_stall`, does not show the fault.
+
+### Overnight on the GPU
+
+28 to 29 December 2026, RTX 4070 Ti, 1080p59.94 with NVENC, both engines in random order. Twenty cases: senders that hang, slow down, or lose sound frames, and clocks that jump.
+
+| | Before | After |
+|---|---|---|
+| Runs with sound and picture together, card with room to spare | 233 of 523 | 523 of 523 |
+| The same, with four other programs on air | 90 of 199 | 199 of 199 |
+| Worst distance between sound and picture | 103 ms | 13 ms |
+| Longest silence | 9.8 s | 1.8 s |
+
+Before, the same 11 cases failed in every run, and the other 9 never did. The silence that remains is the hang itself.
+
+The new engine alone, in the same night:
+
+- Five programs for 5 h 44 min, checked by another machine, with a fault every 5 min: 68 of 68 recovered within 1 s, no problem found.
+- Senders with clocks 100 ppm fast and slow for 2 h 52 min: sound and picture stayed within 18 ms.
+- The short scenarios of `tests/e2e/run.py`, ten rounds: 310 of 311 runs passed.
+
+**The one failure** was `bad_network`, with one missing SRT packet. It comes from the end of the test, not from the change: a packet lost just before the engine is told to stop has nobody left to send it again. With 6% loss, both engines failed 1 of 16 runs, and every gap was in the last 0.1 s of the recording.
+
+Not measured: long clock drift of real equipment.
+
+## Before 0.3.0
+
+RTX 4070 Ti, 29 and 30 December 2026.
+
+| Test | Result |
+|---|---|
+| 295 runs of the failure scenarios: sender, network, destination, encoder, and process | All passed |
+| Five programs, sent and recorded by another container, with a failure every 5 min | 4 h 23 min without a problem, until the test was ended by hand |
+| Four and eight programs with 16 channels each, a different order in each, changed on air | 5 random orders of each, every recording passed channel by channel |
+| Senders with a clock 100 ppm fast and slow, 1 h 58 min | Sound −16.2 to +8.6 ms from the picture |
+
+Twenty cases of hangs, delays, and clock jumps, 24 or 25 runs of each per version:
+
+| | Code before the fixes | Code with the fixes |
+|---|---|---|
+| Cases where a run failed | 11, in every run | 0 |
+| Farthest that sound was from the picture | 103 ms | 12 ms |
+| Longest time to settle | 18 s | Settled at the first mark |
+| Longest silence | 9.8 s | 1.8 s |
+
+**This was not the code of the release.** The battery ran on the revision `test: measure how many programs one card carries`. About 14 fixes came after it, from another review: requests for keyframes, alarms, the state on disk, and the way the engine ends. The release passed the unit tests, and the end-to-end tests of CI with software encoders.
+
+Still to run on the card with the release: `hanging_encoder`, which needs a faster machine than the virtual machine where it failed, `stuck_encoder`, and two hours of everything at once. Run them before you put 0.3.0 on air.
 
 ## Memory after reconnections
 

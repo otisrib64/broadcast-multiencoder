@@ -32,7 +32,7 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
-| `audio_map` | list | `track` (audio PIDs in ascending order, from 0), `channel` (inside the track, from 0), `to` (program channel, from 1) |
+| `audio_map` | list | `track` (audio PIDs in ascending order, from 0, including tracks that the engine cannot decode), `channel` (inside the track, from 0), `to` (program channel, from 1) |
 
 ## `channels`
 
@@ -71,6 +71,17 @@ Migration from 0.2.0 requires `freeze: null` and `audio: silence` to keep the or
 
 Program and destination IDs accept ASCII letters, digits, underscores and hyphens. Choose either tracks or audio_format for a destination. The four-program example requires distinct PGM1_SRT_IN_PASSPHRASE through PGM4_SRT_IN_PASSPHRASE values in the environment. Match each sender and use 10–79 characters.
 
+## `on_restart`
+
+What the engine does with the destinations when it starts, after a failure or not.
+
+| Value | Meaning |
+|---|---|
+| `resume` (default) | What was on air comes back by itself |
+| `stay_off_air` | Everything waits for `start` |
+
+A destination that the operator stopped stays off air under both ([how](api.md#after-a-restart)).
+
 ## `video_profiles`
 
 Each profile is encoded **once**, however many destinations use it.
@@ -83,19 +94,19 @@ Each profile is encoded **once**, however many destinations use it.
 | `fps` | `60000/1001` | In **frames**: 1080i59.94 is `30000/1001` |
 | `interlaced` | `preserve`, `deinterlace` | 1080i input needs `deinterlace` on `nvenc` and `openh264` ([why](hardware.md#1080i)) |
 | `chroma` | `yuv420` | |
-| `rate_control` | `cbr`, `vbr`, `cqp` | `x264` accepts only `cbr` |
+| `rate_control` | `cbr`, `vbr` | `x264` and `openh264` accept only `cbr`. `cqp` is refused: it would ignore `bitrate_kbps` |
 | `bitrate_kbps` | | Video alone |
 | `vbv_buffer_ms` | 100 to 10000 | Default 1000 |
 | `gop_frames` | 1 to 600 | Keyframe interval |
 | `preset`, `tune` | `p1`–`p7`; `hq`, `ll`, `ull` | Always required, but only NVENC uses them |
-| `bframes`, `lookahead` | | `openh264` accepts no B-frames |
+| `bframes`, `lookahead` | up to 7 and 32 on `nvenc`, 16 and 250 on `x264` | `openh264` accepts neither. A card may take fewer B-frames for `h265`; the engine then ends at the start and says so |
 
 ## `destinations`
 
 | Field | Meaning |
 |---|---|
 | `id` | Used by the API and the metrics |
-| `protocol` | `srt`, `rtmp`, or `ertmp` (Enhanced RTMP, for AV1) |
+| `protocol` | `srt`, `rtmp`, or `ertmp` (Enhanced RTMP, for H.265 and AV1) |
 | `url_env`, `key_env`, `passphrase_env` | Address, RTMP stream key, and SRT passphrase |
 | `video_profile` | One of the profiles above |
 | `tracks` | The audio mix: see [Audio matrix](audio-matrix.md). RTMP takes one track |
@@ -111,4 +122,4 @@ Without `tracks` or `audio_format`, a destination receives channels 1 and 2.
 |---|---|
 | `BME_API_TOKEN` | At least 16 characters. Required to open the API beyond the local machine |
 | `BME_REQUIRE_GPU=1` | The container refuses to start without a working NVENC |
-| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) across restarts. In a container it needs a volume, as in the Compose example |
+| `BME_STATE_DIR` | Directory where the engine keeps the [audio mapping](api.md#audio-mapping) and the [stopped destinations](api.md#after-a-restart) and how the last run ended, across restarts. The image uses `/app/state`, which needs a volume to outlive the container, as in the Compose example |

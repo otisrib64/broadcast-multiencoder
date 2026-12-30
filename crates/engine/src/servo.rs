@@ -161,10 +161,10 @@ impl ClockServo {
         let (low, high) = (&KERNEL[row], &KERNEL[row + 1]);
         let first = (index + 1 - HALF_TAPS) * self.channels;
         let window = &self.history[first..first + TAPS * self.channels];
+        let weights: [f32; TAPS] = std::array::from_fn(|n| low[n] + (high[n] - low[n]) * blend);
         for channel in 0..self.channels {
             let taps = window[channel..].iter().step_by(self.channels);
-            let weights = low.iter().zip(high).map(|(a, b)| a + (b - a) * blend);
-            output.push(taps.zip(weights).map(|(sample, w)| sample * w).sum());
+            output.push(taps.zip(&weights).map(|(sample, w)| sample * w).sum());
         }
     }
 }

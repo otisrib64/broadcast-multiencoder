@@ -81,7 +81,7 @@ The [density tests](measurements.md#density) used SRT and eight audio channels. 
 | Observed mechanism | Risk to verify | Experiment |
 |---|---|---|
 | [Destination](../crates/engine/src/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. The gate also checks 64 MiB aggregate queued payload before admission. An empty track suspends the stall timer only with an open gate | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
-| [Fan-out](../crates/engine/src/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 4096-unit channel now signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
+| [Fan-out](../crates/engine/src/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 16384-unit channel now signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
 | [Program](../crates/engine/src/program.rs) branches have five-buffer video queues. A keyframe request targets all video encoders | A stalled branch can backpressure the common tee. Reconnects can alter GOPs on other profiles | Stall one encoder, then reconnect one destination repeatedly. Inspect sibling GOPs and output cadence |
 | The watchdog checks every video and AAC encoder | A single stalled encoder still fails the whole program | Check progress per profile and per decoded receiver independently |
 | One process per program shares GPU, CPU, PCIe, NIC and card resources with peers | Saturation or a shared card profile change can disturb multiple programs | Load one program at a time and measure all others. Repeat with simultaneous reconnects |
@@ -95,7 +95,7 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 ## Clock, sync, and latency
 
 - Within one engine, pipelines share a clock and base time. Each program starts its own timeline. Compare timestamps across programs only after establishing a common reference.
-- On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
+- On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The demuxer sees only the sender's own clock: it has a filter of its own, and the correction goes on each unit after it. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
 - Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`servo.rs`).
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
 - A frame may arrive up to **150 ms** (`input.reserve_ms`) after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
@@ -114,7 +114,7 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 | Destination slower than the stream | Gate drops and counts units until the queue drains and a keyframe arrives |
 | Nobody reads the log | Lines are dropped and counted (`log_lines_dropped`); the program goes on |
 | Any required encoder stops producing | Watchdog exits the engine with an error, by force if the encoder does not let go within 2 s. Recovery depends on the container restart policy |
-| `SIGTERM` | Request shutdown, wait up to the grace period for workers including fan-out and record incomplete shutdown. Pipeline teardown can take additional time, but the process ends within 8 s |
+| `SIGTERM` | Request shutdown, wait up to the grace period for workers including fan-out and record incomplete shutdown. Pipeline teardown can take additional time, but the process ends within 7 s, or 9 s while the state is still on its way to a slow disk: container runtimes kill it after 10 s |
 
 ## Security
 

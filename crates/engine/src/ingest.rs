@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bme_core::config::AudioMapEntry;
-use bme_core::{IngestHealth, ProgramConfig, ReconnectPolicy};
+use bme_core::{IngestHealth, ProgramConfig, ReconnectPolicy, SrtLinkStatus};
 use bme_service::{log_event, Level};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -25,9 +25,12 @@ use crate::program::{describe_error, lock, read_f32, ProgramFeed};
 use crate::psi::ProgramMapReader;
 use crate::servo::ClockServo;
 use crate::settings::{Endpoint, InputSource};
+use crate::srt_link::{self, Side};
 use crate::stamp_guard::StampGuard;
 
 const NEVER: i64 = -1;
+const SRT_SOURCE: &str = "srt";
+const LINK_INTERVAL_MS: i64 = 1_000;
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 /// Data flowing but no decoded video for this long: rebuild the session.
 const NO_VIDEO_TIMEOUT_MS: i64 = 8_000;
@@ -36,6 +39,8 @@ const NO_VIDEO_TIMEOUT_MS: i64 = 8_000;
 const NO_BYTES_TIMEOUT_MS: i64 = 2_000;
 /// Input considered lost for health reporting.
 const LOST_AFTER_MS: u64 = 500;
+/// The mixer calls a track absent after the same time.
+const SOUND_LOST_AFTER_MS: u64 = 1_000;
 /// A connected client that never sent anything: it holds the only place of a listener.
 const FIRST_BYTES_TIMEOUT_MS: i64 = 5_000;
 /// The slate is on air meanwhile, so a longer wait would only prolong the outage.
@@ -58,31 +63,51 @@ const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 pub struct IngestMonitor {
     clock: ProgramClock,
     last_frame_ms: AtomicI64,
+    /// When the picture last came back: sound needs time to follow it.
+    picture_since_ms: AtomicI64,
+    /// When each input track last delivered sound; `None` for a track that nobody uses.
+    last_sound_ms: Vec<Option<AtomicI64>>,
     last_bytes_ms: AtomicI64,
     client_since_ms: AtomicI64,
     /// When the clock of the sender last jumped freely.
     clock_young_ms: AtomicI64,
+    /// From the time of the sender, which the demuxer puts on every unit, to the program's.
+    clock_delay_ns: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
     format_error: Mutex<Option<String>>,
+    srt: Mutex<Option<SrtLinkStatus>>,
 }
 
 impl IngestMonitor {
-    pub fn new(clock: ProgramClock) -> Self {
+    pub fn new(clock: ProgramClock, audio_map: &[AudioMapEntry]) -> Self {
+        let routes = group_routes(audio_map);
+        let is_used = |routes: &Vec<Route>| !routes.is_empty();
         Self {
             clock,
             last_frame_ms: AtomicI64::new(NEVER),
+            picture_since_ms: AtomicI64::new(NEVER),
+            last_sound_ms: routes
+                .iter()
+                .map(|routes| is_used(routes).then(|| AtomicI64::new(NEVER)))
+                .collect(),
             last_bytes_ms: AtomicI64::new(NEVER),
             client_since_ms: AtomicI64::new(NEVER),
             clock_young_ms: AtomicI64::new(NEVER),
+            clock_delay_ns: AtomicI64::new(0),
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
             format_error: Mutex::new(None),
+            srt: Mutex::default(),
         }
     }
 
     pub fn last_frame_ms(&self) -> Option<u64> {
         u64::try_from(self.last_frame_ms.load(Ordering::Relaxed)).ok()
+    }
+
+    pub fn srt_link(&self) -> Option<SrtLinkStatus> {
+        *lock(&self.srt)
     }
 
     pub fn sessions(&self) -> u64 {
@@ -100,9 +125,56 @@ impl IngestMonitor {
         if age >= LOST_AFTER_MS || self.last_frame_ms().is_none() {
             return IngestHealth::Lost { since_ms: age };
         }
-        match lock(&self.degraded).clone() {
-            Some(reason) => IngestHealth::Degraded { reason },
-            None => IngestHealth::Locked,
+        let missing = self.tracks_without_sound().unwrap_or_default();
+        let no_sound =
+            (!missing.is_empty()).then(|| format!("no sound arrives on input tracks {missing:?}"));
+        let reasons: Vec<String> = no_sound
+            .into_iter()
+            .chain(lock(&self.degraded).clone())
+            .collect();
+        if reasons.is_empty() {
+            return IngestHealth::Locked;
+        }
+        IngestHealth::Degraded {
+            reason: reasons.join("; "),
+        }
+    }
+
+    /// Mapped input tracks, from 0, that deliver nothing while the picture goes on. `None` without
+    /// a picture: then the whole input is away. Coded silence is sound.
+    pub fn tracks_without_sound(&self) -> Option<Vec<usize>> {
+        let now = self.clock.now_ms();
+        let is_picture_live = self
+            .last_frame_ms()
+            .is_some_and(|at| now.saturating_sub(at) < LOST_AFTER_MS);
+        let picture_since = self.picture_since_ms.load(Ordering::Relaxed);
+        is_picture_live.then(|| {
+            let is_missing = |last: &AtomicI64| {
+                let since = last.load(Ordering::Relaxed).max(picture_since);
+                now.saturating_sub(since.max(0) as u64) > SOUND_LOST_AFTER_MS
+            };
+            let tracks = self.last_sound_ms.iter().enumerate();
+            tracks
+                .filter(|(_, last)| last.as_ref().is_some_and(is_missing))
+                .map(|(track, _)| track)
+                .collect()
+        })
+    }
+
+    fn mark_frame(&self) {
+        let now = self.clock.now_ms();
+        let is_back = self
+            .last_frame_ms()
+            .is_none_or(|at| now.saturating_sub(at) >= LOST_AFTER_MS);
+        if is_back {
+            self.mark(&self.picture_since_ms);
+        }
+        self.mark(&self.last_frame_ms);
+    }
+
+    fn mark_sound(&self, track: usize) {
+        if let Some(Some(last)) = self.last_sound_ms.get(track) {
+            self.mark(last);
         }
     }
 
@@ -206,6 +278,7 @@ impl Ingest {
         while !shutdown.load(Ordering::Relaxed) {
             let session = self.monitor.sessions.fetch_add(1, Ordering::Relaxed) + 1;
             let started = Instant::now();
+            let frame_before = self.monitor.last_frame_ms();
             let reason = match self.run_session(shutdown) {
                 Ok(()) => return,
                 Err(err) => match &self.endpoint {
@@ -215,7 +288,7 @@ impl Ingest {
             };
             release_freed_memory();
             let had_video = started.elapsed() > Duration::from_secs(5)
-                && self.monitor.last_frame_ms().is_some();
+                && self.monitor.last_frame_ms() != frame_before;
             attempt = if had_video { 1 } else { attempt + 1 };
             let wait = match &self.endpoint {
                 InputSource::Srt(peer) => peer.retry_wait(CALLER_RETRY, attempt, 0.5),
@@ -238,6 +311,7 @@ impl Ingest {
         self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.client_since_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.set_degraded(None);
+        *lock(&self.monitor.srt) = None;
         let pipeline = match &self.endpoint {
             InputSource::Srt(peer) => self.build_session(peer)?,
             InputSource::Decklink(device) => self.build_decklink(*device)?,
@@ -253,6 +327,7 @@ impl Ingest {
             gst::MessageType::Eos,
         ];
         let mut first_bytes_ms = None;
+        let mut link_read_ms = 0;
         loop {
             if shutdown.load(Ordering::Relaxed) {
                 return Ok(());
@@ -279,6 +354,12 @@ impl Ingest {
                 bail!("sender silent for {NO_BYTES_TIMEOUT_MS} ms");
             }
             let connected_ms = *first_bytes_ms.get_or_insert(now);
+            if now - link_read_ms > LINK_INTERVAL_MS {
+                link_read_ms = now;
+                *lock(&self.monitor.srt) = pipeline
+                    .by_name(SRT_SOURCE)
+                    .and_then(|source| srt_link::read(&source, Side::Receiver));
+            }
             let last_frame = self.monitor.last_frame_ms.load(Ordering::Relaxed);
             if now - last_frame.max(connected_ms) > NO_VIDEO_TIMEOUT_MS {
                 bail!("connected but no decodable video for {NO_VIDEO_TIMEOUT_MS} ms");
@@ -337,6 +418,7 @@ impl Ingest {
         let pipeline = gst::Pipeline::with_name("ingest");
         self.clock.attach(&pipeline);
         let source = gst::ElementFactory::make("srtsrc")
+            .name(SRT_SOURCE)
             .property("uri", &peer.uri)
             .property("latency", self.latency_ms as i32)
             .property("auto-reconnect", false)
@@ -432,7 +514,10 @@ impl Ingest {
                 feed.sync
                     .clock_observed(clock.jitter_ns(), clock.jumps() - jumps);
             }
-            if clock.is_young() {
+            monitor
+                .clock_delay_ns
+                .store(clock.delay_ns(), Ordering::Relaxed);
+            if clock.is_young() || clock.jumps() > jumps {
                 monitor.mark(&monitor.clock_young_ms);
             }
             let smoothed = arrival.and_then(|_| clock.packet_time());
@@ -466,6 +551,11 @@ impl Ingest {
         match (kind, mpeg_version) {
             ("video/x-h264", _) => self.attach_video(pipeline, pad, "h264parse", &VIDEO_DECODERS),
             ("video/x-h265", _) => self.attach_video(pipeline, pad, "h265parse", &HEVC_DECODERS),
+            // The usual form of AAC in ISDB-T and DVB-T2, which `avdec_aac` refuses.
+            ("audio/mpeg", 4) if structure.get::<&str>("stream-format") == Ok("loas") => {
+                let decode = "aacparse ! audio/mpeg,stream-format=loas ! avdec_aac_latm";
+                self.attach_audio(pipeline, pad, pid, decode, audio_pids)
+            }
             ("audio/mpeg", 2 | 4) => {
                 self.attach_audio(pipeline, pad, pid, "aacparse ! avdec_aac", audio_pids)
             }
@@ -488,6 +578,7 @@ impl Ingest {
     fn remove_stray_stamps(&self, pad: &gst::Pad, pid: u16) {
         let clock = self.clock.clone();
         let guard = Mutex::new(StampGuard::default());
+        let monitor = self.monitor.clone();
         pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
             let segment = pad
                 .sticky_event::<gst::event::Segment>(0)
@@ -495,6 +586,16 @@ impl Ingest {
             let (Some(segment), Some(buffer)) = (segment, info.buffer_mut()) else {
                 return gst::PadProbeReturn::Ok;
             };
+            let delay_ns = monitor.clock_delay_ns.load(Ordering::Relaxed);
+            let moved = |at: gst::ClockTime| {
+                at.nseconds()
+                    .checked_add_signed(delay_ns)
+                    .map(gst::ClockTime::from_nseconds)
+            };
+            let (pts, dts) = (buffer.pts().and_then(moved), buffer.dts().and_then(moved));
+            let writable = buffer.make_mut();
+            writable.set_pts(pts);
+            writable.set_dts(dts);
             let running_time = buffer
                 .pts()
                 .and_then(|pts| segment.to_running_time(pts))
@@ -577,7 +678,7 @@ impl Ingest {
             };
             if let Some(at) = running_time_ns(sample, pts) {
                 if ingest.feed.push_video(buffer, at) {
-                    ingest.monitor.mark(&ingest.monitor.last_frame_ms);
+                    ingest.monitor.mark_frame();
                 }
             }
         })
@@ -647,7 +748,10 @@ impl Ingest {
                 return;
             };
             let track = track_index();
-            let Some((track, routes)) = track.and_then(|t| Some((t, ingest.routes.get(t)?))) else {
+            let Some((track, routes)) = track
+                .and_then(|t| Some((t, ingest.routes.get(t)?)))
+                .filter(|(_, routes)| !routes.is_empty())
+            else {
                 return;
             };
             let stamp = buffer.pts().and_then(|pts| running_time_ns(sample, pts));
@@ -659,7 +763,9 @@ impl Ingest {
                     return;
                 };
                 block.samples = route_to_bus(&block.samples, channels, routes, ingest.bus_channels);
-                ingest.feed.push_audio(track, block);
+                if ingest.feed.push_audio(track, block) {
+                    ingest.monitor.mark_sound(track);
+                }
             }
         })
     }
@@ -987,6 +1093,30 @@ mod tests {
         assert_eq!(picked("high").as_deref(), Some("openh264dec"));
         assert_eq!(picked("high-4:2:2").as_deref(), Some("avdec_h264"));
         assert_eq!(picked("high-10").as_deref(), Some("avdec_h264"));
+    }
+
+    #[test]
+    fn reports_only_the_used_tracks_that_went_quiet_under_a_live_picture() {
+        gst::init().unwrap();
+        let entry = |track, to| AudioMapEntry {
+            track,
+            channel: 0,
+            to,
+        };
+        let monitor = IngestMonitor::new(ProgramClock::start(), &[entry(0, 1), entry(2, 2)]);
+        assert_eq!(monitor.tracks_without_sound(), None);
+        thread::sleep(Duration::from_millis(1_200));
+        monitor.mark_frame();
+        assert_eq!(monitor.tracks_without_sound(), Some(vec![]));
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(100));
+            monitor.mark_frame();
+            monitor.mark_sound(2);
+        }
+        assert_eq!(monitor.tracks_without_sound(), Some(vec![0]));
+        assert!(matches!(monitor.health(), IngestHealth::Degraded { .. }));
+        monitor.mark_sound(0);
+        assert_eq!(monitor.health(), IngestHealth::Locked);
     }
 
     #[test]

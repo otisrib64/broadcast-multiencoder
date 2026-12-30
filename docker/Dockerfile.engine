@@ -69,8 +69,10 @@ LABEL org.opencontainers.image.source="https://github.com/otisrib64/broadcast-mu
       org.opencontainers.image.revision="${GIT_REVISION}" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="GPL-2.0-or-later"
+# Without a volume here, a stop still survives every restart of the same container.
 ENV GST_REGISTRY=/tmp/gst-registry.bin \
-    BME_REQUIRE_GPU=0
+    BME_REQUIRE_GPU=0 \
+    BME_STATE_DIR=/app/state
 
 COPY --from=runtime-collector /rootfs/ /
 COPY docker/entrypoint.sh /usr/local/bin/bme-entrypoint

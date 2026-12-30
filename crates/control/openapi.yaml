@@ -1,0 +1,507 @@
+openapi: 3.1.0
+info:
+  title: broadcast-multiencoder control API
+  version: v1
+  description: |
+    State, alarms, events, configuration, and commands of every program. Guide: docs/api.md.
+
+    Within v1, fields, event types, and alarm codes may be added and are never renamed or removed.
+    Ignore the ones you do not know.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - token: []
+tags:
+  - name: state
+  - name: events
+  - name: commands
+    description: The answer comes after the engine applied the command, with the resulting state.
+
+paths:
+  /healthz:
+    get:
+      tags: [state]
+      summary: Only proves that the control service answers
+      security: []
+      responses:
+        "200": { description: The service answers }
+  /metrics:
+    get:
+      tags: [state]
+      summary: Prometheus metrics
+      responses:
+        "200":
+          description: Text exposition format 0.0.4
+          content: { text/plain: { schema: { type: string } } }
+  /api/v1/openapi.yaml:
+    get:
+      tags: [state]
+      summary: This document
+      responses:
+        "200":
+          description: OpenAPI 3.1
+          content: { application/yaml: { schema: { type: string } } }
+  /api/v1/info:
+    get:
+      tags: [state]
+      summary: Version and run of the control service
+      responses:
+        "200":
+          description: Version
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, run_id, programs]
+                properties:
+                  version: { type: string }
+                  run_id: { $ref: "#/components/schemas/RunId" }
+                  programs: { type: integer }
+  /api/v1/programs:
+    get:
+      tags: [state]
+      summary: State of every program
+      responses:
+        "200":
+          description: Programs
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/Program" } }
+  /api/v1/alarms:
+    get:
+      tags: [state]
+      summary: Everything that is wrong now, in every program
+      responses:
+        "200":
+          description: Empty when all is well
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/ProgramAlarm" } }
+  /api/v1/events:
+    get:
+      tags: [events]
+      summary: WebSocket with the complete state, at the connection and after each change
+      responses:
+        "101": { description: "Messages are {event: snapshot, programs: [Program]}" }
+        "429": { description: 64 readers are already connected }
+  /api/v1/events/history:
+    get:
+      tags: [events]
+      summary: The last events, oldest first
+      parameters:
+        - $ref: "#/components/parameters/After"
+        - $ref: "#/components/parameters/RunIdQuery"
+        - name: limit
+          in: query
+          schema: { type: integer, default: 200, minimum: 1, maximum: 2000 }
+      responses:
+        "200":
+          description: A page of events
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+  /api/v1/events/stream:
+    get:
+      tags: [events]
+      summary: The same events as they happen, as server-sent events
+      description: The id of each message is `run_id.id`. Send it back in `Last-Event-ID` to continue.
+      parameters:
+        - $ref: "#/components/parameters/After"
+        - $ref: "#/components/parameters/RunIdQuery"
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: |
+            Never ends. The data of each message is an Event. A message of type `missed`, with
+            `{events: N}`, comes first when N events after the one you had are no longer kept.
+          content: { text/event-stream: { schema: { $ref: "#/components/schemas/Event" } } }
+        "429": { description: 64 readers are already connected }
+  /api/v1/programs/{id}:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    get:
+      tags: [state]
+      summary: State of one program
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/config:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    get:
+      tags: [state]
+      summary: The program file that the engine loaded
+      description: It names the environment variables that hold addresses and keys, never their values.
+      responses:
+        "200":
+          description: Same fields as docs/configuration.md
+          content: { application/json: { schema: { type: object } } }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/info:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    get:
+      tags: [state]
+      summary: Version of the engine and the encoders of its machine
+      responses:
+        "200":
+          description: Engine
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [program_id, version, run_id, encoders]
+                properties:
+                  program_id: { type: string }
+                  version: { type: string }
+                  run_id: { $ref: "#/components/schemas/RunId" }
+                  encoders:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        encoder: { enum: [nvenc, openh264, x264] }
+                        codec: { enum: [h264, h265, av1] }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/start:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    post:
+      tags: [commands]
+      summary: Put every destination on air
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/stop:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    post:
+      tags: [commands]
+      summary: Take every destination off air, until someone starts it again
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/destinations/{dest_id}/{action}:
+    parameters:
+      - $ref: "#/components/parameters/Program"
+      - { name: dest_id, in: path, required: true, schema: { type: string } }
+      - { name: action, in: path, required: true, schema: { enum: [start, stop, reconnect] } }
+    post:
+      tags: [commands]
+      summary: Command one destination. `reconnect` does nothing to a stopped one
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/contingency:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    post:
+      tags: [commands]
+      summary: Force the slate or the live input, or go back to automatic
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mode]
+              properties: { mode: { enum: [auto, force_slate, force_live] } }
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/delays:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    patch:
+      tags: [commands]
+      summary: Delay picture and sound
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                video_ms: { type: integer, minimum: 0, maximum: 10000 }
+                audio_ms: { type: integer, minimum: 0, maximum: 10000 }
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/output-buffer:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    patch:
+      tags: [commands]
+      summary: Turn the output buffer on or off
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+                ms: { type: integer, minimum: 20, maximum: 2000 }
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/audio/matrix:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    patch:
+      tags: [commands]
+      summary: Change one gain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [destination_id, input_channel, output_channel, gain_db, muted, ramp_ms]
+              properties:
+                destination_id: { type: string }
+                track: { type: integer, minimum: 0, default: 0 }
+                input_channel: { type: integer, minimum: 1, maximum: 64 }
+                output_channel: { enum: [1, 2] }
+                gain_db: { type: number, maximum: 24 }
+                muted: { type: boolean }
+                ramp_ms: { type: integer, minimum: 0, maximum: 5000 }
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+  /api/v1/programs/{id}/audio/mapping:
+    parameters: [{ $ref: "#/components/parameters/Program" }]
+    get:
+      tags: [state]
+      summary: The audio mapping on air
+      responses:
+        "200":
+          description: Edit `destinations` and send only that back
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AudioMapping" }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      tags: [commands]
+      summary: Replace the whole mapping of the destinations in the list
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [destinations]
+              additionalProperties: false
+              properties:
+                ramp_ms: { type: integer, minimum: 0, maximum: 5000, default: 20 }
+                destinations: { $ref: "#/components/schemas/AudioDestinations" }
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [commands]
+      summary: Go back to the mapping of the program file
+      responses:
+        "200": { $ref: "#/components/responses/Program" }
+        default: { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    token: { type: http, scheme: bearer }
+  parameters:
+    Program: { name: id, in: path, required: true, schema: { type: string } }
+    After:
+      name: after
+      in: query
+      description: The `next_after` of the previous page
+      schema: { type: integer, default: 0 }
+    RunIdQuery:
+      name: run_id
+      in: query
+      description: The `run_id` of the previous page. If the service restarted since, you get all it has
+      schema: { $ref: "#/components/schemas/RunId" }
+  responses:
+    Program:
+      description: The state of the program
+      content: { application/json: { schema: { $ref: "#/components/schemas/Program" } } }
+    Error:
+      description: |
+        404 unknown program or destination, 422 refused by the engine, 502 the engine does not
+        answer, 503 the program has no engine
+      content:
+        application/json:
+          schema: { type: object, properties: { error: { type: string } } }
+  schemas:
+    RunId: { type: integer, description: Changes when the process restarts }
+    UnixMs: { type: integer, description: Unix time in milliseconds }
+    Storage:
+      enum: [disabled, saving, saved, failed]
+      description: Whether a restart would keep it. `failed` and `disabled` mean no
+    Program:
+      type: object
+      required: [id, name, channel_count, destinations, engine]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        channel_count: { type: integer }
+        destinations:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              protocol: { enum: [srt, rtmp, ertmp] }
+              video_bitrate_kbps: { type: integer }
+              transport_bitrate_kbps: { type: [integer, "null"] }
+        engine:
+          oneOf:
+            - type: object
+              required: [link]
+              properties: { link: { const: not_configured } }
+            - type: object
+              required: [link, error, since_ms]
+              properties:
+                link: { const: unreachable }
+                error: { type: string }
+                since_ms: { $ref: "#/components/schemas/UnixMs" }
+            - type: object
+              required: [link, status]
+              properties:
+                link: { const: online }
+                status: { $ref: "#/components/schemas/EngineStatus" }
+    EngineStatus:
+      type: object
+      required:
+        - program_id
+        - uptime_ms
+        - delays
+        - output_buffer
+        - contingency_mode
+        - ingest_health
+        - liveness
+        - input_sync
+        - destinations
+        - audio_peak_dbfs
+        - audio_mapping
+        - recovery
+        - alarms
+      properties:
+        program_id: { type: string }
+        uptime_ms: { type: integer }
+        delays: { type: object }
+        output_buffer: { type: object }
+        contingency_mode: { enum: [auto, force_slate, force_live] }
+        ingest_health:
+          type: object
+          properties:
+            status: { enum: [locked, degraded, lost] }
+            reason: { type: string }
+            since_ms: { type: integer, description: How long ago the last picture arrived }
+        liveness: { type: object }
+        input_sync: { type: object }
+        input_srt: { $ref: "#/components/schemas/SrtLink" }
+        destinations:
+          type: array
+          items:
+            type: object
+            required: [id, state, bytes_sent_total, failures_total, dropped_units_total]
+            properties:
+              id: { type: string }
+              state:
+                type: object
+                properties:
+                  state: { enum: [stopped, connecting, streaming, reconnecting, stopping] }
+                  attempt: { type: integer }
+                  next_retry_ms: { type: integer }
+                  last_error_redacted: { type: string }
+              bytes_sent_total: { type: integer }
+              failures_total: { type: integer }
+              dropped_units_total: { type: integer }
+              srt: { $ref: "#/components/schemas/SrtLink" }
+        audio_peak_dbfs: { type: array, items: { type: number } }
+        audio_mapping: { $ref: "#/components/schemas/AudioMapping" }
+        recovery:
+          type: object
+          required: [on_restart, stops, previous_run]
+          properties:
+            on_restart: { enum: [resume, stay_off_air] }
+            stops: { $ref: "#/components/schemas/Storage" }
+            previous_run:
+              type: object
+              properties:
+                result: { enum: [unknown, clean, failed, interrupted] }
+                error: { type: string }
+        alarms: { type: array, items: { $ref: "#/components/schemas/Alarm" } }
+    SrtLink:
+      type: object
+      description: Counters start again with each connection
+      properties:
+        rtt_ms: { type: number }
+        latency_ms: { type: integer }
+        packets_lost: { type: integer }
+        packets_retransmitted: { type: integer }
+        packets_dropped: { type: integer }
+    Alarm:
+      type: object
+      required: [code, severity, reason, since_ms]
+      properties:
+        code:
+          enum:
+            - engine_unreachable
+            - input_lost
+            - input_degraded
+            - not_live
+            - input_sync
+            - destination_down
+            - state_not_saved
+        severity: { enum: [warning, critical] }
+        destination: { type: string }
+        reason: { type: string }
+        since_ms: { $ref: "#/components/schemas/UnixMs" }
+    ProgramAlarm:
+      allOf:
+        - $ref: "#/components/schemas/Alarm"
+        - type: object
+          required: [program]
+          properties: { program: { type: string } }
+    Event:
+      type: object
+      required: [id, at_ms, level, type, details]
+      properties:
+        id: { type: integer }
+        at_ms: { $ref: "#/components/schemas/UnixMs" }
+        level: { enum: [INFO, WARN, ERROR] }
+        type: { type: string }
+        program: { type: string }
+        details: { type: object }
+    EventPage:
+      type: object
+      required: [run_id, events, missed, next_after]
+      properties:
+        run_id: { $ref: "#/components/schemas/RunId" }
+        events: { type: array, items: { $ref: "#/components/schemas/Event" } }
+        missed: { type: integer, description: Events after `after` that are no longer kept }
+        next_after: { type: integer }
+    AudioMapping:
+      type: object
+      required: [storage, destinations]
+      properties:
+        storage: { $ref: "#/components/schemas/Storage" }
+        destinations: { $ref: "#/components/schemas/AudioDestinations" }
+    AudioDestinations:
+      type: array
+      items:
+        type: object
+        required: [id, tracks]
+        properties:
+          id: { type: string }
+          tracks:
+            type: array
+            items:
+              type: object
+              required: [L, R]
+              properties:
+                L: { $ref: "#/components/schemas/Mix" }
+                R: { $ref: "#/components/schemas/Mix" }
+    Mix:
+      type: array
+      items:
+        type: object
+        required: [channel, gain_db]
+        properties:
+          channel: { type: integer, minimum: 1, maximum: 64 }
+          gain_db: { type: number, maximum: 24 }

@@ -14,7 +14,7 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 |---|---|
 | **Stability** | 27 h of testing, 162 failures caused on purpose, 162 recovered. When an input or a destination fails, the program goes on |
 | **Reach** | One program feeds many SRT and RTMP destinations, each with its own connection and its own audio mix |
-| **Scale** | Need another program? Start another container. 8 programs at 1080p59.94 ran together on one RTX 4070 Ti |
+| **Scale** | Need another program? Start another container. 8 programs at 1080p59.94 run together on one RTX 4070 Ti, with [the right preset or codec](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti) |
 | **Audio** | Up to 64 discrete channels per program, 8 in the long tests. The goal: 16, proven for days on real SDI |
 | **Control** | Destinations, gains, delays, and audio mapping change on air, through an [HTTP and WebSocket API](docs/api.md). Metrics for Prometheus |
 
@@ -158,7 +158,7 @@ CI repeats the failure tests on every change, against the production image itsel
 
 ## Run your own program
 
-1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.2.0`, or [build it](#development).
+1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, or [build it](#development).
 2. Write a program file. [`program-4x-8ch-cbr.yaml`](config/examples/program-4x-8ch-cbr.yaml) matches the Compose file below. [Every field](docs/configuration.md)
 3. Put addresses and keys in `.env`, from [`.env.example`](.env.example). They never go in the program file.
 4. Start from [`docker/compose.example.yml`](docker/compose.example.yml): four programs on one GPU and the [control API](docs/api.md).

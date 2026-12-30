@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_mapping::TrackMapping;
 use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
 use crate::delay::{validate_delays, DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
@@ -35,6 +36,8 @@ pub struct ProgramConfig {
     #[serde(default)]
     pub output_buffer: OutputBufferConfig,
     pub contingency: ContingencyConfig,
+    #[serde(default)]
+    pub on_restart: RestartPolicy,
     pub video_profiles: BTreeMap<String, VideoProfile>,
     pub destinations: Vec<DestinationConfig>,
 }
@@ -164,6 +167,17 @@ pub struct AudioMapEntry {
 pub enum RecoveryMode {
     Automatic,
     Manual,
+}
+
+/// What the engine does with the destinations when it starts. One that the operator stopped stays
+/// off air under both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartPolicy {
+    #[default]
+    Resume,
+    /// Waits for the operator, after a failure as after any other start.
+    StayOffAir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +852,11 @@ impl ProgramConfig {
                 }
                 validate_gain_db(&field, contrib.gain_db)?;
             }
+            // A channel named twice adds up, and the API refuses the sum it would then show.
+            let summed = TrackMapping::from(track);
+            for contrib in summed.left.iter().chain(&summed.right) {
+                validate_gain_db(&field, contrib.gain_db)?;
+            }
         }
         Ok(())
     }
@@ -1070,6 +1089,11 @@ mod tests {
                 "channel: 9, gain_db: -3",
             ),
             ("absurd gain", "gain_db: -3", "gain_db: 90"),
+            (
+                "repeated channel whose sum is too loud",
+                "channel: 5, gain_db: -3",
+                "channel: 1, gain_db: 20 }, { channel: 1, gain_db: 20",
+            ),
             (
                 "multitrack over RTMP",
                 "video_profile: hd-cbr-6m\n    tracks:",

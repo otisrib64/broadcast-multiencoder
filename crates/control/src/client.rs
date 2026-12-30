@@ -4,17 +4,22 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode, Uri};
-use bme_core::{EngineCommand, EngineStatus};
+use bme_core::{EngineCommand, EngineStatus, ProgramConfig};
+use bme_service::events::EventPage;
 use bme_service::ApiToken;
 use http_body_util::{BodyExt, Limited};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use thiserror::Error;
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Few enough that the largest commands, which are events too, fit in one answer.
+const EVENT_PAGE: usize = 100;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum EngineError {
@@ -72,7 +77,7 @@ impl EngineClient {
     /// Current status, refusing an engine that runs a different program.
     pub async fn status(&self) -> Result<EngineStatus, EngineError> {
         let request = self.request(Method::GET, "/v1/status", Body::empty())?;
-        let status = self.exchange(request, STATUS_TIMEOUT).await?;
+        let status: EngineStatus = self.exchange(request, STATUS_TIMEOUT).await?;
         if status.program_id == self.program_id {
             return Ok(status);
         }
@@ -89,6 +94,26 @@ impl EngineClient {
         let body = serde_json::to_vec(command).map_err(unreachable)?;
         let request = self.request(Method::POST, "/v1/command", Body::from(body))?;
         self.exchange(request, COMMAND_TIMEOUT).await
+    }
+
+    /// The program file that the engine loaded, which may differ from the one given to us.
+    pub async fn config(&self) -> Result<ProgramConfig, EngineError> {
+        self.status().await?;
+        let request = self.request(Method::GET, "/v1/config", Body::empty())?;
+        self.exchange(request, STATUS_TIMEOUT).await
+    }
+
+    pub async fn info(&self) -> Result<Value, EngineError> {
+        self.status().await?;
+        let request = self.request(Method::GET, "/v1/info", Body::empty())?;
+        self.exchange(request, STATUS_TIMEOUT).await
+    }
+
+    /// Events after `after`; `run_id` tells the engine which of its runs that id belongs to.
+    pub async fn events(&self, run_id: u64, after: u64) -> Result<EventPage, EngineError> {
+        let path = format!("/v1/events?run_id={run_id}&after={after}&limit={EVENT_PAGE}");
+        let request = self.request(Method::GET, &path, Body::empty())?;
+        self.exchange(request, STATUS_TIMEOUT).await
     }
 
     fn request(
@@ -108,18 +133,21 @@ impl EngineClient {
         builder.body(body).map_err(unreachable)
     }
 
-    async fn exchange(
+    async fn exchange<T: DeserializeOwned>(
         &self,
         request: Request<Body>,
         timeout: Duration,
-    ) -> Result<EngineStatus, EngineError> {
+    ) -> Result<T, EngineError> {
         let (code, body) = tokio::time::timeout(timeout, self.send(request))
             .await
             .map_err(|_| unreachable(format!("no answer within {} ms", timeout.as_millis())))??;
         match code {
             StatusCode::OK => serde_json::from_slice(&body).map_err(unreachable),
             StatusCode::UNPROCESSABLE_ENTITY => Err(EngineError::Rejected(error_message(&body))),
-            other => Err(unreachable(format!("HTTP {other}"))),
+            other => Err(unreachable(format!(
+                "HTTP {other}: {}",
+                error_message(&body)
+            ))),
         }
     }
 

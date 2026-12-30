@@ -79,6 +79,9 @@ pub enum CoreError {
     #[error("parse YAML config: {0}")]
     YamlParse(String),
 
+    #[error("the engine is ending: the command was not applied")]
+    ShuttingDown,
+
     #[error("read config file '{path}': {message}")]
     Io { path: String, message: String },
 }

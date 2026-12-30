@@ -19,6 +19,7 @@ SAMPLE_RATE = 48_000
 DURATION_SECONDS = 1.5
 CHANNEL_1_FREQ = 211
 CHANNEL_2_FREQ = 307
+UNEXPECTED_FREQ = 601
 
 Tone = tuple[int, float]
 Signals = tuple[tuple[Tone, ...], ...]
@@ -78,6 +79,16 @@ SCENARIOS = (
             issues=(("unwanted sum",), ()),
         ),
         id="detects-unwanted-sum",
+    ),
+    pytest.param(
+        Scenario(
+            signals=(
+                ((CHANNEL_1_FREQ, -20.0), (UNEXPECTED_FREQ, -26.0)),
+                ((CHANNEL_2_FREQ, -20.0),),
+            ),
+            issues=(("unwanted sum",), ()),
+        ),
+        id="detects-a-channel-that-nobody-expects",
     ),
     pytest.param(
         Scenario(

@@ -251,7 +251,7 @@ def decode_video(path: Path, separate_fields: bool = False) -> DecodedVideo:
     return DecodedVideo(frames.mean(axis=1), pts)
 
 
-def decode_audio(path: Path) -> DecodedAudio:
+def decode_audio(path: Path, position: int = 0) -> DecodedAudio:
     command = [
         "ffmpeg",
         "-nostdin",
@@ -261,9 +261,9 @@ def decode_audio(path: Path) -> DecodedAudio:
         "-i",
         str(path),
         "-map",
-        "0:a:0",
+        f"0:a:{position // 2}",
         "-af",
-        "pan=mono|c0=c0,ashowinfo",
+        f"pan=mono|c0=c{position % 2},ashowinfo",
         "-ar",
         str(SAMPLE_RATE),
         "-ac",
@@ -392,14 +392,16 @@ def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Measure A/V sync marker offset")
     parser.add_argument("media_file", type=Path)
     parser.add_argument("--json", type=Path, dest="json_output")
+    parser.add_argument("--position", type=int, default=0,
+                        help="output position that carries the beep, two positions per track")
     return parser
 
 
-def run_measurement(path: Path) -> SyncResult:
+def run_measurement(path: Path, position: int = 0) -> SyncResult:
     metadata = probe_video(path)
     interlaced = metadata.field_order in INTERLACED_ORDERS
     video = decode_video(path, separate_fields=interlaced)
-    audio = decode_audio(path)
+    audio = decode_audio(path, position)
     flashes = detect_flashes(video.mean_luma, video.pts_seconds)
     beeps = detect_beep_onsets(audio.samples, audio.initial_pts_seconds)
     period = calculate_frame_period_ms(video.pts_seconds, metadata.r_frame_rate)
@@ -422,7 +424,7 @@ def write_json(path: Path, report: Mapping[str, object]) -> None:
 def main() -> int:
     args = create_parser().parse_args()
     try:
-        result = run_measurement(args.media_file)
+        result = run_measurement(args.media_file, args.position)
         print(format_result(result))
         if args.json_output is not None:
             write_json(args.json_output, create_report(result))
