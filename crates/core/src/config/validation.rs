@@ -97,29 +97,7 @@ impl ProgramConfig {
 
     pub(super) fn validate_input(&self) -> Result<(), CoreError> {
         let input = &self.input;
-        if input.input_type == InputType::Decklink {
-            if input.device_number.is_none() {
-                return Err(CoreError::invalid_field(
-                    "input.device_number",
-                    "required for DeckLink",
-                ));
-            }
-            if input
-                .audio_map
-                .iter()
-                .any(|entry| entry.track != 0 || entry.channel >= 16)
-            {
-                return Err(CoreError::invalid_field(
-                    "input.audio_map",
-                    "DeckLink uses track 0 and channels 0..=15",
-                ));
-            }
-        } else if input.device_number.is_some() {
-            return Err(CoreError::invalid_field(
-                "input.device_number",
-                "requires DeckLink",
-            ));
-        }
+        self.validate_input_device()?;
         let env_refs = [
             ("input.port_env", &input.port_env),
             ("input.url_env", &input.url_env),
@@ -167,6 +145,34 @@ impl ProgramConfig {
                     format!("program channel {} is mapped twice", entry.to),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_input_device(&self) -> Result<(), CoreError> {
+        let input = &self.input;
+        if input.input_type == InputType::Decklink {
+            if input.device_number.is_none() {
+                return Err(CoreError::invalid_field(
+                    "input.device_number",
+                    "required for DeckLink",
+                ));
+            }
+            if input
+                .audio_map
+                .iter()
+                .any(|entry| entry.track != 0 || entry.channel >= 16)
+            {
+                return Err(CoreError::invalid_field(
+                    "input.audio_map",
+                    "DeckLink uses track 0 and channels 0..=15",
+                ));
+            }
+        } else if input.device_number.is_some() {
+            return Err(CoreError::invalid_field(
+                "input.device_number",
+                "requires DeckLink",
+            ));
         }
         Ok(())
     }
