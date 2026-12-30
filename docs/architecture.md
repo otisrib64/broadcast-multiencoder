@@ -49,26 +49,37 @@ Start in [`crates/engine/src/`](../crates/engine/src/). Follow one program from 
 | Entry | `main.rs`, `lib.rs`, `engine.rs` | CLI and watchdog, module declarations, program startup and supervision |
 | API and settings | `api.rs`, `settings.rs` | Engine HTTP routes, environment variables, redaction and supported settings |
 | Shared transport | `srt_link.rs` | SRT statistics for senders and receivers |
-| Input | `input/ingest.rs`, `input/psi.rs` | Capture DeckLink or decode SRT, read the program map and order audio tracks by PID |
+| Input sessions | `input/ingest.rs`, `input/ingest/decklink.rs` | Supervise both sources, handle decoded samples and check the card signal before conversion |
+| SRT input | `input/ingest/srt.rs`, `input/psi.rs`, `input/ingest/color.rs` | Read the transport tables, attach decoders, order audio tracks by packet identifier (PID) and normalize video color |
 | Input timing | `input/input_clock.rs`, `input/stamp_guard.rs`, `input/servo.rs` | Smooth the sender clock, reject stray timestamps and resample decoded audio |
-| Program | `program/pipeline.rs`, `program/encoder.rs` | Compose live video and slate, encode video per profile and audio per track |
+| Program | `program/pipeline.rs`, `program/pipeline/branches.rs`, `program/encoder.rs` | Schedule raw media, build mixer and encoder branches and configure video encoders |
 | On air | `program/contingency.rs`, `program/absent_tracks.rs`, `program/mixer.rs` | Switch between live, freeze and slate, fill missing audio and mix channels |
 | Program timing | `program/clock.rs`, `program/timeline.rs`, `program/av_sync.rs` | Share a clock, lock frames, retime output, gate delivery at keyframes and monitor A/V sync |
 | Output | `output/fanout.rs`, `output/output_meter.rs` | Delay and pace encoded units, measure buffer margin and feed destinations |
 | Delivery | `output/destination.rs`, `output/enhanced_flv.rs`, `output/hevc_flv.rs` | Manage each connection and its retries, package AV1 and HEVC for Enhanced RTMP |
 | State | `state/mapping_store.rs`, `state/stop_store.rs`, `state/run_record.rs`, `state/state_file.rs` | Restore audio routing, stopped destinations and the previous run outcome using atomic state files |
 
+## One picture and one block of sound
+
+Follow one H.264 picture and a block of AAC sound from an SRT socket to an SRT destination. Assume the receiver has joined and its gate is open. An `appsink` delivers samples to Rust on a GStreamer streaming thread. An `appsrc` queues buffers for a streaming thread to take back into GStreamer.
+
+1. **Socket to decoders.** The `ingest` thread in `input/ingest.rs` supervises the session. On the `srtsrc` streaming thread, `input/ingest/srt.rs` reads the program map and sender clock through `input/psi.rs` and `input/input_clock.rs`. The sender clock samples are called program clock references (PCR). The source feeds `tsdemux` directly. Each selected stream enters its own coded queue, limited to two seconds or 32 MiB. Separate queue tasks feed the parsers and decoders.
+2. **Picture.** After color normalization in `input/ingest/color.rs`, the video `appsink` callback in `input/ingest.rs` passes the frame to `ProgramFeed` in `program/pipeline.rs`. `program/timeline.rs` uses the presentation timestamp (PTS) to assign a frame slot. The live video `appsrc` has a 1.5-second queue limit. Like the raw audio queues, it drops the oldest buffers on overflow. In `program/pipeline/branches.rs` the compositor mixes live video over the standby picture (slate). A tee distributes the result to each profile’s five-frame queue. Each `encode{index}` queue task feeds conversion, scaling, rate adjustment, the encoder configured in `program/encoder.rs` and the parser.
+3. **Sound.** The audio `appsink` callback in `input/ingest.rs` resamples with `input/servo.rs`. The callback uses `program/mixer.rs` to route samples to the audio bus, the shared set of program channels. `ProgramFeed` queues them in the mapped track’s five-second `appsrc`. In `program/pipeline/branches.rs` the audio mixer produces blocks of 1,024 samples per channel at 48 kHz. Its streaming callback in `program/pipeline.rs` mixes all stereo tracks under one lock, then queues each mix in a separate five-second `appsrc` feeding an AAC encoder.
+4. **Encoded handoff.** At startup, `forward_units` in `program/pipeline/branches.rs` installs an `appsink` callback on each encoder branch. On a streaming thread it hands each timed unit to the closure in `engine.rs`, which tries to send it through a shared 16,384-entry channel. The `fanout` thread in `output/fanout.rs` adjusts each stream’s presentation and decoding timestamps (PTS and DTS) and holds units in a heap ordered by release time, then arrival order.
+5. **Destination.** On that same thread, `Inlet::deliver` in `output/destination.rs` selects the streams, checks queue pressure and pushes into separate video and audio `appsrc` queues. Streaming tasks feed `h264parse` and `aacparse` into `mpegtsmux`, which combines the streams for `srtsink`. The `dest-{id}` worker watches the connection and handles retries.
+
 ## Programs, encodes and destinations
 
 A source owns one video signal and its embedded channels. A program owns the continuous output timeline, contingency policy and local audio bus. Each engine currently binds one source to one program. The input session can restart while the program continues. Eight programs mean eight independent processing chains, each containing several GStreamer pipelines.
 
-A **configuration profile** names a recipe. For example, 1920×1080 at 60000/1001, H.264 High, 6 Mbps CBR, a 120-picture GOP and preset P5. The **codec profile** (High) constrains bitstream tools. The **preset** (P5) selects an encoder speed/quality tradeoff. An **encode** is a running encoder. A **destination** owns an endpoint, mux, transport, reconnect state and audio selection.
+A **configuration profile** names a recipe. For example, 1920×1080 at 60000/1001, H.264 High, 6 Mbps CBR, a group of pictures (GOP) of 120 frames and preset P5. The **codec profile** (High) constrains bitstream tools. The **preset** (P5) selects an encoder speed/quality tradeoff. An **encode** is a running encoder. A **destination** owns an endpoint, mux, transport, reconnect state and audio selection.
 
 [Engine planning](../crates/engine/src/engine.rs) selects referenced video profile IDs once per program. SRT and RTMP can share the same H.264 access units with different packaging. A different mix or URL alone costs no extra video encode. Adding HEVC or a different raster, rate, bitrate or incompatible GOP requires another recipe. Equivalent recipes under different IDs currently run twice. Reuse one ID where parameters match. Before automatically merging recipes, compare effective encoder settings and dynamic control requirements.
 
 ## Capacity model
 
-Assume one used video profile per program. Each SRT destination in the multichannel case takes eight AAC stereo pairs. The stereo case takes one pair per destination. Counts follow [plan_destinations](../crates/engine/src/engine.rs) and [build_track_encoder](../crates/engine/src/program/pipeline.rs). Network examples assume 9 Mbps per unicast TS including audio, before IP, SRT and retransmissions.
+Assume one used video profile per program. Each SRT destination in the multichannel case takes eight AAC stereo pairs. The stereo case takes one pair per destination. Counts follow [plan_destinations](../crates/engine/src/engine.rs) and [build_track_encoder](../crates/engine/src/program/pipeline/branches.rs). Network examples assume 9 Mbps per unicast TS including audio, before IP, SRT and retransmissions.
 
 | Programs | Local channels | Video encodes | Destinations | AAC encodes, stereo | AAC encodes, 16 channels | TS payload |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -85,9 +96,9 @@ The [density tests](measurements.md#density) used SRT and eight audio channels. 
 
 | Observed mechanism | Risk to verify | Experiment |
 |---|---|---|
-| [Destination](../crates/engine/src/output/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/program/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. The gate also checks 64 MiB aggregate queued payload before admission. An empty track suspends the stall timer only with an open gate | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
-| [Fan-out](../crates/engine/src/output/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 16384-unit channel now signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
-| [Program](../crates/engine/src/program/pipeline.rs) branches have five-buffer video queues. A keyframe request targets all video encoders | A stalled branch can backpressure the common tee. Reconnects can alter GOPs on other profiles | Stall one encoder, then reconnect one destination repeatedly. Inspect sibling GOPs and output cadence |
+| [Destination](../crates/engine/src/output/destination.rs) owns its session and retry thread. Its [gate](../crates/engine/src/program/timeline.rs) closes at 2 s queued video and reopens on a keyframe at or below 500 ms | Audio can accumulate unevenly. The gate also checks 64 MiB aggregate queued payload before admission. With an open gate any empty track suspends the stall timer. With a closed gate all queues must be empty | Stop one reader, then starve one AAC pair. Record each queue, RSS, reconnect time and other receivers' decoded continuity |
+| [Fan-out](../crates/engine/src/output/fanout.rs) drains a shared channel and visits every consumer serially, checking session locks and track membership | An overloaded dispatch thread can build backlog across outputs. A full 16384-unit channel signals a fatal program error. The timed heap and transport queues are separate | Vary destination count at fixed encodes. Compare release lateness, queue growth, CPU and latency percentiles |
+| [Program](../crates/engine/src/program/pipeline/branches.rs) branches have five-buffer video queues. A reconnect requests a keyframe for its profile. Fan-out can request all profiles | A stalled branch can backpressure the common tee. Reconnects can alter GOPs for destinations sharing a profile | Stall one encoder, then reconnect one destination repeatedly. Inspect sibling GOPs and output cadence |
 | The watchdog checks every video and AAC encoder | A single stalled encoder still fails the whole program | Check progress per profile and per decoded receiver independently |
 | One process per program shares GPU, CPU, PCIe, NIC and card resources with peers | Saturation or a shared card profile change can disturb multiple programs | Load one program at a time and measure all others. Repeat with simultaneous reconnects |
 
@@ -99,12 +110,12 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 
 ## Clock, sync, and latency
 
-- Within one engine, pipelines share a clock and base time. Each program starts its own timeline. Compare timestamps across programs only after establishing a common reference.
+- Within one engine, the input and program pipelines share a clock and base time. Each program starts its own timeline. Compare timestamps across programs only after establishing a common reference.
 - On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The demuxer sees only the sender's own clock: it has a filter of its own, and the correction goes on each unit after it. The correction changes by at most 0.25%; a stream that is suddenly too late for the reserve jumps once.
 - Video follows the sender's clock by slipping single frames (`FrameLock`), audio by resampling at most 0.5% (`input/servo.rs`).
 - Audio and video are retimed by the same rule. A configured delay shifts one against the other and nothing else does.
-- A frame may arrive up to **150 ms** (`input.reserve_ms`) after its timestamp before it is dropped. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
-- The program composes a frame as soon as all of its input is there, and waits up to the reserve when something is missing. The pace of the output therefore varies, unless the [output buffer](configuration.md#output_buffer) is on: then each unit leaves at a time that depends only on its timestamp.
+- By default the engine counts a frame as late beyond **150 ms** (`input.reserve_ms`) after its timestamp. It can still take a free frame slot. Measured worst case: 66 ms (1080i, three B-frames, no muxer headroom).
+- The program composes a frame as soon as all of its input is there, and waits up to the reserve when something is missing. The pace of the output therefore varies, unless the [output buffer](configuration.md#output_buffer) is on: then fan-out schedules each unit by its decode timestamp and preserves release order within each stream.
 - The SRT window is not added to that budget: `srtsrc` stamps packets as they leave the window.
 - Measured source-to-decoded-output latency: about **0.73 s**, of which 0.32 s are the two SRT windows ([measurements](measurements.md)).
 
