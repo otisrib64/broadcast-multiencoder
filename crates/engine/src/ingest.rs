@@ -19,7 +19,6 @@ use gstreamer_video as gst_video;
 use serde_json::json;
 
 use crate::clock::{running_time_ns, ProgramClock};
-use crate::destination::jitter_unit;
 use crate::input_clock::InputClock;
 use crate::mixer::{route_to_bus, Route};
 use crate::program::{describe_error, lock, read_f32, ProgramFeed};
@@ -292,7 +291,7 @@ impl Ingest {
                 && self.monitor.last_frame_ms() != frame_before;
             attempt = if had_video { 1 } else { attempt + 1 };
             let wait = match &self.endpoint {
-                InputSource::Srt(peer) => peer.retry_wait(CALLER_RETRY, attempt, jitter_unit()),
+                InputSource::Srt(peer) => peer.retry_wait(CALLER_RETRY, attempt, 0.5),
                 InputSource::Decklink(_) => Duration::from_secs(2),
             };
             log_event(
