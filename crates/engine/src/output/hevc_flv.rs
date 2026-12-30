@@ -1,4 +1,6 @@
-//! H.265 as Enhanced RTMP carries it: units with lengths, and the parameter sets apart.
+//! Prepare H.265 pictures for the Enhanced RTMP muxer. A network abstraction
+//! layer (NAL) unit carries coded picture data or decoder instructions.
+//! FLV uses lengths in place of start codes and sends decoder settings separately.
 
 const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
@@ -58,7 +60,8 @@ fn unescaped(payload: &[u8], len: usize) -> Option<Vec<u8>> {
     (plain.len() == len).then_some(plain)
 }
 
-/// The HEVCDecoderConfigurationRecord of an 8-bit 4:2:0 stream, the only kind this engine encodes.
+/// Build the decoder record for 8-bit 4:2:0 video. Return None for missing parameter
+/// sets, an incomplete profile header or a set too long for its 16-bit length.
 pub fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     const VERSION_1: u8 = 1;
     /// Profile, compatibility, constraints, and level.
@@ -93,7 +96,8 @@ pub fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     Some(record)
 }
 
-/// The access unit with a length before each NAL unit, without what the record already says.
+/// Prefix each retained NAL unit with a four-byte big-endian length. Omit
+/// delimiters and parameter sets carried by the decoder record.
 pub fn with_lengths(unit: &[u8]) -> Vec<u8> {
     let mut sample = Vec::with_capacity(unit.len() + 16);
     for nal in nals(unit) {

@@ -1,8 +1,9 @@
 //! Isolated destination: its own thread, its own pipeline, its own failures.
 //!
-//! The fan-out hands units to [`Inlet::deliver`], which never blocks. The
-//! supervisor thread connects, proves liveness from sink statistics, detects
-//! stalls, and reconnects with capped exponential backoff.
+//! Fan-out takes the session lock to queue encoded units. Streaming threads
+//! feed a muxer, which combines picture and sound for the network sink.
+//! The destination worker monitors bytes sent and reconnects after a stall.
+//! A keyframe lets a receiver start decoding without earlier pictures.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -32,7 +33,7 @@ const LINK_INTERVAL: Duration = Duration::from_secs(1);
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Our own delay may hold back what a connection needs to begin, but not for this long. Longer than
-/// the longest delay and GOP together.
+/// the longest delay and a group of pictures (GOP) together.
 const STARVED_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Connected but no byte accepted by the peer for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,18 +42,23 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(20);
 const EOS_TIMEOUT: Duration = Duration::from_millis(1500);
 const FIRST_AUDIO_PID: usize = 257;
 
+/// An operator action can end a session. Shutdown also ends the worker.
 pub enum DestinationCommand {
     Action(DestinationAction),
     Shutdown,
 }
 
+/// One resolved endpoint and its selection of encoded program streams.
 pub struct DestinationSpec {
     pub id: String,
     pub protocol: DestinationProtocol,
     pub endpoint: Endpoint,
+    /// Video profile shared by all destinations that reference it.
     pub video: StreamKey,
+    /// Program audio stream keys in this destination’s muxer input order.
     pub audio: Vec<StreamKey>,
     pub codec: VideoCodec,
+    /// Fixed SRT transport rate including overhead. None allows a variable rate.
     pub transport_bitrate_kbps: Option<u32>,
     pub reconnect: ReconnectPolicy,
 }
@@ -70,7 +76,7 @@ struct Session {
     video: gst_app::AppSrc,
     audio: Vec<gst_app::AppSrc>,
     gate: Gate,
-    /// First DTS of an RTMP session: each FLV connection starts near zero.
+    /// First decoding timestamp (DTS) of an RTMP session. Each FLV connection starts near zero.
     origin_ns: Option<i64>,
     /// How the muxer sees Enhanced RTMP video, known from the first keyframe on.
     enhanced_caps: Option<gst::Caps>,
@@ -97,7 +103,7 @@ impl Session {
     }
 }
 
-/// Non-blocking entry point plus the observable state of one destination.
+/// Fan-out entry point and status shared across this destination’s reconnects.
 pub struct Inlet {
     id: String,
     video: StreamKey,
@@ -114,6 +120,8 @@ pub struct Inlet {
 }
 
 impl Inlet {
+    /// Read connection state and counters without waiting for a network reply.
+    /// The worker can update individual counters between reads.
     pub fn status(&self) -> DestinationStatus {
         let finished = self.bytes_finished_sessions.load(Ordering::Relaxed);
         DestinationStatus {
@@ -166,6 +174,7 @@ impl UnitConsumer for Inlet {
             .chain(&session.audio)
             .map(|s| s.current_level_bytes())
             .sum::<u64>();
+        // The byte limit covers all streams even when video duration is unavailable.
         let queued_ns = queue_pressure(session.video.current_level_time().nseconds(), queued_bytes);
         if !session.gate.admit(&kind, queued_ns) {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
@@ -179,6 +188,7 @@ impl UnitConsumer for Inlet {
         };
         let stamp = unit.stamp.shifted(-origin);
         // Audio that precedes the first keyframe of a rebased session.
+        // Both presentation time (PTS) and decode time must fit the unsigned output clock.
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
@@ -253,6 +263,7 @@ enum SessionEnd {
     Command(DestinationCommand),
 }
 
+/// Worker that owns one connection at a time and waits for Start when stopped.
 pub struct Destination {
     spec: DestinationSpec,
     inlet: Arc<Inlet>,
@@ -260,12 +271,18 @@ pub struct Destination {
     request_keyframe: Box<dyn Fn() + Send>,
 }
 
+/// Engine access to the worker and its separately shared media inlet.
 pub struct DestinationHandle {
+    /// Receives media on the fan-out thread even while the worker is reconnecting.
     pub inlet: Arc<Inlet>,
+    /// Queue actions for this worker. Sending does not wait for a connection.
     pub commands: Sender<DestinationCommand>,
+    /// Join after shutdown to wait for pipeline release.
     pub thread: thread::JoinHandle<()>,
 }
 
+/// Start a stopped worker named for the destination. Thread creation can fail here.
+/// The first Start command triggers connection setup.
 pub fn spawn(
     spec: DestinationSpec,
     request_keyframe: Box<dyn Fn() + Send>,
@@ -552,6 +569,7 @@ impl Destination {
             VideoCodec::H265 => "h265parse",
             _ => "h264parse",
         };
+        // In a transport stream each pad number becomes a packet identifier (PID).
         let video_pad = if is_ts { "sink_256" } else { "video" };
         let video = add_source(&pipeline, parser, &mux, video_pad)?;
         let audio = (0..self.spec.audio.len())
@@ -635,8 +653,8 @@ fn add_source(
     mux: &gst::Element,
     mux_pad: &str,
 ) -> Result<gst_app::AppSrc> {
-    // Unbounded on purpose: `Gate` bounds the queue at GOP boundaries instead of
-    // letting appsrc punch holes in the middle of a GOP.
+    // The gate stops admission under pressure and waits for a fresh keyframe.
+    // Independent drops here could leave a picture without its references.
     let source = gst_app::AppSrc::builder()
         .format(gst::Format::Time)
         .max_buffers(0)

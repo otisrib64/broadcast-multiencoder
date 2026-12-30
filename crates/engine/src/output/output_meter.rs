@@ -1,4 +1,6 @@
-//! How evenly encoded units come out of the encoder, and whether the output buffer covers it.
+//! Measure arrival variation as fan-out schedules encoded pictures and sound.
+//! Margin excludes the operator’s separate audio and video delays. A negative
+//! value with buffering enabled means the pacing allowance ran out.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,12 +17,14 @@ const LOG_INTERVAL_NS: i64 = 10_000 * NS_PER_MS;
 /// About a second of video.
 const HOLDING_SMOOTHING: f64 = 1.0 / 60.0;
 
-/// One unit as it leaves the encoder, in nanoseconds.
+/// One encoded unit at scheduling time.
 pub struct Arrival {
+    /// Program running time when the scheduler handles this unit.
     pub now_ns: i64,
     pub stream: StreamKey,
-    /// Time left until the fixed moment at which the buffer releases it.
+    /// Target time minus arrival and the medium’s extra delay, in nanoseconds.
     pub margin_ns: i64,
+    /// Only paced streams contribute to holding time, minimum margin and late counts.
     pub is_buffered: bool,
 }
 
@@ -94,9 +98,11 @@ struct State {
     last_log_ns: Option<i64>,
 }
 
+/// Shared timing statistics for the current settings and a cumulative late count.
 pub struct OutputMeter(Mutex<State>);
 
 impl OutputMeter {
+    /// Start with no observations and the configured buffer setting.
     pub fn new(config: OutputBufferConfig) -> Self {
         Self(Mutex::new(State {
             config,
@@ -104,11 +110,12 @@ impl OutputMeter {
         }))
     }
 
+    /// Publish an accepted setting for status before fan-out necessarily processes it.
     pub fn show(&self, config: OutputBufferConfig) {
         lock(&self.0).config = config;
     }
 
-    /// Units released by another rule do not compare.
+    /// Clear measurements on the fan-out thread when timing changes. Preserve the late count.
     pub fn restart(&self) {
         lock(&self.0).measured = Measured::default();
     }
@@ -146,6 +153,8 @@ impl OutputMeter {
         true
     }
 
+    /// Return milliseconds rounded to tenths. Holding time smooths the first video
+    /// profile’s margin. The minimum is absent until a buffered observation after warm-up.
     pub fn status(&self) -> OutputBufferStatus {
         let state = lock(&self.0);
         let measured = &state.measured;

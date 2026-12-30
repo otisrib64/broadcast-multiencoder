@@ -1,7 +1,8 @@
 //! Delay line and fan-out of encoded units to the destinations.
 //!
-//! One thread owns all timestamps. Delays hold *encoded* units, so memory is
-//! bounded by `MAX_DELAY_MS` x bitrate rather than by raw frames.
+//! One thread schedules encoded pictures and audio frames in a heap.
+//! The decode timestamp (DTS) is when a receiver should decode a unit.
+//! The release time is when fan-out offers it to each destination.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -31,6 +32,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// One AAC-LC frame of stereo silence, without a header, as every track is encoded.
 const SILENT_AAC_FRAME: [u8; 6] = [0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
 
+/// Media and control messages share a bounded channel so changes take effect in receive order.
 pub enum FanoutInput {
     Shutdown,
     Unit(AccessUnit),
@@ -40,6 +42,7 @@ pub enum FanoutInput {
 
 /// Receives retimed units in release order.
 pub trait UnitConsumer: Send + Sync {
+    /// Called serially on the fan-out thread. Waiting here delays every destination.
     fn deliver(&self, unit: &AccessUnit);
 }
 
@@ -77,25 +80,35 @@ struct Stream {
     last_release_ns: i64,
 }
 
+/// Owns the per-stream retimers and release schedule for one program during run.
 pub struct Fanout {
+    /// Shared program clock used to decide which units are due.
     pub clock: ProgramClock,
+    /// Extra hold per medium, even when fixed pacing is disabled.
     pub delays: DelayConfig,
+    /// Optional pacing allowance on top of encoder readiness.
     pub buffer: OutputBufferConfig,
-    /// Longest time from the DTS of a unit until an encoder that does not hang delivers it.
+    /// Budget for a unit to reach fan-out after its decode time, in milliseconds.
     pub readiness_ms: u32,
+    /// Arrival measurements shared with status readers.
     pub meter: Arc<OutputMeter>,
+    /// Each inlet selects its streams from the same sequence of released units.
     pub consumers: Vec<Arc<dyn UnitConsumer>>,
+    /// Ask all video profiles for an independent picture when retiming breaks continuity.
     pub request_keyframe: Box<dyn Fn() + Send>,
+    /// Lets the worker exit even while encoder callbacks retain channel senders.
     pub shutdown: Arc<AtomicBool>,
-    /// Last encoded unit per video profile and AAC track.
+    /// Program milliseconds when fan-out last received this stream, or −1 before the first unit.
     pub progress: Arc<HashMap<StreamKey, AtomicI64>>,
 }
 
 impl Fanout {
-    /// Stops on shutdown even while the program retains callbacks.
+    /// Wait on the shared channel until a message arrives or a release is due.
+    /// Shutdown can end the loop with units still pending.
     pub fn run(mut self, input: Receiver<FanoutInput>) {
         let mut streams: HashMap<StreamKey, Stream> = HashMap::new();
         let mut pending: BinaryHeap<Reverse<Pending>> = BinaryHeap::new();
+        // Break equal release times in arrival order, including after a delay reduction.
         let mut sequence = 0;
         while !self.shutdown.load(Ordering::Relaxed) {
             match input.recv_timeout(self.release_due(&mut pending)) {
@@ -144,7 +157,7 @@ impl Fanout {
         delay_for(self.delays, key) + buffer_ms
     }
 
-    /// With the buffer on, a unit leaves at a time that depends only on its timestamp.
+    /// With buffering, target the retimed decode time relative to the timeline origin.
     fn release_at(&self, unit: &AccessUnit, stream: &mut Stream) -> i64 {
         let now_ns = self.clock.now_ns();
         let on_time_ns = unit.stamp.dts - TIMELINE_ORIGIN_NS;

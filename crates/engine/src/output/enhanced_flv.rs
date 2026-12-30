@@ -1,6 +1,6 @@
-//! AV1 and H.265 in FLV (Enhanced RTMP), which GStreamer's FLV muxers do not write.
+//! Package AV1 and H.265 for Enhanced RTMP. FLV tags carry the encoded media.
 //!
-//! `flvmux` interleaves them under AVC caps, and the headers are rewritten on their way to the
+//! `flvmux` interleaves them under an H.264 (AVC) format declaration, and the headers are rewritten on their way to the
 //! server. Only H.265 keeps the composition time, which makes its header longer.
 
 use anyhow::{bail, Context, Result};
@@ -109,7 +109,8 @@ fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     Some(record)
 }
 
-/// What to declare to `flvmux`, read from a keyframe.
+/// Build the muxer format from a keyframe on the fan-out thread. An unreadable
+/// buffer or missing codec header prevents this session from starting on that picture.
 pub fn muxer_caps(keyframe: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Caps> {
     let data = keyframe.map_readable().context("map keyframe")?;
     let record = match codec {
@@ -123,6 +124,8 @@ pub fn muxer_caps(keyframe: &gst::BufferRef, codec: VideoCodec) -> Result<gst::C
         .build())
 }
 
+/// Prepare one picture for FLV by removing the AV1 delimiter or prefixing H.265
+/// units with lengths. Mapping or copying the buffer can fail.
 pub fn muxer_buffer(unit: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Buffer> {
     let data = unit.map_readable().context("map unit")?;
     if codec == VideoCodec::H265 {
@@ -205,7 +208,8 @@ fn rewritten_caps(caps: &gst::CapsRef, codec: FourCc) -> Option<gst::Caps> {
     Some(caps)
 }
 
-/// Makes everything that leaves `mux` say `codec`.
+/// Install a streaming probe before playback to rewrite video and metadata tags.
+/// Reject H.264 or a muxer without an output pad.
 pub fn announce(mux: &gst::Element, codec: VideoCodec) -> Result<()> {
     let codec = match codec {
         VideoCodec::Av1 => AV1,
