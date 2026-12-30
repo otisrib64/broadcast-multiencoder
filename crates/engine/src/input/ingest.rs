@@ -1,7 +1,8 @@
 //! SRT and DeckLink ingest: a disposable pipeline per session, supervised by one thread.
 //!
-//! Every disconnect, decode error, or program-map change ends the session and a
-//! fresh pipeline replaces it. The program pipeline never notices more than a gap.
+//! A disconnect or pipeline error ends a session. A new program map can
+//! replace individual streams within it. Streaming threads hand decoded
+//! samples to the program, which keeps running across reconnects.
 
 mod color;
 mod decklink;
@@ -44,7 +45,7 @@ const LOST_AFTER_MS: u64 = 500;
 const SOUND_LOST_AFTER_MS: u64 = 1_000;
 /// A connected client that never sent anything: it holds the only place of a listener.
 const FIRST_BYTES_TIMEOUT_MS: i64 = 5_000;
-/// The slate is on air meanwhile, so a longer wait would only prolong the outage.
+/// Bound the wait for an SRT caller to try the sender again.
 const CALLER_RETRY: ReconnectPolicy = ReconnectPolicy {
     initial_backoff_ms: 500,
     max_backoff_ms: 2_000,
@@ -53,7 +54,7 @@ const CALLER_RETRY: ReconnectPolicy = ReconnectPolicy {
 const SETTLED_SOUND_MS: i64 = 500;
 const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
 
-/// Observable ingest state, written by streaming threads.
+/// Session and signal health shared by ingest, streaming threads and the engine.
 pub struct IngestMonitor {
     clock: ProgramClock,
     last_frame_ms: AtomicI64,
@@ -74,6 +75,7 @@ pub struct IngestMonitor {
 }
 
 impl IngestMonitor {
+    /// Watch only tracks routed to the program. The clock runs across sessions.
     pub fn new(clock: ProgramClock, audio_map: &[AudioMapEntry]) -> Self {
         let routes = group_routes(audio_map);
         let is_used = |routes: &Vec<Route>| !routes.is_empty();
@@ -96,18 +98,23 @@ impl IngestMonitor {
         }
     }
 
+    /// Program time of the last picture accepted into a frame slot, or None before the first.
     pub fn last_frame_ms(&self) -> Option<u64> {
         u64::try_from(self.last_frame_ms.load(Ordering::Relaxed)).ok()
     }
 
+    /// Latest receiver statistics, or None for capture cards or unavailable statistics.
     pub fn srt_link(&self) -> Option<SrtLinkStatus> {
         *lock(&self.srt)
     }
 
+    /// Counts connection attempts, including the current attempt and setup errors.
     pub fn sessions(&self) -> u64 {
         self.sessions.load(Ordering::Relaxed)
     }
 
+    /// Report a capture format error first. For a lost picture, `since_ms` is the
+    /// elapsed time since the last accepted frame or since the program clock started.
     pub fn health(&self) -> IngestHealth {
         if let Some(reason) = lock(&self.format_error).clone() {
             return IngestHealth::Degraded { reason };
@@ -186,6 +193,7 @@ impl IngestMonitor {
     }
 }
 
+/// Owns the input settings and the connection to one continuous program.
 pub struct Ingest {
     endpoint: InputSource,
     latency_ms: u32,
@@ -201,6 +209,7 @@ pub struct Ingest {
 }
 
 impl Ingest {
+    /// Prepare routing and scan conversion. The worker opens the input after spawn.
     pub fn new(
         cfg: &ProgramConfig,
         endpoint: InputSource,
@@ -223,6 +232,8 @@ impl Ingest {
         }
     }
 
+    /// Start the ingest supervisor. Setup and retries run on that thread.
+    /// An error here means the thread could not start.
     pub fn spawn(self, shutdown: Arc<AtomicBool>) -> Result<thread::JoinHandle<()>> {
         let handle = thread::Builder::new()
             .name("ingest".into())
@@ -273,6 +284,7 @@ impl Ingest {
             InputSource::Srt(peer) => self.build_session(peer)?,
             InputSource::Decklink(device) => self.build_decklink(*device)?,
         };
+        // Every exit must stop streaming before the next session takes over the input.
         let _teardown = NullOnDrop(pipeline.clone());
         pipeline
             .set_state(gst::State::Playing)
@@ -332,6 +344,7 @@ impl Ingest {
                 checked_caps = sample.caps_owned();
                 ingest.check_scan_type(sample);
             }
+            // The frame lock needs a presentation timestamp (PTS) to choose a program slot.
             let (Some(buffer), Some(pts)) =
                 (sample.buffer(), sample.buffer().and_then(|b| b.pts()))
             else {
@@ -374,6 +387,7 @@ impl Ingest {
         track_index: impl Fn() -> Option<usize> + Send + 'static,
     ) -> Result<()> {
         let ingest = self.clone();
+        // Resampling history belongs to this decoder and its current track layout.
         let mut playing = AudioPlayback::default();
         on_sample(branch, move |sample| {
             let channels = sample

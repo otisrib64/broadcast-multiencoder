@@ -5,7 +5,7 @@
 //! gives the same wrong time to all the pictures that follow.
 
 const NS_PER_SECOND: i64 = 1_000_000_000;
-/// No sender buffers more than this between its clock and its pictures.
+/// Hard limit on how far presentation may lead the program clock, in nanoseconds.
 pub const MAX_LEAD_NS: i64 = 3 * NS_PER_SECOND;
 /// Senders that read a file stray by up to 0.5 s.
 const MAX_JUMP_NS: i64 = NS_PER_SECOND;
@@ -21,7 +21,8 @@ pub struct StampGuard {
 }
 
 impl StampGuard {
-    /// Whether a unit that comes `lead_ns` ahead of its presentation can be right.
+    /// Compare the lead over program time, in nanoseconds, with earlier arrivals.
+    /// A sustained change can establish a new baseline within the hard limit.
     pub fn is_plausible(&mut self, lead_ns: i64) -> bool {
         let limit_ns = self
             .usual_lead_ns

@@ -14,6 +14,8 @@ use super::Ingest;
 use crate::program::pipeline::lock;
 
 impl Ingest {
+    /// Build both capture paths on the ingest thread. The device number selects
+    /// the same card input for picture and embedded audio.
     pub(super) fn build_decklink(self: &Arc<Self>, device: u16) -> Result<gst::Pipeline> {
         let pipeline = gst::Pipeline::with_name("decklink");
         self.clock.attach(&pipeline);
@@ -28,6 +30,7 @@ impl Ingest {
         let expected = self.expected.clone();
         let monitor = self.monitor.clone();
         let recovery = feed.clone();
+        // Until the first format announcement the picture has no verified frame rate.
         let compatible = AtomicBool::new(false);
         source
             .static_pad("src")

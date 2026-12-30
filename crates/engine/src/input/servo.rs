@@ -12,7 +12,7 @@ const RATE: f64 = CANONICAL_AUDIO_SAMPLE_RATE_HZ as f64;
 const NS_PER_SAMPLE: f64 = 1e9 / RATE;
 /// Beyond this the stream really was interrupted, and catching up would take too long.
 const RESTART_ERROR_NS: f64 = 100e6;
-/// A session this young is not on air yet, so a jump is inaudible and faster than a slew.
+/// Allow a restart for smaller errors while the timing estimate settles.
 const YOUNG_SAMPLES: usize = 2 * CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize;
 const YOUNG_ERROR_NS: f64 = 2e6;
 /// The error decays with this time constant, within the speed limits below.
@@ -63,9 +63,11 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+/// A block of sound with a continuous playback position until the next restart.
 pub struct ServoBlock {
     /// Interleaved, same channels as the input.
     pub samples: Vec<f32>,
+    /// Program running time of the first output frame, in nanoseconds.
     pub at_ns: i64,
     /// Presentation minus timestamp: positive when this audio plays late.
     pub shift_ns: i64,
@@ -85,6 +87,7 @@ pub struct ClockServo {
 }
 
 impl ClockServo {
+    /// Start without a timestamp anchor. A zero channel count is treated as mono.
     pub fn new(channels: usize) -> Self {
         Self {
             channels: channels.max(1),
@@ -96,6 +99,8 @@ impl ClockServo {
         }
     }
 
+    /// Feed complete interleaved 48 kHz frames on the decoder thread. The first frame
+    /// is due at `at_ns` on the program clock. Resampling can change the frame count.
     /// `is_settling`: the clock behind `at_ns` still jumps. Age alone does not tell after a stall,
     /// because the sound held back meanwhile arrives all at once.
     pub fn push(&mut self, samples: &[f32], at_ns: i64, is_settling: bool) -> ServoBlock {

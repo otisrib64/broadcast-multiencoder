@@ -6,7 +6,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
 
-/// Brings any input to BT.709 limited range, which is what every encoder is told it gets.
+/// Brings decoded SRT video to BT.709 limited range, which is what every encoder is told it gets.
 ///
 /// `videoconvert` translates the matrix, but GStreamer 1.28 relabels full range as limited without
 /// touching a pixel. So the range stays as it came, and `videobalance` scales it afterwards.

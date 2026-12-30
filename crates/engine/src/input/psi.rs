@@ -1,4 +1,5 @@
-//! Minimal MPEG-TS PAT/PMT reader used to number audio tracks deterministically.
+//! Read transport tables before the demuxer. The program association table (PAT)
+//! locates a program map (PMT), which lists the packet identifiers (PIDs) of its streams.
 //!
 //! Tracks are ranked over the *declared* audio PIDs (PMT), not over pads that
 //! happened to appear: a silent or missing PID must never shift the others and
@@ -160,9 +161,11 @@ fn clock_reference(packet: &[u8]) -> Option<u64> {
 /// What one push found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// Latest declared audio PIDs, ascending.
+    /// Latest declared audio PIDs, ascending. None means keep the previous list.
     pub audio_pids: Option<Vec<u16>>,
+    /// Sender clock samples in 27 MHz ticks since the last discontinuity in this batch.
     pub references: Vec<u64>,
+    /// The clock stream signalled a break. Reset timing before using these samples.
     pub discontinuity: bool,
 }
 
@@ -177,6 +180,8 @@ pub struct ProgramMapReader {
 }
 
 impl ProgramMapReader {
+    /// Consume a chunk on the source streaming thread. Keep partial packets and
+    /// table sections for the next call, even if this call yields no updates.
     pub fn push(&mut self, bytes: &[u8]) -> Found {
         self.pending.extend_from_slice(bytes);
         let mut found = Found::default();

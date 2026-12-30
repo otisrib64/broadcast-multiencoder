@@ -1,6 +1,7 @@
 //! Split the incoming SRT transport stream into decoder branches.
-//! A packet identifier (PID) identifies a stream. The program map gives the
-//! audio PIDs in track order, which can change during a connection.
+//! A packet identifier (PID) tells the demuxer which stream a packet belongs to.
+//! We number audio tracks by ascending PID in the program map (PMT).
+//! A program clock reference (PCR) samples the sender clock.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,8 @@ const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
 const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 
 impl Ingest {
+    /// Create the SRT pipeline on the ingest thread. Decoder branches follow on
+    /// streaming threads as the demuxer exposes each stream.
     pub(super) fn build_session(self: &Arc<Self>, peer: &Endpoint) -> Result<gst::Pipeline> {
         let pipeline = gst::Pipeline::with_name("ingest");
         self.clock.attach(&pipeline);
@@ -89,6 +92,8 @@ impl Ingest {
         let input_clock = InputClock::new(i64::from(late_limit_ms) * 1_000_000);
         let state = Mutex::new((ProgramMapReader::default(), input_clock));
         let pad = source.static_pad("src").context("srtsrc src pad")?;
+        // Branch probes suppress end-of-stream events during map changes. Signal a real
+        // disconnect here so the supervisor can still see it on the pipeline message bus.
         let ended_source = source.downgrade();
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
             let event = info.event().map(|event| event.type_());
@@ -117,6 +122,7 @@ impl Ingest {
             let arrival = buffer
                 .dts_or_pts()
                 .and_then(|t| i64::try_from(t.nseconds()).ok());
+            // Include a reset in this buffer’s jump count when an arrival time is available.
             let jumps = clock.jumps();
             if found.discontinuity {
                 clock.reset();
@@ -188,7 +194,8 @@ impl Ingest {
         }
     }
 
-    /// The unit stays in the stream without its time, which the decoder then counts on its own.
+    /// PTS tells when to present a unit and DTS when to decode it. Move both by the
+    /// same clock correction. Strip implausible times so the decoder can infer them.
     fn remove_stray_stamps(&self, pad: &gst::Pad, pid: u16) {
         let clock = self.clock.clone();
         let guard = Mutex::new(StampGuard::default());
@@ -321,8 +328,8 @@ fn remove_branch(pipeline: &gst::Pipeline, pad: &gst::Pad) {
     }
 }
 
-/// The first decoder that takes this exact stream. GPUs refuse 4:2:2 and 10-bit H.264, which
-/// contribution encoders send all the time.
+/// Use the first decoder that advertises this format. Hardware support can vary
+/// with the color sampling and bit depth even for the same codec.
 fn pick_decoder(decoders: &[&str], coded: &gst::CapsRef) -> Option<gst::ElementFactory> {
     decoders
         .iter()
