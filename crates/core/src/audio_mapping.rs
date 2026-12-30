@@ -38,7 +38,7 @@ fn default_ramp_ms() -> u32 {
     DEFAULT_RAMP_MS
 }
 
-/// Whether the mapping on air would survive a restart.
+/// Whether the live audio mapping or the list of stopped destinations would survive a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MappingStorage {

@@ -217,54 +217,6 @@ fn queue_pressure(ns: u64, bytes: u64) -> i64 {
     i64::try_from(ns).unwrap_or(i64::MAX)
 }
 
-#[test]
-fn closes_a_congested_gate_even_without_video_duration() {
-    let mut gate = Gate::Open;
-    assert!(!gate.admit(&UnitKind::Audio, queue_pressure(0, 64 * 1024 * 1024)));
-    assert_ne!(gate, Gate::Open);
-    assert!(!gate.admit(&UnitKind::Audio, 0));
-    assert!(gate.admit(&UnitKind::Keyframe, 0));
-}
-
-#[test]
-fn waits_for_the_next_keyframe_after_a_refused_one() {
-    gst::init().unwrap();
-    let audio = gst_app::AppSrc::builder().build();
-    let inlet = Inlet {
-        id: "web".into(),
-        video: StreamKey::Video(0),
-        audio: vec![StreamKey::Audio(0)],
-        enhanced: Some(VideoCodec::Av1),
-        is_rebased: true,
-        session: Mutex::new(Some(Session {
-            video: gst_app::AppSrc::builder().build(),
-            audio: vec![audio.clone()],
-            gate: Gate::AwaitingKeyframe,
-            origin_ns: None,
-            enhanced_caps: None,
-        })),
-        state: Mutex::new(DestinationState::Streaming),
-        bytes_finished_sessions: AtomicU64::new(0),
-        bytes_this_session: AtomicU64::new(0),
-        failures: AtomicU64::new(0),
-        dropped_units: AtomicU64::new(0),
-        srt: Mutex::default(),
-    };
-    let unit = |stream, is_keyframe| AccessUnit {
-        stream,
-        caps: gst::Caps::new_empty_simple("video/x-av1"),
-        buffer: gst::Buffer::from_slice([0u8; 4]),
-        stamp: crate::timeline::Stamp { pts: 7, dts: 7 },
-        is_keyframe,
-    };
-    inlet.deliver(&unit(StreamKey::Video(0), true));
-    inlet.deliver(&unit(StreamKey::Video(0), false));
-    inlet.deliver(&unit(StreamKey::Audio(0), false));
-    assert_eq!(audio.current_level_buffers(), 0);
-    assert_eq!(inlet.status().dropped_units_total, 3);
-    assert_eq!(lock(&inlet.session).as_ref().unwrap().origin_ns, None);
-}
-
 /// What the supervisor thread watches while a session runs.
 struct Monitored<'a> {
     pipeline: &'a gst::Pipeline,
@@ -293,32 +245,6 @@ fn is_starved(is_open: bool, sources: &[gst_app::AppSrc]) -> bool {
         dry.any(|is_dry| is_dry)
     } else {
         dry.all(|is_dry| is_dry)
-    }
-}
-
-#[test]
-fn tells_a_filling_delay_from_a_peer_that_stopped_reading() {
-    gst::init().unwrap();
-    let source = |buffers: usize| {
-        let source = gst_app::AppSrc::builder().build();
-        for _ in 0..buffers {
-            source.push_buffer(gst::Buffer::new()).unwrap();
-        }
-        source
-    };
-    let cases = [
-        (true, [3, 0], true),
-        (true, [3, 3], false),
-        (false, [0, 0], true),
-        (false, [3, 0], false),
-    ];
-    for (is_open, queued, expected) in cases {
-        let sources = queued.map(source);
-        assert_eq!(
-            is_starved(is_open, &sources),
-            expected,
-            "{is_open} {queued:?}"
-        );
     }
 }
 
@@ -751,5 +677,84 @@ fn sink_progress(sink: &gst::Element, protocol: DestinationProtocol) -> Progress
     Progress {
         is_connected: bytes_sent > 0,
         bytes_sent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closes_a_congested_gate_even_without_video_duration() {
+        let mut gate = Gate::Open;
+        assert!(!gate.admit(&UnitKind::Audio, queue_pressure(0, 64 * 1024 * 1024)));
+        assert_ne!(gate, Gate::Open);
+        assert!(!gate.admit(&UnitKind::Audio, 0));
+        assert!(gate.admit(&UnitKind::Keyframe, 0));
+    }
+
+    #[test]
+    fn waits_for_the_next_keyframe_after_a_refused_one() {
+        gst::init().unwrap();
+        let audio = gst_app::AppSrc::builder().build();
+        let inlet = Inlet {
+            id: "web".into(),
+            video: StreamKey::Video(0),
+            audio: vec![StreamKey::Audio(0)],
+            enhanced: Some(VideoCodec::Av1),
+            is_rebased: true,
+            session: Mutex::new(Some(Session {
+                video: gst_app::AppSrc::builder().build(),
+                audio: vec![audio.clone()],
+                gate: Gate::AwaitingKeyframe,
+                origin_ns: None,
+                enhanced_caps: None,
+            })),
+            state: Mutex::new(DestinationState::Streaming),
+            bytes_finished_sessions: AtomicU64::new(0),
+            bytes_this_session: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            dropped_units: AtomicU64::new(0),
+            srt: Mutex::default(),
+        };
+        let unit = |stream, is_keyframe| AccessUnit {
+            stream,
+            caps: gst::Caps::new_empty_simple("video/x-av1"),
+            buffer: gst::Buffer::from_slice([0u8; 4]),
+            stamp: crate::timeline::Stamp { pts: 7, dts: 7 },
+            is_keyframe,
+        };
+        inlet.deliver(&unit(StreamKey::Video(0), true));
+        inlet.deliver(&unit(StreamKey::Video(0), false));
+        inlet.deliver(&unit(StreamKey::Audio(0), false));
+        assert_eq!(audio.current_level_buffers(), 0);
+        assert_eq!(inlet.status().dropped_units_total, 3);
+        assert_eq!(lock(&inlet.session).as_ref().unwrap().origin_ns, None);
+    }
+
+    #[test]
+    fn tells_a_filling_delay_from_a_peer_that_stopped_reading() {
+        gst::init().unwrap();
+        let source = |buffers: usize| {
+            let source = gst_app::AppSrc::builder().build();
+            for _ in 0..buffers {
+                source.push_buffer(gst::Buffer::new()).unwrap();
+            }
+            source
+        };
+        let cases = [
+            (true, [3, 0], true),
+            (true, [3, 3], false),
+            (false, [0, 0], true),
+            (false, [3, 0], false),
+        ];
+        for (is_open, queued, expected) in cases {
+            let sources = queued.map(source);
+            assert_eq!(
+                is_starved(is_open, &sources),
+                expected,
+                "{is_open} {queued:?}"
+            );
+        }
     }
 }

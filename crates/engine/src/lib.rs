@@ -33,6 +33,7 @@ mod output_meter;
 // Persistence
 mod mapping_store;
 pub mod run_record;
+mod state_file;
 mod stop_store;
 
 // Settings

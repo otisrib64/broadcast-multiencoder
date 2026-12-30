@@ -1,3 +1,7 @@
+//! Start at `ProgramConfig::from_yaml_str` for parsing and validation.
+//! The schema also covers settings reserved for future use. The engine checks
+//! which inputs and encoder settings it can run in `ensure_supported`.
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -49,6 +53,7 @@ pub struct ProgramMeta {
     pub name: String,
 }
 
+/// The engine accepts only SRT and DeckLink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputType {
@@ -103,6 +108,7 @@ fn default_reserve_ms() -> u32 {
     150
 }
 
+/// The engine accepts only limited-range BT.709.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorSpace {
     #[serde(rename = "bt709-limited", alias = "sdr-bt709")]
@@ -250,6 +256,7 @@ pub enum InterlacePolicy {
     Deinterlace,
 }
 
+/// The engine rejects CQP because it would ignore the target bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateControlMode {
@@ -258,6 +265,7 @@ pub enum RateControlMode {
     Cqp,
 }
 
+/// The engine encodes only 4:2:0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChromaSubsampling {
@@ -457,7 +465,7 @@ fn discrete_pair(index: u16) -> AudioTrackMix {
 }
 
 impl ProgramConfig {
-    /// Parses and validates a program YAML string at the boundary (parse, don't validate).
+    /// Parses and validates a program, trying JSON first and then YAML.
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
         // JSON object keys are strings, including numeric channel IDs.
         let cfg: Self = serde_json::from_str(raw)
@@ -467,7 +475,7 @@ impl ProgramConfig {
         Ok(cfg)
     }
 
-    /// Reads, parses, and validates a program YAML file from disk.
+    /// Reads, parses, and validates a JSON or YAML program file from disk.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path_ref = path.as_ref();
         let raw = fs::read_to_string(path_ref).map_err(|e| CoreError::Io {

@@ -45,6 +45,49 @@ impl IntoResponse for ControlError {
 
 type ProgramResult = Result<Json<ProgramSummary>, ControlError>;
 
+/// Builds the Companion, Web UI, and Prometheus router; only `/healthz` is open.
+pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
+    let api = Router::new()
+        .route("/api/v1/programs", get(list_programs))
+        .route("/api/v1/programs/{id}", get(get_program))
+        .route("/api/v1/programs/{id}/config", get(get_config))
+        .route("/api/v1/programs/{id}/info", get(get_engine_info))
+        .route("/api/v1/programs/{id}/start", post(start_program))
+        .route("/api/v1/programs/{id}/stop", post(stop_program))
+        .route("/api/v1/programs/{id}/contingency", post(set_contingency))
+        .route("/api/v1/programs/{id}/delays", patch(patch_delays))
+        .route(
+            "/api/v1/programs/{id}/output-buffer",
+            patch(patch_output_buffer),
+        )
+        .route(
+            "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
+            post(destination_action),
+        )
+        .route(
+            "/api/v1/programs/{id}/audio/matrix",
+            patch(patch_audio_matrix),
+        )
+        .route(
+            "/api/v1/programs/{id}/audio/mapping",
+            get(get_audio_mapping)
+                .put(put_audio_mapping)
+                .delete(reset_audio_mapping),
+        )
+        .route("/api/v1/info", get(info))
+        .route("/api/v1/openapi.yaml", get(openapi))
+        .route("/api/v1/alarms", get(list_alarms))
+        .route("/api/v1/events", get(ws_events))
+        .route("/api/v1/events/history", get(event_history))
+        .route("/api/v1/events/stream", get(stream_history))
+        .route("/metrics", get(prometheus_metrics))
+        .with_state(store.clone());
+    let health = Router::new()
+        .route("/healthz", get(healthz))
+        .with_state(store);
+    protect(api, token).merge(health)
+}
+
 async fn healthz(State(store): State<ControlStore>) -> impl IntoResponse {
     Json(json!({ "status": "ok", "programs": store.list_programs().len() }))
 }
@@ -312,47 +355,4 @@ async fn stream_events(mut socket: WebSocket, store: ControlStore) {
             }
         }
     }
-}
-
-/// Builds the Companion, Web UI, and Prometheus router; only `/healthz` is open.
-pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
-    let api = Router::new()
-        .route("/api/v1/programs", get(list_programs))
-        .route("/api/v1/programs/{id}", get(get_program))
-        .route("/api/v1/programs/{id}/config", get(get_config))
-        .route("/api/v1/programs/{id}/info", get(get_engine_info))
-        .route("/api/v1/programs/{id}/start", post(start_program))
-        .route("/api/v1/programs/{id}/stop", post(stop_program))
-        .route("/api/v1/programs/{id}/contingency", post(set_contingency))
-        .route("/api/v1/programs/{id}/delays", patch(patch_delays))
-        .route(
-            "/api/v1/programs/{id}/output-buffer",
-            patch(patch_output_buffer),
-        )
-        .route(
-            "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
-            post(destination_action),
-        )
-        .route(
-            "/api/v1/programs/{id}/audio/matrix",
-            patch(patch_audio_matrix),
-        )
-        .route(
-            "/api/v1/programs/{id}/audio/mapping",
-            get(get_audio_mapping)
-                .put(put_audio_mapping)
-                .delete(reset_audio_mapping),
-        )
-        .route("/api/v1/info", get(info))
-        .route("/api/v1/openapi.yaml", get(openapi))
-        .route("/api/v1/alarms", get(list_alarms))
-        .route("/api/v1/events", get(ws_events))
-        .route("/api/v1/events/history", get(event_history))
-        .route("/api/v1/events/stream", get(stream_history))
-        .route("/metrics", get(prometheus_metrics))
-        .with_state(store.clone());
-    let health = Router::new()
-        .route("/healthz", get(healthz))
-        .with_state(store);
-    protect(api, token).merge(health)
 }

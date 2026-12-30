@@ -6,6 +6,87 @@ use bme_core::{DestinationState, DestinationStatus, EngineStatus, IngestHealth, 
 
 use crate::{EngineLink, ProgramAlarm, ProgramSummary};
 
+/// Renders every program. Live series disappear while an engine is unreachable instead of
+/// freezing at their last value; alert on `bme_engine_up == 0`.
+pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
+    let mut out = String::with_capacity(8192);
+    let up = programs
+        .iter()
+        .map(|p| Sample {
+            labels: program_label(p),
+            value: u64::from(online(p).is_some()),
+        })
+        .collect();
+    family(
+        &mut out,
+        "bme_engine_up",
+        "gauge",
+        "1 when the program's engine answers.",
+        up,
+    );
+    for (name, kind, help, value) in PROGRAM_METRICS {
+        let samples = programs
+            .iter()
+            .filter_map(|p| {
+                online(p).and_then(value).map(|value| Sample {
+                    labels: program_label(p),
+                    value,
+                })
+            })
+            .collect();
+        family(&mut out, name, kind, help, samples);
+    }
+    family(
+        &mut out,
+        "bme_alarm_active",
+        "gauge",
+        "1 for each alarm that is active now.",
+        active_alarms(programs),
+    );
+    render_configured_bitrates(&mut out, programs);
+
+    let destinations = live_destinations(programs);
+    let states = destinations
+        .iter()
+        .flat_map(|(labels, d)| {
+            DESTINATION_STATES.map(|state| Sample {
+                labels: format!("{labels},state=\"{state}\""),
+                value: u64::from(state == state_name(&d.state)),
+            })
+        })
+        .collect();
+    family(
+        &mut out,
+        "bme_destination_state",
+        "gauge",
+        "1 for the current destination state, 0 otherwise.",
+        states,
+    );
+    for (name, help, value) in DESTINATION_COUNTERS {
+        let samples = destinations
+            .iter()
+            .map(|(labels, d)| Sample {
+                labels: labels.clone(),
+                value: value(d),
+            })
+            .collect();
+        family(&mut out, name, "counter", help, samples);
+    }
+    for (name, help, value) in DESTINATION_LINKS {
+        let samples = destinations
+            .iter()
+            .filter_map(|(labels, d)| {
+                d.srt.as_ref().map(|link| Sample {
+                    labels: labels.clone(),
+                    value: value(link),
+                })
+            })
+            .collect();
+        family(&mut out, name, "gauge", help, samples);
+    }
+    out
+}
+
 const DESTINATION_STATES: [&str; 5] = [
     "stopped",
     "connecting",
@@ -331,85 +412,4 @@ fn render_configured_bitrates(out: &mut String, programs: &[ProgramSummary]) {
         "Configured MPEG-TS CBR muxrate; absent when unset.",
         configured(|d| d.transport_bitrate_kbps),
     );
-}
-
-/// Renders every program. Live series disappear while an engine is unreachable instead of
-/// freezing at their last value; alert on `bme_engine_up == 0`.
-pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
-    let mut out = String::with_capacity(8192);
-    let up = programs
-        .iter()
-        .map(|p| Sample {
-            labels: program_label(p),
-            value: u64::from(online(p).is_some()),
-        })
-        .collect();
-    family(
-        &mut out,
-        "bme_engine_up",
-        "gauge",
-        "1 when the program's engine answers.",
-        up,
-    );
-    for (name, kind, help, value) in PROGRAM_METRICS {
-        let samples = programs
-            .iter()
-            .filter_map(|p| {
-                online(p).and_then(value).map(|value| Sample {
-                    labels: program_label(p),
-                    value,
-                })
-            })
-            .collect();
-        family(&mut out, name, kind, help, samples);
-    }
-    family(
-        &mut out,
-        "bme_alarm_active",
-        "gauge",
-        "1 for each alarm that is active now.",
-        active_alarms(programs),
-    );
-    render_configured_bitrates(&mut out, programs);
-
-    let destinations = live_destinations(programs);
-    let states = destinations
-        .iter()
-        .flat_map(|(labels, d)| {
-            DESTINATION_STATES.map(|state| Sample {
-                labels: format!("{labels},state=\"{state}\""),
-                value: u64::from(state == state_name(&d.state)),
-            })
-        })
-        .collect();
-    family(
-        &mut out,
-        "bme_destination_state",
-        "gauge",
-        "1 for the current destination state, 0 otherwise.",
-        states,
-    );
-    for (name, help, value) in DESTINATION_COUNTERS {
-        let samples = destinations
-            .iter()
-            .map(|(labels, d)| Sample {
-                labels: labels.clone(),
-                value: value(d),
-            })
-            .collect();
-        family(&mut out, name, "counter", help, samples);
-    }
-    for (name, help, value) in DESTINATION_LINKS {
-        let samples = destinations
-            .iter()
-            .filter_map(|(labels, d)| {
-                d.srt.as_ref().map(|link| Sample {
-                    labels: labels.clone(),
-                    value: value(link),
-                })
-            })
-            .collect();
-        family(&mut out, name, "gauge", help, samples);
-    }
-    out
 }
