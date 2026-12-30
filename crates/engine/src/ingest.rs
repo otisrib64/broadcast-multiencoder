@@ -1,4 +1,4 @@
-//! SRT ingest: a disposable pipeline per connection, supervised by one thread.
+//! SRT and DeckLink ingest: a disposable pipeline per session, supervised by one thread.
 //!
 //! Every disconnect, decode error, or program-map change ends the session and a
 //! fresh pipeline replaces it. The program pipeline never notices more than a gap.
@@ -206,43 +206,6 @@ pub struct Ingest {
     monitor: Arc<IngestMonitor>,
 }
 
-/// Groups the audio map by input track: `routes[track] = [(source channel, bus channel)]`.
-fn group_routes(map: &[AudioMapEntry]) -> Vec<Vec<Route>> {
-    let tracks = map
-        .iter()
-        .map(|e| usize::from(e.track) + 1)
-        .max()
-        .unwrap_or(0);
-    let mut routes = vec![Vec::new(); tracks];
-    for entry in map {
-        routes[usize::from(entry.track)]
-            .push((usize::from(entry.channel), usize::from(entry.to) - 1));
-    }
-    routes
-}
-
-#[derive(Default)]
-struct AudioPlayback(Option<((usize, usize), ClockServo)>);
-impl AudioPlayback {
-    fn push(
-        &mut self,
-        key: (usize, usize),
-        samples: &[f32],
-        at: i64,
-        is_settling: bool,
-    ) -> Option<crate::servo::ServoBlock> {
-        let channels = key.1;
-        if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
-            return None;
-        }
-        self.0 = self.0.take().filter(|(current, _)| *current == key);
-        let (_, servo) = self
-            .0
-            .get_or_insert_with(|| (key, ClockServo::new(channels)));
-        Some(servo.push(samples, at, is_settling))
-    }
-}
-
 impl Ingest {
     pub fn new(
         cfg: &ProgramConfig,
@@ -367,6 +330,8 @@ impl Ingest {
         }
     }
 
+    // DeckLink SDI capture
+
     fn build_decklink(self: &Arc<Self>, device: u16) -> Result<gst::Pipeline> {
         let pipeline = gst::Pipeline::with_name("decklink");
         self.clock.attach(&pipeline);
@@ -413,6 +378,8 @@ impl Ingest {
         self.receive_audio(&audio, || Some(0))?;
         Ok(pipeline)
     }
+
+    // SRT session and transport probe
 
     fn build_session(self: &Arc<Self>, peer: &Endpoint) -> Result<gst::Pipeline> {
         let pipeline = gst::Pipeline::with_name("ingest");
@@ -621,6 +588,8 @@ impl Ingest {
         });
     }
 
+    // Video and audio branch wiring
+
     fn attach_video(
         self: &Arc<Self>,
         pipeline: &gst::Pipeline,
@@ -689,8 +658,8 @@ impl Ingest {
             .caps()
             .and_then(|caps| gst_video::VideoInfo::from_caps(caps).ok());
         let Some(info) = info else { return };
-        let expected = self.interlaced && !self.deinterlace;
-        if info.is_interlaced() != expected {
+        let expects_interlaced = self.interlaced && !self.deinterlace;
+        if info.is_interlaced() != expects_interlaced {
             self.monitor.set_degraded(Some(format!(
                 "input is {}, configuration expects {}",
                 if info.is_interlaced() {
@@ -698,7 +667,7 @@ impl Ingest {
                 } else {
                     "progressive"
                 },
-                if expected {
+                if expects_interlaced {
                     "interlaced"
                 } else {
                     "progressive"
@@ -771,6 +740,43 @@ impl Ingest {
     }
 }
 
+/// Groups the audio map by input track: `routes[track] = [(source channel, bus channel)]`.
+fn group_routes(map: &[AudioMapEntry]) -> Vec<Vec<Route>> {
+    let tracks = map
+        .iter()
+        .map(|e| usize::from(e.track) + 1)
+        .max()
+        .unwrap_or(0);
+    let mut routes = vec![Vec::new(); tracks];
+    for entry in map {
+        routes[usize::from(entry.track)]
+            .push((usize::from(entry.channel), usize::from(entry.to) - 1));
+    }
+    routes
+}
+
+#[derive(Default)]
+struct AudioPlayback(Option<((usize, usize), ClockServo)>);
+impl AudioPlayback {
+    fn push(
+        &mut self,
+        key: (usize, usize),
+        samples: &[f32],
+        at: i64,
+        is_settling: bool,
+    ) -> Option<crate::servo::ServoBlock> {
+        let channels = key.1;
+        if channels == 0 || samples.is_empty() || !samples.len().is_multiple_of(channels) {
+            return None;
+        }
+        self.0 = self.0.take().filter(|(current, _)| *current == key);
+        let (_, servo) = self
+            .0
+            .get_or_insert_with(|| (key, ClockServo::new(channels)));
+        Some(servo.push(samples, at, is_settling))
+    }
+}
+
 fn matches_format(caps: &gst::CapsRef, expected: &bme_core::VideoFormat) -> bool {
     let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
         return false;
@@ -809,6 +815,8 @@ fn release_freed_memory() {
         libc::malloc_trim(0);
     }
 }
+
+// Color normalization and dynamic decoder helpers
 
 /// Brings any input to BT.709 limited range, which is what every encoder is told it gets.
 ///

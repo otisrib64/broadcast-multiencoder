@@ -40,12 +40,6 @@ const ENCODER_START_GRACE_MS: u64 = 15_000;
 /// Encoded units waiting for the fan-out: about 10 s of four outputs with 16 channels each.
 const DISTRIBUTION_UNITS: usize = 16_384;
 
-fn stalled(now: u64, last: i64) -> bool {
-    u64::try_from(last).map_or(now > ENCODER_START_GRACE_MS, |at| {
-        now.saturating_sub(at) > ENCODER_STALL_MS
-    })
-}
-
 pub struct Engine {
     config: ProgramConfig,
     previous_run: PreviousRun,
@@ -72,51 +66,6 @@ pub struct Engine {
     overflow: Arc<AtomicBool>,
     slate_switches: AtomicU64,
     shutdown: Arc<AtomicBool>,
-}
-
-fn log_alarm(change: AlarmChange) {
-    match change {
-        AlarmChange::Raised(alarm) => {
-            let level = match alarm.severity {
-                Severity::Warning => Level::Warn,
-                Severity::Critical => Level::Error,
-            };
-            log_event(level, "alarm_raised", json!(alarm));
-        }
-        AlarmChange::Cleared { alarm, duration_ms } => {
-            let mut details = json!(alarm);
-            details["duration_ms"] = json!(duration_ms);
-            log_event(Level::Info, "alarm_cleared", details);
-        }
-    }
-}
-
-fn frame_ns(rate: FrameRate) -> i64 {
-    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
-}
-
-/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
-fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
-    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
-    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
-    let video_ms = |profile: &&VideoProfile| {
-        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
-        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
-        // One to compose, and those that videorate waits for before it lets a frame go.
-        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
-        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
-        held_ns.div_euclid(1_000_000) as u32 + 1
-    };
-    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
-}
-
-/// Profiles actually referenced by a destination, in stable order.
-fn used_profiles(cfg: &ProgramConfig) -> Vec<(&str, &VideoProfile)> {
-    cfg.video_profiles
-        .iter()
-        .filter(|(name, _)| cfg.destinations.iter().any(|d| &d.video_profile == *name))
-        .map(|(name, profile)| (name.as_str(), profile))
-        .collect()
 }
 
 impl Engine {
@@ -590,6 +539,57 @@ impl Engine {
     fn has_finished(&self) -> bool {
         self.ingest_thread.is_finished() && self.destinations.iter().all(|d| d.thread.is_finished())
     }
+}
+
+fn stalled(now: u64, last: i64) -> bool {
+    u64::try_from(last).map_or(now > ENCODER_START_GRACE_MS, |at| {
+        now.saturating_sub(at) > ENCODER_STALL_MS
+    })
+}
+
+fn log_alarm(change: AlarmChange) {
+    match change {
+        AlarmChange::Raised(alarm) => {
+            let level = match alarm.severity {
+                Severity::Warning => Level::Warn,
+                Severity::Critical => Level::Error,
+            };
+            log_event(level, "alarm_raised", json!(alarm));
+        }
+        AlarmChange::Cleared { alarm, duration_ms } => {
+            let mut details = json!(alarm);
+            details["duration_ms"] = json!(duration_ms);
+            log_event(Level::Info, "alarm_cleared", details);
+        }
+    }
+}
+
+fn frame_ns(rate: FrameRate) -> i64 {
+    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
+}
+
+/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
+fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
+    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
+    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
+    let video_ms = |profile: &&VideoProfile| {
+        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
+        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
+        // One to compose, and those that videorate waits for before it lets a frame go.
+        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
+        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
+        held_ns.div_euclid(1_000_000) as u32 + 1
+    };
+    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
+}
+
+/// Profiles actually referenced by a destination, in stable order.
+fn used_profiles(cfg: &ProgramConfig) -> Vec<(&str, &VideoProfile)> {
+    cfg.video_profiles
+        .iter()
+        .filter(|(name, _)| cfg.destinations.iter().any(|d| &d.video_profile == *name))
+        .map(|(name, profile)| (name.as_str(), profile))
+        .collect()
 }
 
 /// `None` asks the encoders of every video stream.

@@ -1,29 +1,40 @@
-//! Live program engine: SRT ingest, slate contingency, one encode per profile,
+//! Live program engine: SRT or DeckLink ingest, slate contingency, one encode per profile,
 //! and isolated SRT/RTMP destinations.
 
-mod absent_tracks;
+// Entry and orchestration
 pub mod api;
-mod av_sync;
 mod clock;
-mod contingency;
-mod destination;
-mod encoder;
 pub mod engine;
+
+// Ingest and clock
+mod ingest;
+mod input_clock;
+mod psi;
+mod servo;
+mod srt_link;
+mod stamp_guard;
+
+// Program and DSP
+mod absent_tracks;
+mod av_sync;
+mod contingency;
+mod encoder;
+mod mixer;
+mod program;
+mod timeline;
+
+// Fan-out and delivery
+mod destination;
 mod enhanced_flv;
 mod fanout;
 mod hevc_flv;
-mod ingest;
-mod input_clock;
-mod mapping_store;
-mod mixer;
 mod output_meter;
-mod program;
-mod psi;
+
+// Persistence
+mod mapping_store;
 pub mod run_record;
-mod servo;
-mod settings;
-mod srt_link;
-mod stamp_guard;
 mod stop_store;
+
+// Settings
+mod settings;
 pub use settings::ensure_supported;
-mod timeline;
