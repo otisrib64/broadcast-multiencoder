@@ -1,7 +1,9 @@
 //! Prepare H.265 pictures for the Enhanced RTMP muxer. A network abstraction
-//! layer (NAL) unit carries coded picture data or decoder instructions.
-//! FLV uses lengths in place of start codes and sends decoder settings separately.
+//! layer (NAL) unit carries coded picture data or decoder instructions; Annex B
+//! separates NAL units with start codes (`00 00 01` or `00 00 00 01`).
+//! FLV uses 4-byte lengths in place of start codes and sends decoder settings separately.
 
+// Video, Sequence, and Picture Parameter Set NAL unit types.
 const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 const NAL_PPS: u8 = 34;

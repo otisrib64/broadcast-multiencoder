@@ -26,7 +26,7 @@ use crate::program::timeline::{Retimed, Retimer, NS_PER_MS, TIMELINE_ORIGIN_NS};
 
 const AAC_FRAME_NS: i64 =
     AAC_FRAME_SAMPLES as i64 * 1_000_000_000 / CANONICAL_AUDIO_SAMPLE_RATE_HZ as i64;
-/// The encoder puts one frame ahead of the sound.
+/// Leading warmup delay added by the AAC encoder (one 1024-sample frame).
 const AAC_PRIMING_NS: i64 = AAC_FRAME_NS;
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// One AAC-LC frame of stereo silence, without a header, as every track is encoded.
@@ -253,6 +253,7 @@ impl Fanout {
 /// Fills the hole that a longer delay leaves in the sound. The muxer waits for every track, so
 /// without it the picture would stop until the delayed sound arrives.
 fn silence_before(unit: &AccessUnit, sent_until_ns: i64) -> Vec<AccessUnit> {
+    // Bound filler generation against corrupt timestamp jumps while covering max delay plus buffer.
     let longest_ns = 2 * i64::from(MAX_DELAY_MS) * NS_PER_MS;
     let hole_ns = (unit.stamp.dts - sent_until_ns).min(longest_ns);
     let steps = (hole_ns + AAC_FRAME_NS / 2) / AAC_FRAME_NS;

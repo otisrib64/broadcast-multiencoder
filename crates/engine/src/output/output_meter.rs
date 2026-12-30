@@ -12,9 +12,10 @@ use crate::program::timeline::NS_PER_MS;
 
 /// Starting an encoder takes longer than any later frame.
 const WARM_UP_NS: i64 = 5_000 * NS_PER_MS;
+// Two alternating halves give a 30–60 s rolling window for swing.
 const HALF_WINDOW_NS: i64 = 30_000 * NS_PER_MS;
 const LOG_INTERVAL_NS: i64 = 10_000 * NS_PER_MS;
-/// About a second of video.
+/// About a second at 60 fps.
 const HOLDING_SMOOTHING: f64 = 1.0 / 60.0;
 
 /// One encoded unit at scheduling time.
@@ -120,7 +121,9 @@ impl OutputMeter {
         lock(&self.0).measured = Measured::default();
     }
 
-    /// Returns whether a late unit is worth a line in the log.
+    /// Record one arrival after the 5 s warm-up. Swing is always updated; holding time,
+    /// minimum margin, and late counts update only when `is_buffered` is true. Returns
+    /// whether a late unit is worth a line in the log.
     pub fn record(&self, arrival: &Arrival) -> bool {
         if arrival.now_ns < WARM_UP_NS {
             return false;

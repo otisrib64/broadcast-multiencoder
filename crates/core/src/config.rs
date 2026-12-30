@@ -4,7 +4,7 @@
 //! Names start with an uppercase ASCII letter or underscore. Subsequent
 //! characters can also be digits.
 //! The schema also covers settings reserved for future use. The engine checks
-//! which inputs and encoder settings it can run in `ensure_supported`.
+//! which inputs and encoder settings it can run in `bme-engine`'s `ensure_supported`.
 
 mod validation;
 
@@ -64,7 +64,9 @@ pub struct ProgramMeta {
 pub enum InputType {
     Srt,
     Decklink,
+    /// Reserved; refused by `bme-engine`'s `ensure_supported`.
     Ndi,
+    /// Reserved; refused by `bme-engine`'s `ensure_supported`.
     St2110,
 }
 
@@ -89,11 +91,13 @@ pub struct InputConfig {
     /// Optional variable holding an SRT passphrase of 10 to 79 bytes.
     #[serde(default)]
     pub passphrase_env: Option<String>,
-    /// SRT receive window in milliseconds, 0 to 10,000. Defaults to 300.
+    /// SRT receive window (UDP retransmission buffer) in milliseconds, 0 to 10,000.
+    /// Defaults to 300. Separate from the mixer's `reserve_ms`.
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
     /// Mixer timing allowance in milliseconds, 100 to 1,000. Defaults to 150.
-    /// The engine counts later arrivals and includes this budget in output pacing.
+    /// Counts later arrivals (still accepted if a frame slot is free) and adds
+    /// to output pacing when the output buffer is enabled.
     #[serde(default = "default_reserve_ms")]
     pub reserve_ms: u32,
     pub video: InputVideoConfig,
@@ -119,7 +123,8 @@ fn default_reserve_ms() -> u32 {
     150
 }
 
-/// The engine accepts only limited-range BT.709.
+/// The engine accepts only limited-range BT.709 (standard HD color space).
+/// Limited (TV) range maps 8-bit luma to 16–235 instead of full-range 0–255.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorSpace {
     #[serde(rename = "bt709-limited", alias = "sdr-bt709")]
@@ -179,7 +184,7 @@ impl InputVideoConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioMapEntry {
-    /// Zero-based position by ascending audio packet identifier (PID) for SRT.
+    /// Zero-based position (0 to 63) by ascending audio packet identifier (PID) for SRT.
     /// Each PID identifies one stream in the incoming transport.
     /// DeckLink carries all embedded channels on track zero.
     pub track: u16,
@@ -220,7 +225,8 @@ pub struct ContingencyConfig {
     pub slate: Option<String>,
     /// Gap before leaving live video, 100 to 60,000 ms.
     pub failover_confirm_ms: u64,
-    /// Continuous input needed for automatic return from the slate, 100 to 60,000 ms.
+    /// Continuous input needed at startup and for automatic return from the slate,
+    /// 100 to 60,000 ms. Return from freeze uses `freeze.recovery_frames`.
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
     /// Treatment of incoming sound during freeze or slate. Defaults to Preserve.
@@ -323,7 +329,8 @@ pub struct VideoProfile {
     pub codec: VideoCodec,
     pub encoder: VideoEncoder,
     pub resolution: Resolution,
-    /// Output *frame* rate: 1080i59.94 is `30000/1001`.
+    /// Output *frame* rate: `1080i59.94` is `30000/1001` because interlaced
+    /// broadcast names state field rate and two fields make one frame.
     pub fps: FrameRate,
     pub interlaced: InterlacePolicy,
     #[serde(default)]
@@ -338,16 +345,18 @@ pub struct VideoProfile {
     /// Group of pictures (GOP) length in frames, 1 to 600. A requested keyframe
     /// can start a new group early.
     pub gop_frames: u32,
-    /// NVENC speed and quality setting, p1 through p7.
+    /// NVENC speed and quality setting, `p1` (fastest) through `p7` (highest quality).
+    /// Required even for CPU encoders, which ignore it.
     pub preset: String,
     /// NVENC tuning for quality (hq), low latency (ll) or ultra-low latency (ull).
+    /// Required even for CPU encoders, which ignore it.
     pub tune: String,
     /// Pictures that can depend on later pictures in display order. Defaults to zero.
     /// Maximum 7 for NVENC, 16 for x264 and zero for OpenH264.
     #[serde(default)]
     pub bframes: u8,
-    /// Frames of encoder lookahead requested, zero by default. Maximum 32 for
-    /// NVENC, 250 for x264 and zero for OpenH264.
+    /// Future frames the encoder inspects to improve rate control at the cost of delay.
+    /// Zero by default; maximum 32 for NVENC, 250 for x264 and zero for OpenH264.
     #[serde(default)]
     pub lookahead: u8,
     /// None inherits the input color for destination checks.
@@ -397,10 +406,11 @@ pub struct DestinationConfig {
     #[serde(default)]
     pub audio_format: Option<AudioLayout>,
     /// Optional fixed SRT transport rate in kbps. Must cover video plus audio
-    /// and at least 5% overhead. None selects variable transport rate.
+    /// and at least 5% overhead. None selects variable transport rate. Fixed
+    /// muxrate can push PCR ahead of decoding time (`bme-engine` warns on startup).
     #[serde(default)]
     pub transport_bitrate_kbps: Option<u32>,
-    /// Explicit stereo mixes in delivery order. RTMP permits one track.
+    /// Explicit stereo mixes in delivery order. RTMP and Enhanced RTMP permit one track.
     #[serde(default)]
     pub tracks: Vec<AudioTrackMix>,
     /// None uses a 1,000 ms initial retry and a 30,000 ms base cap for callers.
@@ -408,8 +418,9 @@ pub struct DestinationConfig {
     pub reconnect: Option<ReconnectPolicy>,
 }
 
-/// Pack consecutive program channels into stereo AAC pairs. Pair one carries
-/// channels 1 and 2 at unity gain. The layouts produce four or eight pairs.
+/// Pack consecutive program channels into stereo AAC pairs (AAC is a lossy audio
+/// codec, encoded here as stereo at 48 kHz). Pair one carries channels 1 and 2 at
+/// unity gain. The layouts produce four or eight pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioLayout {
     #[serde(rename = "aac-4x2")]
@@ -455,8 +466,8 @@ pub struct AudioTrackMix {
 pub struct ChannelContribution {
     /// One-based program channel up to the declared channel count.
     pub channel: u16,
-    /// Finite gain in decibels. Zero preserves amplitude. Each gain and the
-    /// combined gain for repeated channels must be at most +24 dB.
+    /// Finite gain in decibels with no lower bound. Zero preserves amplitude. Each
+    /// gain and the combined gain for repeated channels must be at most +24 dB.
     pub gain_db: f64,
 }
 
@@ -533,7 +544,7 @@ impl ProgramConfig {
         Self::from_yaml_str(&raw)
     }
 
-    /// Highest declared discrete audio channel index (minimum 2; expands up to 64).
+    /// Highest declared discrete audio channel index (minimum 2; validation caps indices at 64).
     pub fn declared_channel_count(&self) -> u16 {
         let max_named = self.channels.keys().copied().max().unwrap_or(0);
         let max_mapped = self
@@ -563,8 +574,8 @@ impl ProgramConfig {
             .fold(0, |total, track| total.saturating_add(track.bitrate_kbps))
     }
 
-    /// Whether interlaced fields survive to the encoders. Interlaced input requires
-    /// all profiles to agree on the policy.
+    /// Whether interlaced fields survive to the encoders. Returns `false` if any
+    /// profile disagrees; validation enforces agreement on interlaced input.
     pub fn output_interlaced(&self) -> bool {
         self.input.video.is_interlaced()
             && self

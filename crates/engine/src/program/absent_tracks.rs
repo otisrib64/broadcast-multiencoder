@@ -58,8 +58,8 @@ impl AbsentTracks {
         }
     }
 
-    /// Record an arrival on a decoder thread at program time in milliseconds.
-    /// Pass a zero-based mixer slot. Returned fill indices use the same numbering.
+    /// Record an arrival on a decoder thread at monotonic program time in milliseconds.
+    /// Pass a zero-based mixer slot (`< tracks`). Returned fill indices use the same numbering.
     pub fn delivered(&mut self, track: usize, now_ms: u64) -> Attendance {
         let is_overdue =
             |last: &Option<u64>| last.is_none_or(|at| now_ms.saturating_sub(at) > ABSENT_AFTER_MS);
@@ -73,6 +73,7 @@ impl AbsentTracks {
         }
         self.blocks[track] += 1;
         self.drop_trickles(now_ms);
+        // Check overdue before updating `last_ms[track]` so return confirmation sees gaps.
         let was_away = is_overdue(&self.last_ms[track]);
         self.last_ms[track] = Some(now_ms);
         let has_returned = self.is_absent[track] && self.confirm_return(track, was_away, now_ms);
@@ -82,6 +83,7 @@ impl AbsentTracks {
         for (is_absent, last) in self.is_absent.iter_mut().zip(&self.last_ms) {
             *is_absent |= last.is_some_and(|at| now_ms.saturating_sub(at) > ABSENT_AFTER_MS);
         }
+        // Only the lowest-indexed live track fills silence for absent tracks, once per block.
         let speaker = self.is_absent.iter().position(|is_absent| !is_absent);
         let fill = if speaker == Some(track) {
             self.absent().collect()
@@ -149,7 +151,7 @@ impl AbsentTracks {
 mod tests {
     use super::*;
 
-    /// Every 20 ms until `end_ms`, each track that `delivers` does so; returns what was filled last.
+    /// Every 20 ms until `end_ms`, each track in `delivers` arrives; returns the last `Attendance` per track in `delivers`.
     fn run(
         tracks: &mut AbsentTracks,
         from_ms: u64,

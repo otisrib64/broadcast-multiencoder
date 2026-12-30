@@ -33,8 +33,9 @@ pub struct StopStore {
 impl StopStore {
     /// Read once at startup. None disables persistence. A missing file means no saved stops.
     /// Failure to start the writer aborts setup.
-    /// A file that cannot be read holds every destination off air: nobody knows which of them the
-    /// operator had stopped, and one of those must never come back by itself.
+    /// A file that cannot be read holds every destination in `ids` off air: nobody
+    /// knows which of them the operator had stopped, and one of those must never
+    /// come back by itself.
     pub fn open(state_dir: Option<&Path>, program_id: &str, ids: &[String]) -> Result<Self> {
         let Some(dir) = state_dir else {
             return Ok(Self {
@@ -92,8 +93,9 @@ impl StopStore {
     }
 
     /// Sends a command and remembers it as one step: of two at once, the last one sent counts.
-    /// Run `send` under the stopped-set lock. Closing an enabled writer prevents
-    /// further actions. Success does not confirm disk or network delivery.
+    /// Runs `send` under the stopped-set lock, so it must not block or re-enter this store.
+    /// Closing an enabled writer prevents further actions. Success does not confirm disk or
+    /// network delivery.
     pub fn record<'a>(
         &self,
         ids: impl Iterator<Item = &'a str>,

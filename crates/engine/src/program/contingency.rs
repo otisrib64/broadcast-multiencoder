@@ -30,7 +30,8 @@ pub struct Contingency {
 }
 
 impl Contingency {
-    /// Starts on the slate: live must first prove itself for the recovery window.
+    /// Starts on the slate: live must first prove itself for the recovery window
+    /// (and, with `recovery: manual`, wait for an operator `ForceLive`).
     pub fn new(cfg: &ContingencyConfig) -> Self {
         Self {
             failover_confirm_ms: cfg.failover_confirm_ms,
@@ -50,7 +51,10 @@ impl Contingency {
         self.mode
     }
 
-    /// Set the override without restarting automatic confirmation.
+    /// Set the override without restarting automatic confirmation. With
+    /// `recovery: manual`, `ForceLive` releases slate/freeze once input is healthy
+    /// and resets `mode` to `Auto` once live is continuous; if input is absent,
+    /// output stays on `automatic`.
     pub fn set_mode(&mut self, mode: ContingencyMode) {
         self.mode = mode;
     }
@@ -94,7 +98,8 @@ impl Contingency {
         false
     }
 
-    /// Supervisor decision in program milliseconds. None means no accepted picture yet.
+    /// Supervisor decision in program milliseconds. Pass `None` for `last_frame_ms`
+    /// before any picture has been accepted.
     pub fn tick(&mut self, now_ms: u64, last_frame_ms: Option<u64>) -> OnAir {
         let age = last_frame_ms.map(|at| now_ms.saturating_sub(at));
         let is_continuous = age.is_some_and(|age| age < self.continuity_gap_ms());
@@ -209,7 +214,7 @@ mod tests {
         })
     }
 
-    /// Runs with frames arriving every tick inside `[from, to)`.
+    /// Runs over ticks in `[from, to)`; uses `last` when `Some(_)`, or simulates frames arriving at every tick when `None`.
     fn run(m: &mut Contingency, from: u64, to: u64, last: Option<u64>) -> OnAir {
         let mut state = OnAir::Slate;
         for now in (from..to).step_by(20) {

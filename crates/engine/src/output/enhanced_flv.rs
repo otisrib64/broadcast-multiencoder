@@ -1,7 +1,10 @@
-//! Package AV1 and H.265 for Enhanced RTMP. FLV tags carry the encoded media.
+//! Package AV1 and H.265 for Enhanced RTMP inside FLV (Flash Video) tags.
+//! FourCC is the four-character codec ID (`av01`, `hvc1`); AV1 carries encoded
+//! data in Open Bitstream Units (OBUs).
 //!
-//! `flvmux` interleaves them under an H.264 (AVC) format declaration, and the headers are rewritten on their way to the
-//! server. Only H.265 keeps the composition time, which makes its header longer.
+//! `flvmux` interleaves them under an H.264 (AVC) format declaration, and the
+//! headers are rewritten on their way to the server. Only H.265 keeps the
+//! composition time, which makes its header longer.
 
 use anyhow::{bail, Context, Result};
 use bme_core::VideoCodec;
@@ -26,7 +29,7 @@ const TAG_LENGTH_LEN: usize = 4;
 type FourCc = [u8; 4];
 const AV1: FourCc = *b"av01";
 const HEVC: FourCc = *b"hvc1";
-/// The metadata property, followed by the AMF marker of a number.
+/// The metadata property followed by the AMF0 number type marker (`0x00`, not a C terminator).
 const CODEC_PROPERTY: &[u8] = b"videocodecid\0";
 
 struct Obu<'a> {
@@ -167,6 +170,7 @@ fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
         return;
     }
     // Sequence start, coded frames, and sequence end are 0, 1, and 2 in both.
+    // `0x70` preserves the lower 3 bits of the FLV frame type (keyframe = 1, inter = 2).
     let mut header = vec![IS_ENHANCED | (kinds & 0x70) | packet_type];
     header.extend_from_slice(&codec);
     if codec == HEVC && packet_type == CODED_FRAMES {
@@ -183,6 +187,7 @@ fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
 }
 
 fn rewritten(buffer: &gst::Buffer, codec: FourCc) -> Option<gst::Buffer> {
+    // Assumes one FLV tag per buffer, as `flvmux` emits in streamable mode.
     let mapped = buffer.map_readable().ok()?;
     if !matches!(mapped.first(), Some(&TAG_VIDEO | &TAG_SCRIPT)) {
         return Some(buffer.clone());

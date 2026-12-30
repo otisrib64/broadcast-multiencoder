@@ -22,6 +22,7 @@ impl ProgramClock {
     /// Set the clock and origin before playback so the pipeline keeps program time.
     pub fn attach(&self, pipeline: &gst::Pipeline) {
         pipeline.use_clock(Some(&self.clock));
+        // Keep running time anchored to `base` instead of resetting to zero on PLAY.
         pipeline.set_start_time(gst::ClockTime::NONE);
         pipeline.set_base_time(self.base);
     }

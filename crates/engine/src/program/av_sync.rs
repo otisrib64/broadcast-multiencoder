@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use bme_core::{InputSyncStatus, SyncLevel};
 
 const NS_PER_MS: f64 = 1e6;
-/// Half of the 40 ms by which EBU R 37 lets sound lead the picture, and all of it.
+/// Half of the 40 ms lead tolerance in EBU R 37 (broadcast lip-sync standard),
+/// applied symmetrically (`ATTENTION_NS` for attention, twice that for alert).
 const ATTENTION_NS: i64 = 20_000_000;
 /// Arrivals this uneven eat a third of the default reserve.
 const UNEVEN_NS: i64 = 50_000_000;
@@ -49,7 +50,8 @@ impl SyncMeter {
         self.jitter_ns.store(0, Ordering::Relaxed);
     }
 
-    /// Record frame grid error in nanoseconds and whether one slot was skipped.
+    /// Record frame grid error in nanoseconds and whether the previous frame was
+    /// repeated across a single empty grid slot.
     pub fn video_shifted(&self, shift_ns: i64, repeated: bool) {
         self.video_shift_ns.store(shift_ns, Ordering::Relaxed);
         self.repeated_frames
@@ -129,7 +131,8 @@ impl SyncAlarm {
         (!was_steady).then_some(SyncLevel::Steady)
     }
 
-    /// The new level, only when it changed.
+    /// Update severity at monotonic program time `now_ms`; return the new level only
+    /// when it changed.
     pub fn tick(&mut self, now_ms: u64, meter: &SyncMeter) -> Option<SyncLevel> {
         let measured = self.measure(meter);
         if measured >= self.level {

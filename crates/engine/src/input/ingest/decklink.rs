@@ -1,4 +1,4 @@
-//! Capture the picture and embedded sound from one SDI card.
+//! Capture the picture and embedded PCM sound from one SDI (Serial Digital Interface) card.
 //! Check the incoming video format before conversion can hide a mismatch.
 //! All sixteen audio channels arrive together as input track zero.
 
@@ -82,10 +82,13 @@ fn decklink_sources(device: u16, deinterlace: bool) -> Result<(gst::Bin, gst::Bi
     } else {
         ""
     };
+    // `fields=all` produces one progressive frame per field (doubling frame rate).
+    // `drop-no-signal-frames=true` avoids dummy frames that would hide signal loss from contingency.
     let video = gst::parse::bin_from_description(&format!(
         "decklinkvideosrc name=capture device-number={device} connection=sdi mode=auto drop-no-signal-frames=true \
          ! queue ! {fields} videoconvert ! capsfilter name=canvas ! appsink name=out sync=false async=false"
     ), false)?;
+    // Zero mask prevents GStreamer from assuming surround speaker positions on discrete channels.
     let audio = gst::parse::bin_from_description(&format!(
         "decklinkaudiosrc device-number={device} connection=embedded channels=16 \
          ! queue ! audioconvert ! audio/x-raw,channels=16,format=F32LE,rate=48000,layout=interleaved,channel-mask=(bitmask)0x0 \

@@ -101,6 +101,7 @@ impl ClockServo {
 
     /// Feed complete interleaved 48 kHz frames on the decoder thread. The first frame
     /// is due at `at_ns` on the program clock. Resampling can change the frame count.
+    /// Callers must pass a length divisible by `channels` (trailing samples stay in history and shift channel alignment on later calls).
     /// `is_settling`: the clock behind `at_ns` still jumps. Age alone does not tell after a stall,
     /// because the sound held back meanwhile arrives all at once.
     pub fn push(&mut self, samples: &[f32], at_ns: i64, is_settling: bool) -> ServoBlock {
@@ -174,7 +175,7 @@ impl ClockServo {
     }
 }
 
-/// Fraction by which to change speed; positive when the stream is later than our output.
+/// Fractional slowdown of the read step; positive when the stream is later than our output.
 fn correction(error_ns: f64) -> f64 {
     let limit = if error_ns.abs() > COARSE_ERROR_NS {
         COARSE_SPEED

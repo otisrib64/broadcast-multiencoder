@@ -1,8 +1,9 @@
 //! Compose live input over the standby image (slate) and encode each used video
-//! profile and stereo track. An access unit is one encoded picture or audio frame.
+//! profile and stereo track, sitting between ingest and fan-out. An access unit
+//! is one encoded picture or audio frame.
 //!
 //! It touches no network. `compositor` and `audiomixer` run with `force-live`,
-//! so both mixers can keep producing output during an input gap.
+//! keeping both mixers outputting on the pipeline clock during an input gap.
 
 mod branches;
 
@@ -99,7 +100,8 @@ pub struct ProgramPipeline {
 
 impl ProgramPipeline {
     /// Build the graph before playback. Loading a slate can wait up to five seconds
-    /// for a decoded frame. Setup errors abort startup.
+    /// for a decoded frame. `profiles` must be non-empty, and `mapping.tracks()` must
+    /// match `tracks` in count and order. Setup errors abort startup.
     pub fn build(
         cfg: &ProgramConfig,
         profiles: &[&VideoProfile],
@@ -251,6 +253,7 @@ impl ProgramPipeline {
     }
 
     /// Leaves the destinations that `is_changed` rejects alone, with any fade they are in.
+    /// `mapping` must already be validated and match the running track order.
     pub fn apply_mapping(
         &self,
         mapping: &AudioMapping,
@@ -351,7 +354,8 @@ impl ProgramFeed {
     }
 
     /// Claim a frame slot on the decoder thread. True counts as an arrival even if a
-    /// freeze holds the picture back. A far future frame would steal earlier slots.
+    /// freeze holds the picture back. A far-future frame would advance the grid and
+    /// cause subsequent normal frames to be dropped.
     pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) -> bool {
         if running_time_ns - self.clock.now_ns() > MAX_LEAD_NS {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
@@ -405,7 +409,9 @@ impl ProgramFeed {
         next
     }
 
-    /// Returns whether the track counts as present: a few leftovers of a lost one do not.
+    /// Push a resampled block on a decoder thread for zero-based input `track` (as in
+    /// `audio_map`). Returns whether the track counts as present: a few leftovers of a
+    /// lost one do not.
     pub fn push_audio(&self, track: usize, bus_block: ServoBlock) -> bool {
         let Some(slot) = self.audio.iter().position(|(used, _)| *used == track) else {
             return false;
@@ -456,7 +462,7 @@ const NEVER_REQUESTED: u64 = u64::MAX;
 struct KeyframePace {
     last_ms: AtomicU64,
     /// A deferred request needs an answer. The next group of pictures (GOP)
-    /// may be 20 s away.
+    /// may be up to 25 s away.
     is_owed: AtomicBool,
 }
 

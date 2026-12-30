@@ -17,6 +17,7 @@ pub(super) fn normalize_color(branch: &gst::Bin, canvas: gst::Caps) -> Result<()
         .static_pad("sink")
         .context("converter sink pad")?;
     let apply = move |is_full_range: bool| {
+        // GStreamer colorimetry "range:matrix:transfer:primaries": 1:3:5:1 is full-range BT.709.
         let colorimetry = if is_full_range { "1:3:5:1" } else { "bt709" };
         let mut caps = canvas.clone();
         caps.make_mut().set("colorimetry", colorimetry);

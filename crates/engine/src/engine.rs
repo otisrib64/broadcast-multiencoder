@@ -38,6 +38,7 @@ const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const ALARM_INTERVAL_MS: u64 = 250;
 /// The encoder is clock-driven: silence this long means it is wedged.
 const ENCODER_STALL_MS: u64 = 5_000;
+/// Warm-up grace before the first encoded unit is due from each stream.
 const ENCODER_START_GRACE_MS: u64 = 15_000;
 /// Encoded units waiting for the fan-out: about 10 s of four outputs with 16 channels each.
 const DISTRIBUTION_UNITS: usize = 16_384;
@@ -60,10 +61,12 @@ pub struct Engine {
     stop_store: StopStore,
     alarms: Mutex<AlarmBook>,
     alarms_checked_ms: AtomicU64,
+    /// Locked around send and status update so concurrent delay/buffer changes stay ordered.
     fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
     destinations: Vec<DestinationHandle>,
+    /// Last received unit time per stream in program ms, or -1 before the first unit.
     progress: Arc<HashMap<StreamKey, AtomicI64>>,
     fanout_thread: Mutex<Option<thread::JoinHandle<()>>>,
     overflow: Arc<AtomicBool>,
@@ -191,7 +194,8 @@ impl Engine {
     }
 
     /// Run on a blocking worker until shutdown. Pipeline errors, distribution failure
-    /// or a stalled encoder end supervision with an error.
+    /// or a stalled encoder end supervision with an error. Ingest reconnects on its
+    /// own thread and does not end supervision.
     pub fn supervise(&self) -> Result<()> {
         while !self.shutdown.load(Ordering::Relaxed) {
             if let Some(error) = self.program.poll_error(SUPERVISOR_TICK) {
@@ -288,6 +292,7 @@ impl Engine {
         }
     }
 
+    /// Age of the least recent video profile in program ms, or `None` if any profile has not emitted yet (`-1`).
     fn encoded_age_ms(&self) -> Option<u64> {
         let last = u64::try_from(
             self.progress
@@ -543,6 +548,7 @@ impl Engine {
                 json!({ "grace_ms": grace_ms }),
             );
         }
+        // Only join a finished worker; a stuck C library thread must not block stop() before the watchdog exits.
         if let Some(worker) = worker.filter(|w| w.is_finished()) {
             if worker.join().is_err() {
                 log_event(Level::Error, "fanout_panic", json!({}));
@@ -587,10 +593,10 @@ fn frame_ns(rate: FrameRate) -> i64 {
 /// Budget from decoding time (DTS) to encoder output. Reordered pictures can
 /// need decoding before their presentation time (PTS).
 fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
-    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
+    /// One block to mix, one that the encoder keeps, and the priming that the retimer subtracts (shifting audio earlier relative to the clock).
     const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
     let video_ms = |profile: &&VideoProfile| {
-        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
+        // One B-frame span to wait for reordering, plus one for the DTS-to-PTS offset, plus lookahead.
         let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
         // One to compose, and those that videorate waits for before it lets a frame go.
         let program_frames = if profile.fps == program_rate { 2 } else { 3 };
@@ -614,6 +620,7 @@ fn keyframe_requester(
     program: &Arc<ProgramPipeline>,
     video: Option<StreamKey>,
 ) -> Box<dyn Fn() + Send> {
+    // Weak reference so destination and fan-out threads do not keep the program pipeline alive.
     let program = Arc::downgrade(program);
     let profile = video.and_then(|stream| match stream {
         StreamKey::Video(index) => Some(index),

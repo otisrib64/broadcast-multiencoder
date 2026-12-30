@@ -39,8 +39,9 @@ pub struct MappingStore {
 
 impl MappingStore {
     /// Read synchronously at startup and return the initial mix. An unreadable file
-    /// leaves configured routes in use. None disables disk storage. Failure to
-    /// start the background writer aborts setup.
+    /// leaves configured routes in use and is left untouched. `None` disables disk
+    /// storage. When readable, queues a startup probe write asynchronously (does not block on disk).
+    /// Failure to start the background writer aborts setup.
     pub fn open(
         state_dir: Option<&Path>,
         program_id: &str,

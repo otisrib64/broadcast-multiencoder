@@ -54,7 +54,8 @@ impl Retimer {
         Self::new(0, true, delay_ms)
     }
 
-    /// Subtract the AAC encoder’s startup padding in nanoseconds before adding delay.
+    /// Subtract the AAC encoder’s priming delay (leading warmup samples in
+    /// nanoseconds) before adding delay.
     pub fn audio(priming_ns: i64, delay_ms: u32) -> Self {
         Self::new(-priming_ns, false, delay_ms)
     }
@@ -106,7 +107,8 @@ pub struct LockedFrame {
     pub at_ns: i64,
     /// Slot start minus input time. The timestamp sent to the compositor uses the midpoint.
     pub shift_ns: i64,
-    /// One slot stayed empty, so the previous frame was shown twice.
+    /// Exactly one slot stayed empty (`slot == last + 2`), so the previous frame was
+    /// shown twice. Larger gaps are treated as outages, not drift repeats.
     pub follows_repeat: bool,
 }
 
@@ -120,7 +122,7 @@ pub struct FrameLock {
 }
 
 impl FrameLock {
-    /// Start an empty grid at the program rate in frames per second.
+    /// Start an empty grid at the program rate in frames per second (`num` > 0).
     pub fn new(rate: FrameRate) -> Self {
         Self { rate, last: None }
     }
@@ -179,6 +181,8 @@ const DRAINED_LEVEL_NS: i64 = 500 * NS_PER_MS;
 
 impl Gate {
     /// Returns whether to admit the unit given the destination's queued video duration.
+    /// `destination.rs` also substitutes `CONGESTED_LEVEL_NS` when total queued bytes
+    /// across all streams reach 64 MiB.
     pub fn admit(&mut self, unit: &UnitKind, queued_ns: i64) -> bool {
         if queued_ns >= CONGESTED_LEVEL_NS {
             *self = Self::AwaitingKeyframe;

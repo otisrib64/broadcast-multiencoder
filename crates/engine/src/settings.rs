@@ -1,5 +1,6 @@
 //! Resolves `*_env` references into live endpoints and rejects configurations
 //! the engine cannot honor, instead of silently degrading them.
+//! Called by `bme-engine validate` and `Engine::start` before opening any device or socket.
 
 use std::time::Duration;
 
@@ -147,8 +148,10 @@ pub enum InputSource {
     Decklink(u16),
 }
 
-/// Resolve a supported input before starting ingest. Reject missing settings,
-/// malformed SRT addresses and invalid passphrase lengths.
+/// Resolve a supported input before starting ingest. Call `ensure_supported`
+/// first; non-DeckLink input types are treated as SRT. Does not inject a
+/// default latency because `srtsrc` takes `input.latency_ms` directly. Rejects
+/// missing settings, malformed SRT addresses and invalid passphrase lengths.
 pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSource, CoreError> {
     if cfg.input.input_type == InputType::Decklink {
         return cfg
@@ -175,7 +178,8 @@ pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSou
     Ok(InputSource::Srt(Endpoint::new(uri, None, passphrase)))
 }
 
-/// Resolve one output before spawning its worker. RTMP keys extend the URL.
+/// Resolve one output before spawning its worker. RTMP keys extend the URL,
+/// and SRT URLs without a latency parameter receive the 300 ms default.
 /// An invalid address or missing referenced variable aborts startup.
 pub fn destination_endpoint(
     dest: &DestinationConfig,
@@ -216,6 +220,7 @@ fn ensure_encoder_settings(profile: &VideoProfile) -> Result<(), CoreError> {
         "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7"
     );
     let has_known_tune = matches!(profile.tune.as_str(), "hq" | "ll" | "ull");
+    // CPU encoders ignore the required `preset` and `tune` config fields.
     let checks = [
         (
             "rate_control",
@@ -281,7 +286,8 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
     }
     for dest in &cfg.destinations {
         // The program clock reference (PCR) tells receivers how far the sender clock
-        // has advanced. A fixed transport rate can put it ahead of decoding time.
+        // has advanced. A fixed transport rate can put it ahead of decoding time on
+        // scene changes when null-packet padding outpaces coded pictures.
         if dest.transport_bitrate_kbps.is_some() {
             bme_service::log_event(
                 bme_service::Level::Warn,

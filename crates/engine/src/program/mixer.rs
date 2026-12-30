@@ -8,6 +8,7 @@ use bme_core::{AudioGainMatrix, TrackMapping, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 pub type Route = (usize, usize);
 
 /// Copies routed source channels into a silent interleaved bus block.
+/// Out-of-range routes are ignored; `input_channels` should be at least 1.
 pub fn route_to_bus(
     input: &[f32],
     input_channels: usize,
@@ -73,7 +74,7 @@ impl TrackMixer {
         mixer
     }
 
-    /// Crossfades to a whole new mapping. It must already be validated.
+    /// Crossfades to a whole new mapping. It must already be validated (1-based channels).
     pub fn remap(&mut self, mapping: &TrackMapping, ramp_ms: u32) {
         self.cells.retain(|c| c.gain != 0.0 || c.target != 0.0);
         for cell in &mut self.cells {
@@ -107,7 +108,8 @@ impl TrackMixer {
         &mut self.cells[index]
     }
 
-    /// Schedules a linear ramp to the new gain. The update must already be validated.
+    /// Schedules a linear ramp to the new gain. The update must already be validated
+    /// (1-based input channel, output channel 1 or 2).
     pub fn apply(&mut self, update: &AudioGainMatrix) {
         let target = if update.muted {
             0.0

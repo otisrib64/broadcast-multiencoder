@@ -1,4 +1,4 @@
-//! Read transport tables before the demuxer. The program association table (PAT)
+//! Read Program Specific Information (PSI) tables before the demuxer. The program association table (PAT)
 //! locates a program map (PMT), which lists the packet identifiers (PIDs) of its streams.
 //!
 //! Tracks are ranked over the *declared* audio PIDs (PMT), not over pads that
@@ -15,9 +15,10 @@ const CRC_LEN: usize = 4;
 /// MPEG-1/2 audio, ADTS AAC, LATM AAC, AC-3, E-AC-3.
 const AUDIO_STREAM_TYPES: [u8; 6] = [0x03, 0x04, 0x0F, 0x11, 0x81, 0x87];
 
-/// DVB sends these as private data and names the codec in a descriptor.
+/// DVB (Digital Video Broadcasting) sends these as private data and names the codec in a descriptor.
 const PRIVATE_STREAM_TYPE: u8 = 0x06;
 const REGISTRATION_TAG: u8 = 0x05;
+/// MPEG-TS registration descriptors (BSSD identifies SMPTE 302M PCM audio).
 const REGISTERED_AUDIO: [&[u8]; 7] = [
     b"AC-3", b"EAC3", b"AC-4", b"Opus", b"BSSD", b"DTS1", b"DTS2",
 ];
@@ -95,6 +96,7 @@ impl SectionAssembler {
     }
 }
 
+/// Program 0 is the Network Information Table (NIT), not a PMT.
 fn first_pmt_pid(pat: &[u8]) -> Option<u16> {
     pat[8..pat.len() - CRC_LEN]
         .as_chunks::<4>()
@@ -144,7 +146,8 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     Some(pids)
 }
 
-/// Program clock reference in 27 MHz ticks, if the packet carries a valid one.
+/// Program clock reference in 27 MHz ticks (33-bit 90 kHz base and 9-bit extension in `0..=299`),
+/// if the packet carries a valid one.
 fn clock_reference(packet: &[u8]) -> Option<u64> {
     let has_adaptation = packet[3] & 0x20 != 0;
     let has_reference = has_adaptation && packet[4] >= 7 && packet[5] & 0x10 != 0;
@@ -169,7 +172,7 @@ pub struct Found {
     pub discontinuity: bool,
 }
 
-/// Streaming reader: feed raw TS bytes, get the audio PID list whenever a PMT completes.
+/// Streaming reader for the first program in the PAT: feed raw TS bytes, get the audio PID list whenever a PMT completes.
 #[derive(Default)]
 pub struct ProgramMapReader {
     pending: Vec<u8>,

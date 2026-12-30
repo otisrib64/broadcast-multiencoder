@@ -1,6 +1,7 @@
 //! Build the paths from raw pictures and sound to encoded units.
 //! The compositor layers pictures. The audio bus carries all program channels
-//! together before each destination gets its own stereo mix.
+//! together before each destination gets its own stereo mix. Caps describe the
+//! negotiated media format between linked GStreamer elements.
 
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +39,7 @@ pub(super) fn canvas_caps(cfg: &ProgramConfig, format: &str) -> gst::Caps {
         )
         .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
         .field("colorimetry", "bt709")
+        // Standard broadcast 4:2:0 alignment: chroma co-sited horizontally, centered vertically.
         .field("chroma-site", "mpeg2");
     if !cfg.output_interlaced() {
         return caps.field("interlace-mode", "progressive").build();
@@ -57,6 +59,7 @@ fn bus_caps(channels: u16) -> gst::Caps {
         .field("layout", "interleaved")
         .field("rate", CANONICAL_AUDIO_SAMPLE_RATE_HZ as i32)
         .field("channels", i32::from(channels))
+        // Zero prevents GStreamer from assuming a surround layout on the discrete bus.
         .field("channel-mask", gst::Bitmask::new(0))
         .build()
 }
@@ -88,6 +91,7 @@ pub(super) fn live_source(
         .max_time(max_time)
         .leaky_type(gst_app::AppLeakyType::Downstream)
         .build();
+    // Advertise the wait budget to the downstream live mixer (`compositor`/`audiomixer`).
     source.set_latency(
         gst::ClockTime::from_nseconds(latency_ns as u64),
         gst::ClockTime::NONE,
@@ -109,6 +113,7 @@ fn capsfilter(caps: &gst::Caps) -> Result<gst::Element> {
 
 /// Decodes the slate PNG once into a single canvas-sized raw frame.
 pub(super) fn load_slate(path: &str, canvas: &gst::Caps) -> Result<gst::Buffer> {
+    // A single PNG has no frame rate or interlaced fields.
     let mut progressive = canvas.clone();
     if let Some(s) = progressive.make_mut().structure_mut(0) {
         s.remove_fields(["framerate", "field-order"]);
@@ -121,6 +126,7 @@ pub(super) fn load_slate(path: &str, canvas: &gst::Caps) -> Result<gst::Buffer> 
     let pipeline = gst::parse::launch(&description)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("slate pipeline"))?;
+    // Set via property so special characters in `path` are not parsed as launch syntax.
     pipeline
         .by_name("file")
         .context("slate filesrc")?
@@ -213,9 +219,12 @@ pub(super) fn build_video_encoder(
     };
     let parse = make(parser)?;
     let (stream_format, alignment) = match profile.codec {
+        // Open Bitstream Units grouped per temporal unit.
         VideoCodec::Av1 => ("obu-stream", "tu"),
         VideoCodec::H264 | VideoCodec::H265 => {
+            // Repeat parameter sets (SPS/PPS, plus VPS for H.265) before every keyframe so late-joining destinations can decode.
             parse.set_property("config-interval", -1i32);
+            // Annex B byte stream aligned to one coded picture per buffer.
             ("byte-stream", "au")
         }
     };
@@ -286,6 +295,7 @@ fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
 }
 
 /// Applies the switch to a mixer's live pads right before each output block is mixed.
+/// When `mute` is true, audio pads are muted whenever output is not `OnAir::Live`.
 pub(super) fn follow_switch(
     live_pads: &[gst::Pad],
     medium: Medium,
@@ -312,6 +322,7 @@ pub(super) fn follow_switch(
     let air_switch = air_switch.clone();
     let shown = Mutex::new(OnAir::Slate);
     mixer.connect("samples-selected", false, move |args| {
+        // Argument 2 of `samples-selected` is the output buffer's running time in ns.
         let position_ns = i64::try_from(args.get(2)?.get::<u64>().ok()?).ok()?;
         let wanted = lock(&air_switch).advance(medium, position_ns);
         let mut shown = lock(&shown);
@@ -335,7 +346,6 @@ pub(super) fn build_audio_bus(
     let caps = bus_caps(channels);
     let mixer = gst::ElementFactory::make("audiomixer")
         .property("force-live", true)
-        // Match the number of samples in one AAC audio frame.
         .property(
             "output-buffer-duration-fraction",
             gst::Fraction::new(
@@ -377,6 +387,7 @@ pub(super) fn build_track_encoder(
     let encoder = make("avenc_aac")?;
     encoder.set_property("bitrate", (spec.bitrate_kbps * 1000) as i32);
     let sink = unit_sink(
+        // Raw framed AAC (no ADTS header) matches both muxers and the silent filler in fan-out.
         &gst::Caps::builder("audio/mpeg")
             .field("mpegversion", 4i32)
             .field("stream-format", "raw")

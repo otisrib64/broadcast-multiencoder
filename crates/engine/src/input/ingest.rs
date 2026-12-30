@@ -66,7 +66,7 @@ pub struct IngestMonitor {
     client_since_ms: AtomicI64,
     /// When the clock of the sender last jumped freely.
     clock_young_ms: AtomicI64,
-    /// From the time of the sender, which the demuxer puts on every unit, to the program's.
+    /// Smoothed `arrived_ns - sent_ns` offset added to demuxed timestamps to reach program time.
     clock_delay_ns: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
@@ -307,6 +307,7 @@ impl Ingest {
                     _ => bail!("sender disconnected"),
                 }
             }
+            // DeckLink reports signal loss via its property rather than closing the stream; contingency handles missing frames.
             if matches!(self.endpoint, InputSource::Decklink(_)) {
                 continue;
             }
@@ -436,6 +437,7 @@ fn group_routes(map: &[AudioMapEntry]) -> Vec<Vec<Route>> {
     routes
 }
 
+/// Keyed by `(track, channels)` so `ClockServo` restarts when either changes.
 #[derive(Default)]
 struct AudioPlayback(Option<((usize, usize), ClockServo)>);
 impl AudioPlayback {

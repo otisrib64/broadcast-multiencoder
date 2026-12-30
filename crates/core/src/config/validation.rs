@@ -1,6 +1,7 @@
 //! Check the parsed program before resolving endpoints or starting media.
 //! Checks run in order. The caller receives the first configuration error.
 //! A transport stream combines video, audio, timing and program tables.
+//! Resolution evenness is checked when parsing; encoder, HDR and chroma limits live in `bme-engine`.
 
 use std::collections::HashSet;
 
@@ -78,6 +79,7 @@ impl ProgramConfig {
         if self.config_version != SUPPORTED_CONFIG_VERSION {
             return Err(CoreError::UnsupportedConfigVersion(self.config_version));
         }
+        // BT.2100 defines HDR as progressive only.
         if self.input.video.is_interlaced() && self.input.video.color.is_hdr() {
             return Err(CoreError::ProhibitedInterlacedHdr {
                 format: self.input.video.format.to_string(),
@@ -232,6 +234,7 @@ impl ProgramConfig {
         if !self.input.video.is_interlaced() {
             return Ok(());
         }
+        // Deinterlacing runs once on the shared input canvas before encoders branch.
         let first_policy = self.video_profiles.values().next().map(|p| p.interlaced);
         if first_policy != Some(profile.interlaced) {
             return reject("interlaced", "all profiles must share one policy".into());
@@ -297,6 +300,7 @@ impl ProgramConfig {
                 });
             };
             let effective_color = profile.output_color.unwrap_or(self.input.video.color);
+            // Classic FLV/RTMP has no HDR signaling.
             if dest.protocol == DestinationProtocol::Rtmp && effective_color.is_hdr() {
                 return Err(CoreError::ProhibitedClassicRtmpHdr {
                     destination: dest.id.clone(),

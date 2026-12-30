@@ -8,7 +8,9 @@
 
 use std::collections::VecDeque;
 
+/// MPEG-TS PCR ticks at 27 MHz (33-bit 90 kHz base times 300 plus a 9-bit extension).
 const PCR_HZ: i128 = 27_000_000;
+/// 33-bit × 300 wrap period (~26.5 hours).
 const PCR_CYCLE: u64 = (1 << 33) * 300;
 /// Delays only ever add up on the way, so the smallest of the last second is the true one.
 const WINDOW_NS: i64 = 1_000_000_000;
@@ -17,7 +19,9 @@ const TRUSTED_WINDOW_NS: i64 = 800_000_000;
 /// Allow abrupt corrections while the estimate is settling.
 const YOUNG_NS: i64 = 1_500_000_000;
 /// Five times faster than any real clock drifts; the audio servo follows within 1 ms.
+/// Dimensionless `s/s` ratio (500 ppm / 0.05%).
 const FINE_SPEED: f64 = 0.0005;
+/// Dimensionless `s/s` ratio (2,500 ppm / 0.25%).
 const COARSE_SPEED: f64 = 0.0025;
 const COARSE_ERROR_NS: f64 = 40e6;
 /// The sender restarted its timestamps, or the demuxer will assume so.

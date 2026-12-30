@@ -38,6 +38,7 @@ const RELEASE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(2);
 /// Longer still for a stop on its way to a slow disk: lost, it would come back on air. The last of
 /// the 10 s is for the logs.
 const SAVE_LIMIT: Duration = Duration::from_secs(9);
+/// Shorter write deadline after a failure, within the container kill timeout.
 const SAVE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(5);
 /// The main thread and the watchdog may both decide to end the process.
 static IS_LEAVING: AtomicBool = AtomicBool::new(false);
@@ -222,6 +223,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
                 json!({ "error": redacted(err) }),
             );
         }
+        // Tell the watchdog not to log release_stuck while this thread waits for saves and calls _exit(1).
         IS_LEAVING.store(true, Ordering::SeqCst);
         exit_without_destructors(&engine, save_deadline);
     }
@@ -280,6 +282,7 @@ fn dispatch(args: &[String]) -> Result<()> {
             println!("{summary}");
             Ok(())
         }
+        // Plan summarizes any valid schema without requiring this host's encoder support.
         ("plan", []) => {
             println!("{}", serde_json::to_string_pretty(&summarize_plan(&cfg))?);
             Ok(())

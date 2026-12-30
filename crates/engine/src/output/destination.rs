@@ -40,6 +40,7 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Streaming this long proves the destination healthy and resets the backoff.
 const HEALTHY_AFTER: Duration = Duration::from_secs(20);
 const EOS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Video uses PID 256; audio tracks take ascending PIDs starting here.
 const FIRST_AUDIO_PID: usize = 257;
 
 /// An operator action can end a session. Shutdown also ends the worker.
@@ -595,8 +596,9 @@ impl Destination {
     fn build_srt_output(&self) -> Result<(gst::Element, gst::Element)> {
         let transport_bps = u64::from(self.spec.transport_bitrate_kbps.unwrap_or(0)) * 1000;
         let mux = gst::ElementFactory::make("mpegtsmux")
+            // 7 × 188-byte TS packets (1316 bytes) fit inside a standard 1500-byte UDP MTU without fragmentation.
             .property("alignment", 7i32)
-            // Variable-rate output rounds the interval up to a whole picture.
+            // Program Clock Reference (PCR) in 90 kHz ticks (20 ms / 40 ms); VBR rounds the interval up to a whole picture.
             .property(
                 "pcr-interval",
                 if transport_bps == 0 { 1800u32 } else { 3600u32 },
@@ -609,6 +611,7 @@ impl Destination {
             .property("sync", false)
             // Without this, an unconnected srtsink spins at 100% CPU.
             .property("wait-for-connection", true)
+            // This worker manages retries, backoff, redaction, and state transitions itself.
             .property("auto-reconnect", false)
             .build()
             .context("create srtsink")?;
@@ -620,6 +623,7 @@ impl Destination {
 
     fn build_rtmp_output(&self) -> Result<(gst::Element, gst::Element)> {
         let mux = gst::ElementFactory::make("flvmux")
+            // Streamable mode omits seek-table backpatching for live RTMP output.
             .property("streamable", true)
             .build()
             .context("create flvmux")?;
@@ -653,7 +657,8 @@ fn add_source(
     mux: &gst::Element,
     mux_pad: &str,
 ) -> Result<gst_app::AppSrc> {
-    // The gate stops admission under pressure and waits for a fresh keyframe.
+    // The gate stops admission under pressure and waits for a fresh keyframe;
+    // zero limits disable `appsrc`'s internal bounds so `Gate` alone governs admission.
     // Independent drops here could leave a picture without its references.
     let source = gst_app::AppSrc::builder()
         .format(gst::Format::Time)

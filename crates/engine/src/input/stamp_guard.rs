@@ -9,7 +9,7 @@ const NS_PER_SECOND: i64 = 1_000_000_000;
 pub const MAX_LEAD_NS: i64 = 3 * NS_PER_SECOND;
 /// Senders that read a file stray by up to 0.5 s.
 const MAX_JUMP_NS: i64 = NS_PER_SECOND;
-/// About one second of units: the sender really moved.
+/// Reject 50 consecutive strays (~1 s); the 51st establishes a new baseline.
 const STRAYS_BEFORE_FOLLOWING: u32 = 50;
 
 /// One per elementary stream and session.
@@ -21,8 +21,8 @@ pub struct StampGuard {
 }
 
 impl StampGuard {
-    /// Compare the lead over program time, in nanoseconds, with earlier arrivals.
-    /// A sustained change can establish a new baseline within the hard limit.
+    /// Compare the lead over program time, in nanoseconds, with the highest accepted lead.
+    /// After 50 consecutive strays, the 51st establishes a new baseline within `MAX_LEAD_NS`.
     pub fn is_plausible(&mut self, lead_ns: i64) -> bool {
         let limit_ns = self
             .usual_lead_ns

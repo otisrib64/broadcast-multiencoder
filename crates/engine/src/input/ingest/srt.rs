@@ -25,6 +25,7 @@ const DECODING_MS: u32 = 70;
 const MIN_LATE_LIMIT_MS: u32 = 30;
 /// Two seconds of 128 Mbit/s: the bound for units without a time, which `max-size-time` ignores.
 const MAX_CODED_QUEUE_BYTES: u32 = 32 * 1024 * 1024;
+/// Preference order: hardware NVDEC first, then CPU decoders.
 const VIDEO_DECODERS: [&str; 3] = ["nvh264dec", "avdec_h264", "openh264dec"];
 const HEVC_DECODERS: [&str; 2] = ["nvh265dec", "avdec_h265"];
 
@@ -77,7 +78,8 @@ impl Ingest {
     }
 
     /// Reads the transport ahead of the demuxer: declared audio PIDs, which senders may announce
-    /// one by one, and the clock, whose smoothed arrival replaces the real one.
+    /// one by one, and the clock. Replaces packet arrival times with the sender's even clock;
+    /// the smoothed offset is added after demuxing in `remove_stray_stamps`.
     fn watch_transport(
         self: &Arc<Self>,
         source: &gst::Element,
@@ -161,6 +163,7 @@ impl Ingest {
         let structure = caps.structure(0).context("demuxed pad without caps")?;
         let mpeg_version = structure.get::<i32>("mpegversion").unwrap_or(0);
         let kind = structure.name().as_str();
+        // `tsdemux` names output pads `<kind>_<hex-pid>`.
         let pid = pad
             .name()
             .rsplit('_')
@@ -171,7 +174,7 @@ impl Ingest {
         match (kind, mpeg_version) {
             ("video/x-h264", _) => self.attach_video(pipeline, pad, "h264parse", &VIDEO_DECODERS),
             ("video/x-h265", _) => self.attach_video(pipeline, pad, "h265parse", &HEVC_DECODERS),
-            // The usual form of AAC in ISDB-T and DVB-T2, which `avdec_aac` refuses.
+            // LATM/LOAS AAC framing common in ISDB-T and DVB-T2 digital TV, which `avdec_aac` refuses.
             ("audio/mpeg", 4) if structure.get::<&str>("stream-format") == Ok("loas") => {
                 let decode = "aacparse ! audio/mpeg,stream-format=loas ! avdec_aac_latm";
                 self.attach_audio(pipeline, pad, pid, decode, audio_pids)
@@ -310,6 +313,7 @@ impl Ingest {
     }
 }
 
+/// Includes the pad pointer so a replacement branch stays distinct while an old one tears down asynchronously.
 fn branch_name(pad: &gst::Pad) -> String {
     format!("branch_{}_{:p}", pad.name(), pad.as_ptr())
 }
@@ -337,7 +341,8 @@ fn pick_decoder(decoders: &[&str], coded: &gst::CapsRef) -> Option<gst::ElementF
         .find(|factory| factory.can_sink_any_caps(coded))
 }
 
-/// Links `coded` to `decoded` through a decoder once the parser has told what the stream is.
+/// Links `coded` to `decoded` through a decoder once the parser reports stream caps,
+/// because supported chroma subsampling and bit depth vary by decoder.
 fn decode_when_known(
     coded: &gst::Bin,
     decoded: &gst::Bin,
@@ -388,6 +393,7 @@ fn plug_decoder(
     })();
     if result.is_err() {
         coded.remove(&decoder)?;
+        // Pad probes run on streaming threads, where synchronous state teardown can deadlock.
         decoder.call_async(|element| {
             if element.set_state(gst::State::Null).is_err() {
                 gst::warning!(gst::CAT_DEFAULT, "Decoder cleanup failed");

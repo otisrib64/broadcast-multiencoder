@@ -90,8 +90,9 @@ fn write_snapshots(
     }
 }
 
-/// Sync a sibling file before replacing the target. Directory sync can fail after
-/// replacement. Unsupported directory sync produces a warning.
+/// Sync a sibling `.json.partial` file before replacing `path` (expected to end
+/// in `.json`). Directory sync can fail after replacement. Unsupported directory
+/// sync produces a warning.
 pub(crate) fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     let partial: PathBuf = path.with_extension("json.partial");
     let mut file = File::create(&partial)?;

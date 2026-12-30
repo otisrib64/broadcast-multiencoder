@@ -88,8 +88,11 @@ async fn wait_for_stops(engine: &Engine) {
     }
 }
 
-/// Mount program routes with optional token checks. The public health route
-/// reports HTTP availability even while the input is down.
+/// Mount program routes with optional token checks. When `token` is `None`,
+/// `protect` still enforces loopback and browser origin checks. The public
+/// health route reports HTTP availability even while the input is down.
+/// `/v1/command` returns 409 on `x-bme-program-id` mismatch, 503 during
+/// shutdown, and 422 on other command errors.
 pub fn router(engine: Arc<Engine>, token: Option<ApiToken>) -> Router {
     let api = Router::new()
         .route("/v1/info", get(info))
