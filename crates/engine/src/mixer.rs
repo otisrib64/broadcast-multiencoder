@@ -131,7 +131,13 @@ impl TrackMixer {
         let frames = bus.len() / bus_channels.max(1);
         stereo.clear();
         stereo.resize(frames * 2, 0.0);
-        for cell in self.cells.iter_mut().filter(|c| c.input < bus_channels) {
+        let is_heard = |c: &Cell| c.gain != 0.0 || c.ramp_samples_left > 0;
+        // A muted channel must not spoil the others with a NaN, which zero times NaN still is.
+        for cell in self
+            .cells
+            .iter_mut()
+            .filter(|c| c.input < bus_channels && is_heard(c))
+        {
             for frame in 0..frames {
                 let sample = bus[frame * bus_channels + cell.input];
                 stereo[frame * 2 + cell.output] += sample * cell.advance();
@@ -258,5 +264,12 @@ mod tests {
             assert!(out.iter().all(|s| s.abs() <= 1.0), "{bus:?} -> {out:?}");
             assert!(clipped > 0);
         }
+    }
+
+    #[test]
+    fn keeps_a_muted_channel_with_garbage_out_of_the_mix() {
+        let mut m = mixer(&[(1, 0.0), (2, 0.0)], &[]);
+        m.apply(&update(0.0, true, 0));
+        assert_eq!(m.mix(&[f32::NAN, 0.5], 2), (vec![0.5, 0.0], 0));
     }
 }

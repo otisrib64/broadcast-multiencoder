@@ -128,8 +128,8 @@ impl ProgramFeed {
         running_time_ns + self.latency_ns < self.clock.now_ns()
     }
 
-    /// Queues a decoded frame for presentation at `running_time_ns`. Returns whether its time makes
-    /// sense: one frame from the far future would take the place of all that come before it.
+    /// Queues a decoded frame for presentation at `running_time_ns`. Returns whether it has a place
+    /// on air. One from the far future has none: it would take that of all that come before it.
     pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) -> bool {
         if running_time_ns - self.clock.now_ns() > MAX_LEAD_NS {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
@@ -142,7 +142,7 @@ impl ProgramFeed {
         let mut input = lock(&self.video_input);
         let Some(locked) = input.slots.lock(running_time_ns) else {
             self.sync.video_skipped();
-            return true;
+            return false;
         };
         self.sync
             .video_shifted(locked.shift_ns, locked.follows_repeat);

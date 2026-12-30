@@ -278,6 +278,7 @@ impl Ingest {
         while !shutdown.load(Ordering::Relaxed) {
             let session = self.monitor.sessions.fetch_add(1, Ordering::Relaxed) + 1;
             let started = Instant::now();
+            let frame_before = self.monitor.last_frame_ms();
             let reason = match self.run_session(shutdown) {
                 Ok(()) => return,
                 Err(err) => match &self.endpoint {
@@ -287,7 +288,7 @@ impl Ingest {
             };
             release_freed_memory();
             let had_video = started.elapsed() > Duration::from_secs(5)
-                && self.monitor.last_frame_ms().is_some();
+                && self.monitor.last_frame_ms() != frame_before;
             attempt = if had_video { 1 } else { attempt + 1 };
             let wait = match &self.endpoint {
                 InputSource::Srt(peer) => peer.retry_wait(CALLER_RETRY, attempt, 0.5),

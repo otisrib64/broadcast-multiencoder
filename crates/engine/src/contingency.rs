@@ -57,6 +57,11 @@ impl Contingency {
         self.healthy_since_ms = None;
     }
 
+    /// Never longer than the failover: a gap that takes the input off air cannot count as healthy.
+    fn continuity_gap_ms(&self) -> u64 {
+        CONTINUITY_GAP_MS.min(self.failover_confirm_ms)
+    }
+
     /// Count distinct input frames, never supervisor ticks or compositor repeats.
     pub fn accept_frame(&mut self, now_ms: u64) -> bool {
         let Some(freeze) = self.freeze else {
@@ -65,7 +70,7 @@ impl Contingency {
         if self.automatic != OnAir::Freeze {
             return true;
         }
-        let gap = CONTINUITY_GAP_MS.min(self.failover_confirm_ms);
+        let gap = self.continuity_gap_ms();
         if self
             .last_return_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= gap)
@@ -87,7 +92,7 @@ impl Contingency {
     /// Advances to `now_ms` given the arrival time of the last input frame.
     pub fn tick(&mut self, now_ms: u64, last_frame_ms: Option<u64>) -> OnAir {
         let age = last_frame_ms.map(|at| now_ms.saturating_sub(at));
-        let is_continuous = age.is_some_and(|age| age < CONTINUITY_GAP_MS);
+        let is_continuous = age.is_some_and(|age| age < self.continuity_gap_ms());
         self.healthy_since_ms = is_continuous.then(|| self.healthy_since_ms.unwrap_or(now_ms));
 
         self.automatic = match self.automatic {
@@ -159,7 +164,8 @@ impl AirSwitch {
         if on_air == self.after {
             return;
         }
-        if self.video_ns.max(self.audio_ns) >= self.at_ns {
+        // Reversed before both changed over, the slower one never shows the cancelled state.
+        if self.video_ns.min(self.audio_ns) >= self.at_ns {
             self.before = self.after;
         }
         self.after = on_air;
@@ -244,6 +250,16 @@ mod tests {
     }
 
     #[test]
+    fn stays_on_the_slate_when_the_failover_is_shorter_than_the_continuity_gap() {
+        let mut m = machine(RecoveryMode::Automatic);
+        m.failover_confirm_ms = 100;
+        assert_eq!(run(&mut m, 0, 5_000, None), OnAir::Live);
+        for now in (5_080..5_400).step_by(20) {
+            assert_eq!(m.tick(now, Some(4_980)), OnAir::Slate, "at {now}");
+        }
+    }
+
+    #[test]
     fn restarts_recovery_window_when_input_flaps() {
         let mut m = machine(RecoveryMode::Automatic);
         run(&mut m, 0, 2900, None);
@@ -280,6 +296,20 @@ mod tests {
         switch.request(OnAir::Live);
         assert_eq!(switch.advance(Medium::Audio, 90), OnAir::Live);
     }
+
+    #[test]
+    fn never_shows_a_cut_that_was_reversed_before_the_picture_got_there() {
+        let mut switch = AirSwitch::new(OnAir::Slate);
+        switch.advance(Medium::Video, 1_000);
+        switch.advance(Medium::Audio, 1_170);
+        switch.request(OnAir::Live);
+        assert_eq!(switch.advance(Medium::Audio, 1_200), OnAir::Live);
+        switch.request(OnAir::Slate);
+        for at_ns in [1_117, 1_180, 1_300] {
+            assert_eq!(switch.advance(Medium::Video, at_ns), OnAir::Slate);
+        }
+    }
+
     #[test]
     fn switches_picture_and_sound_at_the_same_media_time() {
         let mut switch = AirSwitch::new(OnAir::Slate);
