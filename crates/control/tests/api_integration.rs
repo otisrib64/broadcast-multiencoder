@@ -506,6 +506,11 @@ async fn asks_the_engine_for_its_configuration() {
     assert_eq!(parse(&body)["version"], "fake");
 }
 
+/// The tests share one history, and another test raises `engine_unreachable` in it on purpose.
+fn is_alarm_of_the_engine(event: &Value) -> bool {
+    event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
+}
+
 /// Reads the stream until the wanted number of messages about `program` came.
 async fn read_stream(store: &ControlStore, last_id: Option<&str>, wanted: usize) -> Vec<Value> {
     let mut request = Request::builder()
@@ -531,7 +536,7 @@ async fn read_stream(store: &ControlStore, last_id: Option<&str>, wanted: usize)
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
                 .map(parse)
-                .filter(|event| event["program"] == "pgm1" && event["type"] == "alarm_raised")
+                .filter(|event| event["program"] == "pgm1" && is_alarm_of_the_engine(event))
                 .collect();
         }
     };
@@ -553,15 +558,11 @@ async fn copies_the_events_of_the_engine_once_and_streams_them() {
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     let (_, body) = send(&store, Method::GET, "/api/v1/events/history", None).await;
     let page = parse(&body);
-    // The history is shared with the tests that run beside this one.
-    let is_alarm = |event: &&Value| {
-        event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
-    };
     let alarms: Vec<_> = page["events"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(is_alarm)
+        .filter(|event| is_alarm_of_the_engine(event))
         .collect();
     assert_eq!(alarms.len(), 2, "copied once: {alarms:?}");
 
