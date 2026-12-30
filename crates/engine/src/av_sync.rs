@@ -85,6 +85,10 @@ impl SyncAlarm {
         self.level
     }
 
+    pub fn reset(&mut self) {
+        self.change(SyncLevel::Steady);
+    }
+
     /// The new level, only when it changed.
     pub fn tick(&mut self, now_ms: u64, meter: &SyncMeter) -> Option<SyncLevel> {
         let measured = self.measure(meter);
@@ -158,5 +162,8 @@ mod tests {
         assert_eq!(alarm.tick(4_000, &good), None);
         assert_eq!(alarm.tick(8_999, &good), None);
         assert_eq!(alarm.tick(9_000, &good), Some(SyncLevel::Steady));
+        alarm.tick(10_000, &bad);
+        alarm.reset();
+        assert_eq!(alarm.level(), SyncLevel::Steady);
     }
 }

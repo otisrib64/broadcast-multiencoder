@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::Result;
-use bme_core::MappingStorage;
+use bme_core::{CoreError, MappingStorage};
 use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -70,11 +70,6 @@ impl StopStore {
     fn save(&self, stopped: &BTreeSet<String>) {
         let writer = lock(&self.writer);
         let Some(writer) = writer.as_ref() else {
-            let mut storage = lock(&self.storage);
-            // Closed, and not disabled: whoever asks must not hear that this one is on disk.
-            if *storage != MappingStorage::Disabled {
-                *storage = MappingStorage::Failed;
-            }
             return;
         };
         let snapshot = SavedStops {
@@ -91,13 +86,18 @@ impl StopStore {
     }
 
     /// Sends a command and remembers it as one step: of two at once, the last one sent counts.
+    /// Refuses one that it can no longer save, because the next run would undo it.
     pub fn record<'a>(
         &self,
         ids: impl Iterator<Item = &'a str>,
         is_stopped: bool,
         send: impl FnOnce(),
-    ) {
+    ) -> Result<(), CoreError> {
         let mut stopped = lock(&self.stopped);
+        let is_closed = lock(&self.writer).is_none();
+        if is_closed && self.storage() != MappingStorage::Disabled {
+            return Err(CoreError::ShuttingDown);
+        }
         send();
         let before = stopped.clone();
         for id in ids {
@@ -111,10 +111,13 @@ impl StopStore {
         if *stopped != before || self.storage() == MappingStorage::Failed {
             self.save(&stopped);
         }
+        Ok(())
     }
 
     /// Accepts no more changes; the returned thread ends after the last one is on disk.
     pub fn close(&self) -> Option<thread::JoinHandle<()>> {
+        // A command in progress is saved first; the ones after it are refused.
+        let _in_progress = lock(&self.stopped);
         lock(&self.writer).take().map(Writer::close)
     }
 }
@@ -162,12 +165,14 @@ mod tests {
         let dir = state_dir("restart");
         let store = open(&dir);
         assert!(!store.is_stopped("srt"));
-        store.record(["srt", "rtmp"].into_iter(), true, || {});
-        store.record(["rtmp"].into_iter(), false, || {});
+        store
+            .record(["srt", "rtmp"].into_iter(), true, || {})
+            .unwrap();
+        store.record(["rtmp"].into_iter(), false, || {}).unwrap();
         finish(&store);
         let store = open(&dir);
         assert!(store.is_stopped("srt") && !store.is_stopped("rtmp"));
-        store.record(["srt"].into_iter(), false, || {});
+        store.record(["srt"].into_iter(), false, || {}).unwrap();
         finish(&store);
         assert!(!open(&dir).is_stopped("srt"));
     }
@@ -188,7 +193,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
 
             let store = open(&dir);
-            store.record(["rtmp"].into_iter(), false, || {});
+            store.record(["rtmp"].into_iter(), false, || {}).unwrap();
             finish(&store);
             let store = open(&dir);
             assert!(store.is_stopped("srt") && !store.is_stopped("rtmp"));
@@ -207,18 +212,18 @@ mod tests {
     #[test]
     fn works_without_a_directory() {
         let store = StopStore::open(None, "pgm1", &ids()).unwrap();
-        store.record(["srt"].into_iter(), true, || {});
+        store.record(["srt"].into_iter(), true, || {}).unwrap();
         assert!(store.is_stopped("srt"));
         assert!(store.close().is_none());
     }
 
     #[test]
-    fn never_calls_a_stop_saved_after_it_was_closed() {
-        let dir = state_dir("closed");
-        let store = StopStore::open(Some(&dir), "pgm1", &["srt".into()]).unwrap();
-        store.close().unwrap().join().unwrap();
+    fn refuses_a_stop_that_it_can_no_longer_save() {
+        let store = open(&state_dir("closed"));
+        finish(&store);
+        let result = store.record(["srt"].into_iter(), true, || panic!("sent"));
+        assert!(matches!(result, Err(CoreError::ShuttingDown)));
+        assert!(!store.is_stopped("srt"));
         assert_eq!(store.storage(), MappingStorage::Saved);
-        store.record(["srt"].into_iter(), true, || {});
-        assert_eq!(store.storage(), MappingStorage::Failed);
     }
 }

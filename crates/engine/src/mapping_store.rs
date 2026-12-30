@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
-use bme_core::{AudioMapping, DestinationMapping, MappingStorage, TrackMapping};
+use bme_core::{AudioMapping, CoreError, DestinationMapping, MappingStorage, TrackMapping};
 use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -95,7 +95,7 @@ impl MappingStore {
         };
         // Shows at once, and not at the first change, that the directory cannot be written.
         if can_save {
-            store.save(&current);
+            store.save(&current)?;
         } else {
             *lock(&store.storage) = MappingStorage::Failed;
         }
@@ -110,20 +110,20 @@ impl MappingStore {
         *lock(&self.storage)
     }
 
-    pub fn save(&self, mapping: &AudioMapping) {
+    /// Refuses after `close`: whoever asked must not believe that this one is on disk.
+    pub fn save(&self, mapping: &AudioMapping) -> Result<(), CoreError> {
         let writer = lock(&self.writer);
         let Some(writer) = writer.as_ref() else {
-            let mut storage = lock(&self.storage);
-            // Closed, and not disabled: whoever asks must not hear that this one is on disk.
-            if *storage != MappingStorage::Disabled {
-                *storage = MappingStorage::Failed;
-            }
-            return;
+            return match self.storage() {
+                MappingStorage::Disabled => Ok(()),
+                _ => Err(CoreError::ShuttingDown),
+            };
         };
         let snapshot = json!(snapshot(&self.configured, mapping)).to_string();
         let mut storage = lock(&self.storage);
         *storage = MappingStorage::Saving;
         writer.send(snapshot);
+        Ok(())
     }
 
     /// Accepts no more changes; the returned thread ends after the last one is on disk.
@@ -305,13 +305,13 @@ mod tests {
         let (store, first) = open(&dir, configured(YAML));
         assert_eq!(first, configured(YAML));
         for _ in 0..50 {
-            store.save(&first);
-            store.save(&swapped(&first));
+            store.save(&first).unwrap();
+            store.save(&swapped(&first)).unwrap();
         }
         assert_eq!(finish(&store), MappingStorage::Saved);
         let (store, restored) = open(&dir, configured(YAML));
         assert_eq!(restored, swapped(&first));
-        store.save(store.configured());
+        store.save(store.configured()).unwrap();
         finish(&store);
         assert_eq!(open(&dir, configured(YAML)).1, first);
     }
@@ -320,7 +320,7 @@ mod tests {
     fn lets_an_edited_configuration_win() {
         let dir = state_dir("edited");
         let (store, first) = open(&dir, configured(YAML));
-        store.save(&swapped(&first));
+        store.save(&swapped(&first)).unwrap();
         finish(&store);
         let mut edited = first.destinations().to_vec();
         for track in edited.iter_mut().flat_map(|d| &mut d.tracks) {
@@ -370,7 +370,16 @@ mod tests {
         assert_eq!(mapping, configured(YAML));
         assert_eq!(finish(&store), MappingStorage::Failed);
         let (store, _) = MappingStore::open(None, "pgm1", configured(YAML)).unwrap();
-        store.save(&swapped(&mapping));
+        store.save(&swapped(&mapping)).unwrap();
         assert_eq!(store.storage(), MappingStorage::Disabled);
+    }
+
+    #[test]
+    fn refuses_a_change_that_it_can_no_longer_save() {
+        let (store, first) = open(&state_dir("closed"), configured(YAML));
+        finish(&store);
+        let result = store.save(&swapped(&first));
+        assert!(matches!(result, Err(CoreError::ShuttingDown)));
+        assert_eq!(store.storage(), MappingStorage::Saved);
     }
 }

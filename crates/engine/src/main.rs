@@ -171,7 +171,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     .inspect_err(|err| record.end(Some(redacted(err))))?;
     log_start(cfg, options, record.previous());
     if options.on_air {
-        engine.go_on_air();
+        engine.go_on_air()?;
     }
     let app = router(engine.clone(), token);
     let supervised = engine.clone();
@@ -185,6 +185,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             () = shutdown_signal() => Ok(()),
         }
     });
+    engine.refuse_commands();
     limit_release_time(&outcome, engine.clone());
     // Before the release, which may never end.
     record.end(outcome.as_ref().err().map(redacted));
@@ -203,7 +204,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
                 json!({ "error": redacted(err) }),
             );
         }
-        exit_without_destructors();
+        exit_without_destructors(&engine);
     }
     outcome
 }
@@ -219,21 +220,21 @@ fn limit_release_time(outcome: &Result<()>, engine: Arc<Engine>) {
     };
     thread::spawn(move || {
         thread::sleep(limit);
-        // Whatever holds the release, a stop on its way to a slow disk must arrive.
-        let deadline = Instant::now() + STOPS_LIMIT;
-        while engine.is_saving_stops() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
         log_event(
             Level::Error,
             "release_stuck",
             json!({ "error": error, "limit_ms": limit.as_millis() as u64 }),
         );
-        exit_without_destructors();
+        exit_without_destructors(&engine);
     });
 }
 
-fn exit_without_destructors() -> ! {
+fn exit_without_destructors(engine: &Engine) -> ! {
+    // Whatever holds the release, a stop on its way to a slow disk must arrive.
+    let deadline = Instant::now() + STOPS_LIMIT;
+    while engine.is_saving_stops() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     flush_logs();
     // SAFETY: ends the process at once. A normal exit would run the destructors of the very
     // libraries that are stuck.

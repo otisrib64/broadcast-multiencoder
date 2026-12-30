@@ -83,16 +83,11 @@ fn log_alarm(change: AlarmChange) {
             };
             log_event(level, "alarm_raised", json!(alarm));
         }
-        AlarmChange::Cleared { alarm, duration_ms } => log_event(
-            Level::Info,
-            "alarm_cleared",
-            json!({
-                "code": alarm.code,
-                "destination": alarm.destination,
-                "since_ms": alarm.since_ms,
-                "duration_ms": duration_ms,
-            }),
-        ),
+        AlarmChange::Cleared { alarm, duration_ms } => {
+            let mut details = json!(alarm);
+            details["duration_ms"] = json!(duration_ms);
+            log_event(Level::Info, "alarm_cleared", details);
+        }
     }
 }
 
@@ -277,6 +272,8 @@ impl Engine {
     fn update_sync_alarm(&self) {
         // Nothing to measure while nobody sees the input.
         if *lock(&self.on_air) != OnAir::Live {
+            // The next sender must not inherit the alarm of this one.
+            lock(&self.sync_alarm).reset();
             return;
         }
         let meter = &self.program.feed.sync;
@@ -413,10 +410,10 @@ impl Engine {
     }
 
     /// Starts every destination, except those that the operator had stopped before the restart.
-    pub fn go_on_air(&self) {
+    pub fn go_on_air(&self) -> Result<(), CoreError> {
         if self.config.on_restart == RestartPolicy::StayOffAir {
             log_event(Level::Warn, "waiting_for_operator", json!({}));
-            return;
+            return Ok(());
         }
         let ids = self.destinations.iter().map(|d| d.inlet.status().id);
         let (held, wanted): (Vec<_>, Vec<_>) = ids.partition(|id| self.stop_store.is_stopped(id));
@@ -429,8 +426,9 @@ impl Engine {
         }
         // Nothing to start is no decision of the operator: a damaged file must stay as it is.
         if !wanted.is_empty() {
-            self.command_destinations(&wanted, DestinationAction::Start);
+            self.command_destinations(&wanted, DestinationAction::Start)?;
         }
+        Ok(())
     }
 
     /// Applies one operator command, or explains why it cannot.
@@ -441,8 +439,8 @@ impl Engine {
             return Err(CoreError::ShuttingDown);
         }
         match command {
-            EngineCommand::Start => self.command_all(DestinationAction::Start),
-            EngineCommand::Stop => self.command_all(DestinationAction::Stop),
+            EngineCommand::Start => self.command_all(DestinationAction::Start)?,
+            EngineCommand::Stop => self.command_all(DestinationAction::Stop)?,
             EngineCommand::SetContingency { mode } => self.program.feed.set_contingency_mode(mode),
             EngineCommand::SetDelays { delays } => {
                 validate_delays(delays)?;
@@ -468,7 +466,7 @@ impl Engine {
                 let mut mapping = lock(&self.audio_mapping);
                 *mapping = mapping.with_gain(&update)?;
                 self.program.apply_gain(&update);
-                self.mapping_store.save(&mapping);
+                self.mapping_store.save(&mapping)?;
             }
             EngineCommand::SetAudioMapping { update } => {
                 let mut mapping = lock(&self.audio_mapping);
@@ -476,14 +474,14 @@ impl Engine {
                 let is_changed = |id: &str| update.destinations.iter().any(|d| d.id == id);
                 self.program
                     .apply_mapping(&mapping, update.ramp_ms, is_changed);
-                self.mapping_store.save(&mapping);
+                self.mapping_store.save(&mapping)?;
             }
             EngineCommand::ResetAudioMapping => {
                 let mut mapping = lock(&self.audio_mapping);
                 mapping.clone_from(self.mapping_store.configured());
                 self.program
                     .apply_mapping(&mapping, DEFAULT_RAMP_MS, |_| true);
-                self.mapping_store.save(&mapping);
+                self.mapping_store.save(&mapping)?;
             }
             EngineCommand::Destination { id, action } => {
                 if !self.destinations.iter().any(|d| d.inlet.status().id == id) {
@@ -492,22 +490,26 @@ impl Engine {
                         format!("unknown '{id}'"),
                     ));
                 }
-                self.command_destinations(&[id], action);
+                self.command_destinations(&[id], action)?;
             }
         }
         Ok(())
     }
 
-    fn command_all(&self, action: DestinationAction) {
+    fn command_all(&self, action: DestinationAction) -> Result<(), CoreError> {
         let ids: Vec<String> = self
             .destinations
             .iter()
             .map(|d| d.inlet.status().id)
             .collect();
-        self.command_destinations(&ids, action);
+        self.command_destinations(&ids, action)
     }
 
-    fn command_destinations(&self, ids: &[String], action: DestinationAction) {
+    fn command_destinations(
+        &self,
+        ids: &[String],
+        action: DestinationAction,
+    ) -> Result<(), CoreError> {
         let send = || {
             let targets = self.destinations.iter();
             for target in targets.filter(|d| ids.contains(&d.inlet.status().id)) {
@@ -518,16 +520,24 @@ impl Engine {
             DestinationAction::Start => false,
             DestinationAction::Stop => true,
             // Neither puts a stopped destination on air nor takes one off.
-            DestinationAction::Reconnect => return send(),
+            DestinationAction::Reconnect => {
+                send();
+                return Ok(());
+            }
         };
         self.stop_store
-            .record(ids.iter().map(String::as_str), is_stopped, send);
+            .record(ids.iter().map(String::as_str), is_stopped, send)
+    }
+
+    /// Refuses commands from now on: one accepted while the process ends could miss the disk.
+    pub fn refuse_commands(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
     }
 
     /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
     /// ended: with one left behind, a normal exit would race the destructors of its libraries.
     pub fn stop(&self, grace: Duration) -> bool {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.refuse_commands();
         for destination in &self.destinations {
             let _ = destination.commands.send(DestinationCommand::Shutdown);
         }

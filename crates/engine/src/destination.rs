@@ -401,12 +401,12 @@ impl Destination {
     fn stay_on_air(&self) -> Result<(), ()> {
         let mut attempt = 0;
         loop {
-            self.inlet.set_state(DestinationState::Connecting);
             let mut healthy = false;
-            let end = self
-                .run_session(&mut healthy)
-                .unwrap_or_else(|err| SessionEnd::Failed(format!("{err:#}")));
-            self.finish_session_counters();
+            // A stop that came while the last session ended must not open another one.
+            let end = match self.commands.try_recv() {
+                Ok(command) => SessionEnd::Command(command),
+                Err(_) => self.connect(&mut healthy),
+            };
             let command = match end {
                 SessionEnd::Command(command) => Some(command),
                 SessionEnd::Failed(reason) => {
@@ -427,6 +427,15 @@ impl Destination {
                 }
             }
         }
+    }
+
+    fn connect(&self, healthy: &mut bool) -> SessionEnd {
+        self.inlet.set_state(DestinationState::Connecting);
+        let end = self
+            .run_session(healthy)
+            .unwrap_or_else(|err| SessionEnd::Failed(format!("{err:#}")));
+        self.finish_session_counters();
+        end
     }
 
     fn finish_session_counters(&self) {

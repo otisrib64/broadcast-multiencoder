@@ -107,7 +107,7 @@ pub struct AlarmBook {
 }
 
 impl AlarmBook {
-    /// `now_ms` is Unix time; a clock set backwards only delays the end of an alarm.
+    /// `now_ms` is Unix time, and a clock set backwards starts the count again.
     pub fn update(&mut self, now_ms: u64, conditions: Vec<Alarm>) -> Vec<AlarmChange> {
         for condition in conditions {
             let known = self
@@ -129,8 +129,10 @@ impl AlarmBook {
         }
         let mut changes = Vec::new();
         self.tracked.retain_mut(|tracked| {
-            let alarm = &tracked.alarm;
             let is_present = tracked.last_seen_ms == now_ms;
+            tracked.alarm.since_ms = tracked.alarm.since_ms.min(now_ms);
+            tracked.last_seen_ms = tracked.last_seen_ms.min(now_ms);
+            let alarm = &tracked.alarm;
             if tracked.announced.is_none() {
                 let held_ms = now_ms.saturating_sub(alarm.since_ms);
                 if is_present && held_ms >= alarm.code.raise_after_ms() {
@@ -293,6 +295,17 @@ mod tests {
         let duration_ms = 5_000;
         assert_eq!(cleared, [AlarmChange::Cleared { alarm, duration_ms }]);
         assert!(book.active().is_empty());
+    }
+
+    #[test]
+    fn counts_again_when_the_clock_is_set_backwards() {
+        let mut book = AlarmBook::default();
+        book.update(100_000, vec![down("srt", 100_000)]);
+        assert!(book.update(40_000, vec![down("srt", 40_000)]).is_empty());
+        let raised = book.update(43_000, vec![down("srt", 43_000)]);
+        assert_eq!(raised, [AlarmChange::Raised(down("srt", 40_000))]);
+        assert!(book.update(10_000, vec![]).is_empty());
+        assert_eq!(book.update(13_000, vec![]).len(), 1);
     }
 
     #[test]
