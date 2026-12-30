@@ -158,7 +158,7 @@ CI repeats the failure tests on every change, against the production image itsel
 
 ## Run your own program
 
-1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.2.0`, or [build it](#development).
+1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, or [build it](#development).
 2. Write a program file. [`program-4x-8ch-cbr.yaml`](config/examples/program-4x-8ch-cbr.yaml) matches the Compose file below. [Every field](docs/configuration.md)
 3. Put addresses and keys in `.env`, from [`.env.example`](.env.example). They never go in the program file.
 4. Start from [`docker/compose.example.yml`](docker/compose.example.yml): four programs on one GPU and the [control API](docs/api.md).
