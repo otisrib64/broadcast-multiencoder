@@ -175,7 +175,7 @@ Everything that the engines log is also an event: alarms that begin and end, cha
 
 | `type` | When |
 |---|---|
-| `alarm_raised`, `alarm_cleared` | An [alarm](#alarms) begins or ends. The end has `duration_ms`. An alarm that goes from `warning` to `critical` is raised again |
+| `alarm_raised`, `alarm_cleared` | An [alarm](#alarms) begins or ends. The end has `duration_ms`. For `engine_unreachable` they come from this service, because a dead engine cannot report itself. An alarm that goes from `warning` to `critical` is raised again |
 | `destination_state` | A destination connects, streams, reconnects, or stops |
 | `contingency` | The outputs change between live, frozen picture, and slate |
 | `input_sound`, `input_sync` | Tracks without sound, distance between sound and picture |
