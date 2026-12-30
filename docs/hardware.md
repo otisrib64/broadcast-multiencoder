@@ -4,7 +4,7 @@
 
 | | Status |
 |---|---|
-| NVIDIA RTX 4070 Ti (12 GB) | 8 programs at 1080p59.94 at the same time, and 4 programs for 27 h ([measurements](measurements.md)) |
+| NVIDIA RTX 4070 Ti (12 GB) | 8 programs at 1080p59.94 at the same time (H.264 with preset `p4`, H.265, or AV1), and 4 programs for 27 h ([measurements](measurements.md)) |
 | CPU only (OpenH264) | Works: 0.5–0.75 core per program at 1080p59.94 on a laptop |
 | Other NVENC cards | Expected to work, not tested |
 | Blackmagic DeckLink | Experimental GStreamer branches constructed in software. No physical capture results |
@@ -30,7 +30,7 @@ The DeckLink session listens for bus errors and EOS. It bypasses SRT inactivity 
 
 ## Sizing
 
-In the eight-channel SRT baseline, per 1080p59.94 program on the RTX 4070 Ti: about 0.25 CPU core, 650 MB of memory, and 0.5 GB of GPU memory. Each video profile takes one NVENC session, and GeForce cards limit how many can run at once: 12 with driver 620.70, measured. Older drivers allow fewer. The RTX 4070 Ti runs out of encoding power before that, so [plan for 8 programs](measurements.md#how-many-fit-on-one-rtx-4070-ti). Sharing a profile between destinations takes no extra session.
+In the eight-channel SRT baseline, per 1080p59.94 program on the RTX 4070 Ti: about 0.25 CPU core, 650 MB of memory, and 0.5 GB of GPU memory. Each video profile takes one NVENC session, and GeForce cards limit how many can run at once: 12 with driver 620.70, measured. Older drivers allow fewer. The RTX 4070 Ti runs out of encoding power before that, so [plan for 7 programs in H.264 with `p5`, or 8 with `p4`](measurements.md#how-many-fit-on-one-rtx-4070-ti). Sharing a profile between destinations takes no extra session.
 
 ## Input formats
 

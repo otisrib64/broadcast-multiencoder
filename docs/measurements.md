@@ -34,16 +34,27 @@ With four engines the encoder stays at 35–45%, the card at 51 W and 45 °C.
 
 ### How many fit on one RTX 4070 Ti
 
-One container per engine, 14 CPU threads, 20 s each, same settings (`p5`, `hq`, two B-frames):
+One container per engine, 14 CPU threads, 1080p59.94, `hq`, two B-frames, 60 s each. Every profile takes one NVENC session, however many destinations share it. Lower profiles are 720p and 480p.
 
-| Engines | Encoder load | Frames dropped |
-|---|---|---|
-| 8 | 80% | 0 |
-| 10 | 99% | 0 |
-| 11 | 100% | 161 to 315 in each engine |
-| 12 | 100% | about 1000 in each engine |
+| Programs | Profiles each | Destinations each | Codec, preset | Encoder load | Frames dropped |
+|---|---|---|---|---|---|
+| 4 | 1 | 2 | H.264, `p5` | 42% | 0 |
+| 4 | 1 | 8 | H.264, `p5` | 42% | 0 |
+| 4 | 3 | 3 | H.264, `p5` | 67% | 0 |
+| 6 | 1 | 2 | H.264, `p5` | 59% | 0 |
+| 7 | 1 | 2 | H.264, `p5` | 70% | 0 |
+| 8 | 1 | 2 | H.264, `p5` | 76% | **7,248** |
+| 8 | 1 | 2 | H.264, `p4` | 45% | 0 |
+| 8 | 1 | 4 | H.264, `p4` | 48% | 0 |
+| 6 | 2 | 2 | H.264, `p4` | 52% | 0 |
+| 8 | 1 | 2 | H.265, `p5` | 56% | 0 |
+| 8 | 1 | 2 | AV1, `p5` | 53% | 0 |
 
-**Plan for 8.** Ten fit with no room left, and one more damages all of them.
+**For 8 programs in H.264 use `p4`, or change to H.265 or AV1. With `p5` plan for 7.** Runs of 200 s with 7 programs in `p5`, and with 8 in H.264 `p4` and in H.265, lost nothing either.
+
+Eight in H.264 `p5` are at the limit, and the average load does not show it. In 15 runs of 40 s or more, 11 lost pictures, with and without the changes of 0.3.0. The loss begins after some 25 s. An earlier version of this page said that eight and even ten fit: those runs took 20 s and ended before the loss began.
+
+Measured with `tests/e2e/capacity.py`.
 
 The card has two NVENC units, and the driver shares the work between them without any setting. Measured with FFmpeg at full speed and the same encoder settings: one encode reaches 379 frames per second, two reach 712 together, and three only 735. A single encode uses one unit.
 
