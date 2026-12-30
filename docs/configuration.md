@@ -1,6 +1,6 @@
 # Configuration
 
-One YAML file describes one program: one input, its audio channels, and where it goes. Complete examples: [`config/examples/`](../config/examples/).
+One YAML or JSON file describes one program: one input, its audio channels, and where it goes. Complete examples: [`config/examples/`](../config/examples/).
 
 ```bash
 bme-engine validate program.yaml   # checks the file
@@ -16,6 +16,8 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 |---|---|
 | `id` | Used by the API and the metrics |
 | `name` | Shown to people |
+
+Program and destination IDs accept ASCII letters, digits, underscores and hyphens.
 
 ## `input`
 
@@ -33,6 +35,8 @@ Unknown fields are errors, so a typo never goes on air silently. **Secrets never
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
 | `audio_map` | list | `track` (audio PIDs in ascending order, from 0, including tracks that the engine cannot decode), `channel` (inside the track, from 0), `to` (program channel, from 1) |
+
+The four-program example requires distinct `PGM1_SRT_IN_PASSPHRASE` through `PGM4_SRT_IN_PASSPHRASE` values in the environment. Match each sender and use 10–79 characters.
 
 ## `channels`
 
@@ -67,9 +71,7 @@ It does not cover the network after the encoder: that is the job of the SRT wind
 | `freeze.frame` | 1 to 10, default 1 | Count backwards from the latest input frame |
 | `freeze.recovery_frames` | 1 to 10, default 5 | Resume on this consecutive frame after loss |
 
-Migration from 0.2.0 requires `freeze: null` and `audio: silence` to keep the original slate and mute policy. Omission now freezes the latest picture and preserves sound. The program file accepts YAML or JSON. See [freeze and recovery](contingency.md#freeze-and-recovery).
-
-Program and destination IDs accept ASCII letters, digits, underscores and hyphens. Choose either tracks or audio_format for a destination. The four-program example requires distinct PGM1_SRT_IN_PASSPHRASE through PGM4_SRT_IN_PASSPHRASE values in the environment. Match each sender and use 10–79 characters.
+Migration from 0.2.0 requires `freeze: null` and `audio: silence` to keep the original slate and mute policy. Omission now freezes the latest picture and preserves sound. See [freeze and recovery](contingency.md#freeze-and-recovery).
 
 ## `on_restart`
 
@@ -114,7 +116,7 @@ Each profile is encoded **once**, however many destinations use it.
 | `transport_bitrate_kbps` | SRT only: constant rate of the whole MPEG-TS. At least 5% above video plus audio. Off unless you write it, and best left off: [known problem](outputs-srt-rtmp.md#transport) |
 | `reconnect` | `initial_backoff_ms` (1000) and `max_backoff_ms` (30000) |
 
-Without `tracks` or `audio_format`, a destination receives channels 1 and 2.
+Choose either `tracks` or `audio_format` for a destination. If you omit both, it receives channels 1 and 2.
 
 ## Environment
 

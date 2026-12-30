@@ -11,9 +11,12 @@ curl -H "$AUTH" $API/programs
 
 The encoder needs no screen: everything here works without one, and any dashboard, Companion, or script is a separate program that uses these addresses. The full description for tools is in OpenAPI format at `GET /api/v1/openapi.yaml` ([source](../crates/control/openapi.yaml)).
 
+Paths below are relative to `/api/v1` unless shown in full. Prometheus uses `/metrics` at the server root.
+
 | To know | Ask |
 |---|---|
 | What is happening now | `GET /programs` |
+| [Live state snapshots](#live-state) | `GET /api/v1/events` (WebSocket) |
 | [What is wrong now](#alarms) | `GET /alarms` |
 | [What happened, and when](#events) | `GET /events/history`, or `GET /events/stream` to receive it live |
 | Numbers over time | [`GET /metrics`](#prometheus) |
@@ -47,13 +50,16 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 
 `output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0.
 
-| Status | Meaning |
-|---|---|
-| 401 | Missing or wrong token |
-| 403 | No token is configured and the request came from a web page or by another host name |
-| 404 | No such program or destination |
-| 422 | The engine refused the command, and says why |
-| 502, 503 | The engine does not answer, or is not configured |
+### HTTP responses
+
+| Status | Meaning | Operator action |
+|---|---|---|
+| 401 | Missing or incorrect token | Verify the bearer token |
+| 403 | No token is configured and the web page origin or host name fails the loopback check | Use a local address or configure a token |
+| 404 | Unknown program or destination | Check both IDs |
+| 422 | The engine rejected the command | Read the error and check the setting |
+| 429 on upgrade or stream connection | The WebSocket or event stream has reached its reader limit | Back off and consolidate subscribers |
+| 502 / 503 | The engine is unreachable (502) or unconfigured (503) | Check its address, identity and availability. Read back the state before retrying |
 
 ## Sound and picture
 
@@ -244,12 +250,6 @@ curl --fail-with-body -H "$AUTH" -H 'Content-Type: application/json' \
 
 The second command releases manual recovery when pictures are available. In automatic recovery it pins live until an explicit `auto`. Verify the returned mode and subsequent snapshot. For direct engine writes supply `X-BME-Program-Id: pgm1` on POST /v1/command. A mismatch returns 409 before any change. The controller retains its preliminary status check for older engines that ignore this optional header. Upgrade engines first.
 
-| Response | Operator action |
-|---|---|
-| 401 | Verify bearer configuration |
-| 404 | Check program and destination IDs |
-| 422 | Inspect the rejected setting |
-| 502 / 503 | Check engine address, identity and availability. Read back actual state before retrying |
-| 429 on upgrade | Back off and consolidate subscribers |
+See [HTTP responses](#http-responses) for status codes and recovery steps.
 
 After a timeout, read the state before you try again: the command may have worked. Within v1, fields, event types, and alarm codes may be added, and are never renamed or removed. A test checks that every operation of the OpenAPI document exists.

@@ -15,6 +15,7 @@ flowchart LR
 - **`bme-engine`**: one process and container per program. Owns the media, the state, and a local HTTP API (`/v1/status`, `/v1/command`, `/healthz`).
 - **`bme-control`**: stateless mirror ([API](api.md)). Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; the host service manager or Docker restart policy does.
 - **`bme-core`**: configuration, validation, commands, and status types shared by both.
+- **`bme-service`** provides both processes with HTTP access checks, logging, event history and shutdown signals.
 
 ## Inside the engine
 
@@ -41,17 +42,21 @@ flowchart LR
   DELAY --> G2[gate] --> D2[destination pipeline B]
 ```
 
-| Part | Source | Responsibility |
+Start in [`crates/engine/src/`](../crates/engine/src/). Follow one program from [`Engine::start`](../crates/engine/src/engine.rs) through the three stages in the diagram. Input sessions and destinations can restart while the program keeps running.
+
+| Stage | Files relative to `src/` | Responsibility |
 |---|---|---|
-| Ingest | `input/ingest.rs`, `input/psi.rs` | DeckLink capture or SRT session, PID order and decode |
-| Input clock | `input/input_clock.rs` | Smooths the arrival of the sender's clock (pure, unit tested) |
-| Sync alarm | `program/av_sync.rs` | Compares internal timing corrections for audio and video |
-| Program | `program/pipeline.rs`, `program/encoder.rs`, `program/mixer.rs` | Compositing, encoders, audio matrix |
-| Audio clock servo | `input/servo.rs` | Resamples decoded audio to stay on its timestamps (pure, unit tested) |
-| Timeline | `program/timeline.rs` | Frame lock, retiming, GOP-aware gate (pure, unit tested) |
-| Contingency | `program/contingency.rs` | What is on air (pure, unit tested) |
-| Fan-out | `output/fanout.rs`, `output/output_meter.rs` | Delay line, output buffer, and delivery |
-| Destination | `output/destination.rs` | Session, timeouts, backoff |
+| Entry | `main.rs`, `lib.rs`, `engine.rs` | CLI and watchdog, module declarations, program startup and supervision |
+| API and settings | `api.rs`, `settings.rs` | Engine HTTP routes, environment variables, redaction and supported settings |
+| Shared transport | `srt_link.rs` | SRT statistics for senders and receivers |
+| Input | `input/ingest.rs`, `input/psi.rs` | Capture DeckLink or decode SRT, read the program map and order audio tracks by PID |
+| Input timing | `input/input_clock.rs`, `input/stamp_guard.rs`, `input/servo.rs` | Smooth the sender clock, reject stray timestamps and resample decoded audio |
+| Program | `program/pipeline.rs`, `program/encoder.rs` | Compose live video and slate, encode video per profile and audio per track |
+| On air | `program/contingency.rs`, `program/absent_tracks.rs`, `program/mixer.rs` | Switch between live, freeze and slate, fill missing audio and mix channels |
+| Program timing | `program/clock.rs`, `program/timeline.rs`, `program/av_sync.rs` | Share a clock, lock frames, retime output, gate delivery at keyframes and monitor A/V sync |
+| Output | `output/fanout.rs`, `output/output_meter.rs` | Delay and pace encoded units, measure buffer margin and feed destinations |
+| Delivery | `output/destination.rs`, `output/enhanced_flv.rs`, `output/hevc_flv.rs` | Manage each connection and its retries, package AV1 and HEVC for Enhanced RTMP |
+| State | `state/mapping_store.rs`, `state/stop_store.rs`, `state/run_record.rs`, `state/state_file.rs` | Restore audio routing, stopped destinations and the previous run outcome using atomic state files |
 
 ## Programs, encodes and destinations
 

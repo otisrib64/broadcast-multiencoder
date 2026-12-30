@@ -40,20 +40,6 @@ destinations:
 
 The end-to-end tests give each channel its own tone and look for exactly the expected tones, at the expected level, in every output.
 
-## Qualification and priorities
-
-| Priority | Work | Acceptance |
-|---|---|---|
-| High | 16-channel send and receive | Verify eight stereo AAC tracks independently on SRT, plus a separate physical receiver |
-| High | Per-channel peak | Read all 16 positions through the [status API](api.md), compare different calibrated levels, mute and restore each in turn |
-| High | Embedded SDI routing | Confirm channel identity on the physical connector, the bus and every destination through loss and restart |
-| Study | Diagnostics, triggers and events | Define timing, confidence, history and operator controls before automation |
-| Low | Cross-program routing and a 128-source matrix | Require isolated clocks, resource budgets and failure tests first |
-
-Run `python3 tests/e2e/soak.py --encoder nvenc --channels 16 --seconds 97200 --fault-every 600 --deep-every 1 --out out/soak16` in the QA environment. First qualify one signal, then four isolated programs with accurate, fast, slow and interrupted senders. Use a dedicated generator and an independent receiver for the field run. Record versions, clocks, bitrate, CPU/GPU use, late audio, queue drops, memory and every injected fault. Cross the 26.5 h TS rollover. Repeat on the production receiver for several full events.
-
-The analyzer inspects TS continuity, PCR and all eight AAC timelines. Deep checks sample tone identity and gain on all channels and measure flash/beep offset on the first audio pair. Fault windows are excluded from periodic content scoring. Separately inspect the last tone before loss, expected silence, first returned tone, channel order and offset after each recovery. Require no unexplained gaps, timestamp reversals, substitutions or level errors and absolute A/V error within the rig's 21 ms budget. Continuous per-channel PCM dropout analysis and per-pair flash markers remain qualification work.
-
 ## Embedded SDI
 
 The experimental input uses GStreamer DeckLink video and embedded audio sources on the same sub-device. Select the profile and connector in Desktop Video before starting the engine. The host needs compatible drivers, runtime libraries, device permissions and a free capture input. A container also needs access to those resources. The plugin alone cannot provide them. Verify the index after hardware or profile changes.
@@ -73,6 +59,20 @@ input:
 Capture requests 16 interleaved channels at 48 kHz. The plugin exposes 2, 8 or 16 channels and a device-dependent maximum. The SDK also describes larger counts on applicable hardware. Check the model, profile and source, including whether all groups actually contain PCM. [Blackmagic input API](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkinput.html) and [GStreamer source](https://gstreamer.freedesktop.org/documentation/decklink/decklinkaudiosrc.html)
 
 The input map is read at startup. The engine converts to float, uses the audio clock servo, then routes the single track into the existing program bus. Use the live mapping API to select, reorder or mix bus channels for each destination. SRT `aac-8x2` carries all 16. RTMP takes one stereo pair. Physical SDI playout and card crosspoints are separate capabilities. Match the configured raster, cadence and scan to the incoming SDI. On loss the video source drops no-signal frames and resets the recovery counter. Verify cable pulls, rapid relock, field order, audio-only loss, channel permutation and simultaneous ports on real equipment.
+
+## Qualification and priorities
+
+| Priority | Work | Acceptance |
+|---|---|---|
+| High | 16-channel send and receive | Verify eight stereo AAC tracks independently on SRT, plus a separate physical receiver |
+| High | Per-channel peak | Read all 16 positions through the [status API](api.md), compare different calibrated levels, mute and restore each in turn |
+| High | Embedded SDI routing | Confirm channel identity on the physical connector, the bus and every destination through loss and restart |
+| Study | Diagnostics, triggers and events | Define timing, confidence, history and operator controls before automation |
+| Low | Cross-program routing and a 128-source matrix | Require isolated clocks, resource budgets and failure tests first |
+
+Run `python3 tests/e2e/soak.py --encoder nvenc --channels 16 --seconds 97200 --fault-every 600 --deep-every 1 --out out/soak16` in the QA environment. First qualify one signal, then four isolated programs with accurate, fast, slow and interrupted senders. Use a dedicated generator and an independent receiver for the field run. Record versions, clocks, bitrate, CPU/GPU use, late audio, queue drops, memory and every injected fault. Cross the 26.5 h TS rollover. Repeat on the production receiver for several full events.
+
+The analyzer inspects TS continuity, PCR and all eight AAC timelines. Deep checks sample tone identity and gain on all channels and measure flash/beep offset on the first audio pair. Fault windows are excluded from periodic content scoring. Separately inspect the last tone before loss, expected silence, first returned tone, channel order and offset after each recovery. Require no unexplained gaps, timestamp reversals, substitutions or level errors and absolute A/V error within the rig's 21 ms budget. Continuous per-channel PCM dropout analysis and per-pair flash markers remain qualification work.
 
 ## What synchronization would mean
 

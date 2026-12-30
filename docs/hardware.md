@@ -11,23 +11,6 @@
 
 Have another card? [A report](../CONTRIBUTING.md) helps, even when everything works.
 
-## DeckLink qualification
-
-The target is four SDI inputs on Duo 2 or eight on Quad 2. The Quad 2 has eight configurable 3G-SDI connectors up to 1080p60. Plan a separate capture path for UHD. On both cards, pairs of sub-devices can share a hardware profile. A profile change can affect another program. [Blackmagic specifications](https://www.blackmagicdesign.com/products/decklink/techspecs) and [device profiles](https://sdk-doc.blackmagicdesign.com/decklink-sdk/HighLevel/profiles.html)
-
-The engine uses [GStreamer video](https://gstreamer.freedesktop.org/documentation/decklink/decklinkvideosrc.html) and [embedded audio](audio-matrix.md#embedded-sdi) on the same device number. It requests auto detection, drops no-signal frames and resets recovery on signal loss. The configured canvas fixes the expected format. An incompatible source can fail negotiation. There is no general format-switch policy or physical SDI playout pipeline.
-
-At SDK level, check input detection support before enabling format notifications. VideoInputFormatChanged reports format changes. VideoInputFrameArrived can carry audio alone. Check the video pointer and no-source flag before counting recovered pictures. A hardware arrival timestamp measures intervals on its device. Absolute cross-device alignment needs an established clock relationship. [Callbacks](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkinputcallback.html), [flags](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/enums/bmdframeflags.html) and [timestamps](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkvideoinputframe.html)
-
-| Test | Evidence to retain |
-|---|---|
-| Inventory and startup | Driver, firmware, card identity, physical connector to sub-device map and duplex profile after reboot. Verify access in the target VM and container. Check that two programs cannot claim the same port unnoticed |
-| Single port | Match counters in 1080p59.94 and 1080i59.94, field order, 16 unique PCM tones and A/V markers. Compare capture timestamps, queue depth and decoded output |
-| Signal transitions | Pull and restore cable, change scan and rate, inject short relocks and audio-only loss. Record signal, first usable picture, actual frozen position, return count, sound and downstream continuity |
-| Shared resources | Start all 4 and 8 inputs in turn. Restart one engine and disconnect one cable while measuring the other programs. Track PCIe throughput, CPU, RAM, GPU, VRAM and late blocks for the [distribution cases](architecture.md#capacity-model) |
-
-The DeckLink session listens for bus errors and EOS. It bypasses SRT inactivity timeouts. Include a stalled capture with no error message to establish whether the device resumes or requires reopening. [Ingest supervision](../crates/engine/src/input/ingest.rs)
-
 ## Sizing
 
 In the eight-channel SRT baseline, per 1080p59.94 program on the RTX 4070 Ti: about 0.25 CPU core, 650 MB of memory, and 0.5 GB of GPU memory. Each video profile takes one NVENC session, and GeForce cards limit how many can run at once: 12 with driver 620.70, measured. Older drivers allow fewer. The RTX 4070 Ti runs out of encoding power before that, so [plan for 7 programs in H.264 with `p5`, or 8 with `p4`](measurements.md#how-many-fit-on-one-rtx-4070-ti). Sharing a profile between destinations takes no extra session.
@@ -68,6 +51,23 @@ Tested with Ubuntu 26.04. `bench/host_preflight.sh` checks the list below withou
 ## Qualifying your machine
 
 [`bench/`](../bench/README.md) has the tools: function, density, endurance, color, and picture quality.
+
+## DeckLink qualification
+
+The target is four SDI inputs on Duo 2 or eight on Quad 2. The Quad 2 has eight configurable 3G-SDI connectors up to 1080p60. Plan a separate capture path for UHD. On both cards, pairs of sub-devices can share a hardware profile. A profile change can affect another program. [Blackmagic specifications](https://www.blackmagicdesign.com/products/decklink/techspecs) and [device profiles](https://sdk-doc.blackmagicdesign.com/decklink-sdk/HighLevel/profiles.html)
+
+The engine uses [GStreamer video](https://gstreamer.freedesktop.org/documentation/decklink/decklinkvideosrc.html) and [embedded audio](audio-matrix.md#embedded-sdi) on the same device number. It requests auto detection, drops no-signal frames and resets recovery on signal loss. The configured canvas fixes the expected format. An incompatible source can fail negotiation. There is no general format-switch policy or physical SDI playout pipeline.
+
+At SDK level, check input detection support before enabling format notifications. VideoInputFormatChanged reports format changes. VideoInputFrameArrived can carry audio alone. Check the video pointer and no-source flag before counting recovered pictures. A hardware arrival timestamp measures intervals on its device. Absolute cross-device alignment needs an established clock relationship. [Callbacks](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkinputcallback.html), [flags](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/enums/bmdframeflags.html) and [timestamps](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkvideoinputframe.html)
+
+| Test | Evidence to retain |
+|---|---|
+| Inventory and startup | Driver, firmware, card identity, physical connector to sub-device map and duplex profile after reboot. Verify access in the target VM and container. Check that two programs cannot claim the same port unnoticed |
+| Single port | Match counters in 1080p59.94 and 1080i59.94, field order, 16 unique PCM tones and A/V markers. Compare capture timestamps, queue depth and decoded output |
+| Signal transitions | Pull and restore cable, change scan and rate, inject short relocks and audio-only loss. Record signal, first usable picture, actual frozen position, return count, sound and downstream continuity |
+| Shared resources | Start all 4 and 8 inputs in turn. Restart one engine and disconnect one cable while measuring the other programs. Track PCIe throughput, CPU, RAM, GPU, VRAM and late blocks for the [distribution cases](architecture.md#capacity-model) |
+
+The DeckLink session listens for bus errors and EOS. It bypasses SRT inactivity timeouts. Include a stalled capture with no error message to establish whether the device resumes or requires reopening. [Ingest supervision](../crates/engine/src/input/ingest.rs)
 
 ## Candidate native host
 

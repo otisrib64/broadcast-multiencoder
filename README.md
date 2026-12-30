@@ -21,6 +21,8 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 > [!WARNING]
 > **Pre-release.** It has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
 
+[Quick start](#quick-start) · [Run your own program](#run-your-own-program) · [Documentation](docs/README.md) · [Development](#development)
+
 ## Picture quality, next to OBS
 
 <img src="docs/images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8. 1080p59.94 at 2 Mbps: H.264 56.2 and 56.7, H.265 65.1 and 65.8, AV1 66.2 and 66.9. 720p59.94 at 1 Mbps: H.264 42.5 and 43.6, H.265 48.0 and 52.1, AV1 49.1 and 52.3.">
@@ -109,7 +111,7 @@ flowchart LR
 
 | When this happens | Viewers get |
 |---|---|
-| The sender dies or freezes | Hold the latest picture by default. The demo explicitly selects a slate and silence |
+| The sender dies or freezes | The last picture freezes by default and available audio continues. The demo explicitly selects a slate and silence |
 | One destination goes down | Nothing changes on the others. That one reconnects by itself, starting on a keyframe |
 | A destination is too slow | It skips to the next keyframe instead of showing a broken picture |
 | The sender's clock drifts | The audio is resampled and the picture slips one frame at a time |

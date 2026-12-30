@@ -26,6 +26,20 @@ Three rules protect whoever is on air:
 - Secrets never reach logs, API answers, or the repository.
 - The production image carries no GPL or nonfree codec library. The project is GPL, but its media stack stays LGPL or permissive, and CI enforces it.
 
+## Map of the repository
+
+| Where | Start here |
+|---|---|
+| [crates/engine](crates/engine/src/) | Follow a signal from capture to delivery in the [engine map](docs/architecture.md#inside-the-engine) |
+| [crates/control](crates/control/src/) | HTTP routes, engine polling, commands and metrics |
+| [crates/core](crates/core/src/) | Program files, validation and shared command and status types |
+| [crates/service](crates/service/src/) | Authentication, logging, event history and shutdown |
+| [config/examples](config/examples/) and [docker](docker/) | Sample programs, images and Compose files |
+| [tests/media](tests/media/) | Generate test signals and measure channel identity and sync |
+| [tests/e2e](tests/e2e/) | Choose a scenario in [run.py](tests/e2e/run.py), see the processes in [rig.py](tests/e2e/rig.py) and the assertions in [checks.py](tests/e2e/checks.py) |
+| [bench](bench/README.md) | Qualify a host and compare encoders |
+| [docs](docs/README.md) | Operating guides, API, design decisions and results |
+
 ## License of contributions
 
 The project is licensed under `GPL-2.0-or-later`. By submitting a contribution you agree to license it under the same terms, and you confirm that you have the right to do so. You keep your copyright.
