@@ -1,3 +1,9 @@
+"""Unit tests for AAC priming delay calculation and PTS adjustment (aac_priming.py).
+
+Verifies the nanosecond rounding and drop-or-shift math used by sender.py before any
+GStreamer pipeline runs. At 48 kHz, the default 1,024-sample AAC-LC priming frame
+equals 21,333,333 ns (~21.33 ms).
+"""
 from __future__ import annotations
 
 import pytest

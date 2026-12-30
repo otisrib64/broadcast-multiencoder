@@ -3,6 +3,7 @@
 
 A busy encoder does this by accident; each new track rewrites the PMT and renumbers the others.
 Usage: growing_sender.py URI HEIGHT SECONDS
+PMT (Program Map Table) lists the elementary-stream PIDs belonging to an MPEG-TS program.
 """
 from __future__ import annotations
 
@@ -16,12 +17,16 @@ from gi.repository import Gst  # noqa: E402
 
 from rig import create_channel  # noqa: E402
 
+# MPEG-TS PID of the first audio track (video uses `FIRST_AUDIO_PID - 1` = 0x100).
 FIRST_AUDIO_PID = 0x101
+# Total stereo AAC tracks added over the life of the session.
 TRACKS = 4
+# Delay (s) between adding each consecutive audio track in reverse PID order.
 INTERVAL_S = 0.6
 
 
 def add_track(pipeline: Gst.Pipeline, track: int) -> None:
+    """Dynamically attaches stereo AAC `track` (0-based) to `mux` with its identifying prime tones."""
     tones = "".join(
         f"audiotestsrc is-live=true freq={create_channel(2 * track + side + 1)['contributions'][0]['freq_hz']} volume=0.1 "
         f"! audio/x-raw,rate=48000,channels=1,channel-mask=(bitmask)0x{side + 1} ! queue ! i.sink_{side} " for side in (0, 1))
@@ -34,6 +39,7 @@ def add_track(pipeline: Gst.Pipeline, track: int) -> None:
 
 
 def main() -> None:
+    """Streams live 59.94p H.264 over SRT; attaches track 3 before `PLAYING`, then tracks 2, 1, 0 every `INTERVAL_S` s."""
     uri, height, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
     Gst.init(None)
     pipeline = Gst.parse_launch(

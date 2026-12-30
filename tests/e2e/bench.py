@@ -26,12 +26,16 @@ from gi.repository import Gst, GstApp  # noqa: E402,F401
 
 from rig import PASSPHRASE, Rig  # noqa: E402
 
+# SRT (Secure Reliable Transport) jitter/retransmit latency windows in ms (default Rig uses 200 ms in, 120 ms out).
 SRT_INPUT_MS = 200
 SRT_OUTPUT_MS = 120
+# Number of stereo AAC audio tracks synthesized into the pre-recorded load-test feed.
 INPUT_TRACKS = 8
+# 8-bit grayscale luma (0..255) threshold sampled at byte `size // 2` (pixel (0, 9) of 32x18 GRAY8).
 FLASH_LUMA = 200
 # Longer than any plausible latency, so a received flash pairs with only one sent flash.
 FLASH_PERIOD_FRAMES = 180
+# Linux scheduler ticks per second used to convert /proc/<pid>/stat CPU counters to seconds.
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
 
@@ -64,6 +68,8 @@ class LatencyProbe:
         self.was_bright = False
 
     def _on_sent(self, _pad: Gst.Pad, _info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+        # `tap` sits downstream of `flash`, so the timestamp is captured when the brightened
+        # frame (armed on the previous call) leaves `tap`, right before resetting brightness to 0.0.
         if self.frames % FLASH_PERIOD_FRAMES == 31:
             self.sent.append(time.monotonic())
         self.frames += 1
@@ -81,6 +87,15 @@ class LatencyProbe:
         return Gst.FlowReturn.OK
 
     def latencies_ms(self) -> list[float]:
+        """Compute glass-to-glass latency (ms) by pairing each seen flash with the prior sent flash.
+
+        Proves: end-to-end video pipeline latency including source x264enc, both SRT windows
+        (320 ms combined), engine, and decoder.
+        Unit: milliseconds (ms); clock: `time.monotonic()` in one process.
+        Blind spots: checks only byte `size // 2` (pixel (0, 9), left edge of row 9 in a 32x18
+        GRAY8 frame, not center pixel (16, 9) at byte 304), ignores audio latency and A/V skew,
+        and assumes true latency is strictly less than FLASH_PERIOD_FRAMES (~3.0 s).
+        """
         pairs = ((max((s for s in self.sent if s < seen), default=None), seen) for seen in self.seen)
         return [(seen - sent) * 1000 for sent, seen in pairs if sent is not None]
 
@@ -102,17 +117,30 @@ def record_feed(path: Path, seconds: float) -> None:
 
 
 def replay_feed(path: Path, rig: Rig) -> subprocess.Popen[bytes]:
+    """Stream a pre-recorded MPEG-TS file in real time (`-re`) to `rig`'s SRT input via FFmpeg.
+
+    Returns the running Popen handle; caller must terminate and reap it.
+    """
     uri = f"srt://127.0.0.1:{rig.in_port}?mode=caller&passphrase={PASSPHRASE}&pkt_size=1316"
     return subprocess.Popen(["ffmpeg", "-v", "error", "-re", "-i", str(path), "-map", "0", "-c", "copy",
                              "-f", "mpegts", uri], stderr=subprocess.DEVNULL)
 
 
 def cpu_seconds(pid: int) -> float:
+    """Return cumulative user + kernel CPU time (s) for process `pid` from `/proc/<pid>/stat`.
+
+    Fields `[11]` and `[12]` after the process `comm` field are `utime` and `stime` ticks.
+    """
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
 
 
 def measure_latency(encoder: str, seconds: float) -> dict[str, float]:
+    """Run one engine with LatencyProbe for `seconds` (s) and return min/median/max latency (ms).
+
+    Drops the first flash sample as warmup. Includes SRT_INPUT_MS + SRT_OUTPUT_MS (320 ms).
+    Note: `main()` calls this with a hardcoded 20 s rather than `--seconds`.
+    """
     with Rig("bench_latency", 25000, encoder) as rig:
         rig.start_rtmp_server()
         probe = LatencyProbe(rig)
@@ -131,6 +159,14 @@ def measure_latency(encoder: str, seconds: float) -> dict[str, float]:
 
 
 def measure_load(encoder: str, engines: int, seconds: float) -> list[dict[str, float]]:
+    """Run `engines` concurrent engines for `seconds` (s) and collect per-engine resource metrics.
+
+    `cpu_cores`, `rss_growth_mb`, `fd_growth`, and `frames_dropped` are deltas over `seconds`;
+    `destination_failures` is the cumulative `failures_total` since engine start.
+    Blind spot: does not decode or validate SRT/RTMP media content, only engine counters.
+    Also reads `rig.processes["engine"].pid`, which is the launcher PID (not the inner engine
+    PID) when `BME_ENGINE` wraps a container command (unlike `rig.engine_process()`).
+    """
     rigs = [Rig(f"bench_load{n}", 25100 + n * 10, encoder) for n in range(engines)]
     feed = rigs[0].dir / "feed.ts"
     senders: list[subprocess.Popen[bytes]] = []

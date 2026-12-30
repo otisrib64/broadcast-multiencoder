@@ -14,11 +14,20 @@ import select
 import socket
 import time
 
+# Per-socket UDP receive buffer size (4 MiB) so bursts do not drop at the OS socket layer.
 BUFFER_BYTES = 4 * 1024 * 1024
+# Loopback interface address; the relay binds and forwards strictly locally.
 LOCALHOST = "127.0.0.1"
 
 
 def main() -> None:
+    """Runs the single-client bidirectional UDP impairment loop indefinitely.
+
+    Tracks only the most recent sender address on `listen_port`, so one relay
+    instance serves one SRT caller/listener pair at a time. Uses a fixed PRNG
+    seed (`1`) for repeatable loss and jitter patterns; jitter adds a uniform
+    non-negative delay in `[0, jitter]` ms (asymmetric, never subtracts delay).
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("listen_port", type=int)
     parser.add_argument("target_port", type=int)

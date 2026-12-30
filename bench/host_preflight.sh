@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Read-only Linux host prerequisites audit: see docs/hardware.md.
+# Checks Docker cgroup driver, NVIDIA GPU family, DeckLink connectors, host GStreamer
+# plugins, UDP socket buffer limits, and open-file limits. Exits 0 if `fail == 0`
+# (warnings do not fail the script). Does not verify Container Toolkit inside Docker,
+# Video Codec SDK version, DeckLink driver/duplex profile, or PCIe link width under load.
 set -euo pipefail
 
 warn=0
 fail=0
 
+# Helpers print status lines and increment `warn`/`fail` counters (functions and variables use separate namespaces).
 ok()   { printf "[OK]   %s\n" "$1"; }
 warn() { printf "[WARN] %s\n" "$1"; warn=$((warn + 1)); }
 fail() { printf "[FAIL] %s\n" "$1"; fail=$((fail + 1)); }
@@ -66,6 +71,7 @@ if command -v gst-inspect-1.0 >/dev/null 2>&1; then
   done
 fi
 
+# Recommended minimum kernel UDP buffer sizes (bytes; 100 MiB) for SRT packet bursts.
 if [[ -r /proc/sys/net/core/rmem_max && -r /proc/sys/net/core/wmem_max ]]; then
   rmem=$(cat /proc/sys/net/core/rmem_max)
   wmem=$(cat /proc/sys/net/core/wmem_max)
@@ -76,6 +82,7 @@ if [[ -r /proc/sys/net/core/rmem_max && -r /proc/sys/net/core/wmem_max ]]; then
   fi
 fi
 
+# Recommended minimum soft open-file limit for multi-instance 24/7 operation (sockets + pipes + media fds).
 nofile=$(ulimit -n)
 if [[ "$nofile" == "unlimited" ]] || (( nofile >= 65536 )); then
   ok "ulimit -n = ${nofile}"

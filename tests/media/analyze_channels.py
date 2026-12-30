@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""Analyze discrete audio channel identity, routing, and gain via FFT tones.
+
+Probes all audio tracks in a media file with ffprobe, verifies track and channel counts
+against an `expected.json` spec, decodes each track to float32 PCM, and measures every
+prime test tone from channels.py. Reports loss, swap, unwanted sum, or gain out of range.
+"""
 from __future__ import annotations
 
 import argparse
@@ -16,50 +22,65 @@ from numpy.typing import NDArray
 
 from channels import CHANNEL_FREQUENCIES_HZ
 
+# Subprocess timeouts (s) for ffprobe and ffmpeg.
 FFPROBE_TIMEOUT_SECONDS: Final[float] = 30.0
 FFMPEG_TIMEOUT_SECONDS: Final[float] = 120.0
+# Seconds skipped from the start of each track to avoid startup transients and priming.
 INITIAL_SKIP_SECONDS: Final[float] = 0.5
+# Maximum steady-state window length analyzed per track (s).
 ANALYSIS_DURATION_SECONDS: Final[float] = 4.0
+# Minimum steady-state audio required after INITIAL_SKIP_SECONDS (s).
 MIN_ANALYSIS_SECONDS: Final[float] = 0.25
+# Zero-padding factor applied to the Hann-windowed FFT to interpolate between bins
+# (reduces scalloping loss without increasing true frequency resolution).
 FFT_ZERO_PADDING: Final[int] = 4
+# Lower clamp (dBFS) for zero or negligible spectral amplitude.
 FLOOR_DBFS: Final[float] = -200.0
 
+# Classification labels assigned per channel; any issue marks the channel failed.
 Issue = Literal["swap", "unwanted sum", "loss", "gain out of range"]
 
 
 class InputError(Exception):
+    """Raised on invalid `expected.json` content or report write errors (and JSON shape checks)."""
     pass
 
 
 class MediaError(Exception):
+    """Raised on ffprobe/ffmpeg failure, invalid track metadata, or too-short audio."""
     pass
 
 
 @dataclass(frozen=True)
 class ExpectedContribution:
+    """One expected sine tone (`freq_hz` in Hz) and its target level (`gain_db` in dBFS)."""
     freq_hz: int
     gain_db: float
 
 
 @dataclass(frozen=True)
 class ExpectedChannel:
+    """Expected label and non-empty list of tone contributions for one channel position."""
     name: str
     contributions: tuple[ExpectedContribution, ...]
 
 
 @dataclass(frozen=True)
 class ExpectedTrack:
+    """Expected channels for a zero-based audio track index."""
     index: int
     channels: tuple[ExpectedChannel, ...]
 
 
 @dataclass(frozen=True)
 class Expected:
+    """Top-level parsed `expected.json` topology and tone specification."""
     tracks: tuple[ExpectedTrack, ...]
 
 
 @dataclass(frozen=True)
 class MediaTrack:
+    """Audio stream metadata returned by ffprobe (`audio_index` is 0-based among audio streams)."""
     audio_index: int
     stream_index: int
     codec: str
@@ -69,6 +90,7 @@ class MediaTrack:
 
 @dataclass(frozen=True)
 class TrackSamples:
+    """Decoded interleaved float32 PCM array shaped `(samples, channels)` for one track."""
     index: int
     codec: str
     sample_rate: int
@@ -77,12 +99,14 @@ class TrackSamples:
 
 @dataclass(frozen=True)
 class FrequencyLevel:
+    """Measured peak level (`level_dbfs` in dBFS) around one frequency bin (`freq_hz` in Hz)."""
     freq_hz: int
     level_dbfs: float
 
 
 @dataclass(frozen=True)
 class ChannelMeasurement:
+    """Raw spectral measurements and gain tolerance (dB) for one channel before classification."""
     track_index: int
     channel_index: int
     name: str
@@ -93,6 +117,7 @@ class ChannelMeasurement:
 
 @dataclass(frozen=True)
 class ChannelResult:
+    """Final pass/fail verdict and detected issues for one channel."""
     track_index: int
     channel_index: int
     name: str
@@ -101,10 +126,12 @@ class ChannelResult:
 
     @property
     def ok(self) -> bool:
+        """True when no routing, loss, summing, or gain issues were found."""
         return not self.issues
 
     @property
     def verdict(self) -> str:
+        """Human-readable status string (`"OK"` or comma-separated issues)."""
         return "OK" if self.ok else ", ".join(self.issues)
 
 
@@ -192,6 +219,7 @@ def parse_expected(value: object) -> Expected:
 
 
 def load_expected(path: Path) -> Expected:
+    """Read and validate an `expected.json` file; raises InputError on IO or schema errors."""
     try:
         content = path.read_text(encoding="utf-8")
         value: object = json.loads(content)
@@ -203,6 +231,7 @@ def load_expected(path: Path) -> Expected:
 
 
 def run_ffprobe(path: Path) -> object:
+    """Run ffprobe `-show_streams -of json` on `path` and return the decoded JSON object."""
     command = ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)]
     try:
         process = subprocess.run(
@@ -269,6 +298,10 @@ def validate_topology(
     media_tracks: Sequence[MediaTrack],
     expected: Expected,
 ) -> tuple[str, ...]:
+    """Compare probed audio track and channel counts against `expected`.
+
+    Returns human-readable failure descriptions, or an empty tuple when topology matches.
+    """
     issues: list[str] = []
     if len(media_tracks) != len(expected.tracks):
         issues.append(
@@ -287,6 +320,10 @@ def validate_topology(
 
 
 def decode_track(path: Path, track: MediaTrack) -> TrackSamples:
+    """Decode one audio stream to interleaved little-endian float32 PCM via FFmpeg.
+
+    Raises MediaError on missing binary, timeout, non-zero exit, or incomplete frames.
+    """
     command = [
         "ffmpeg",
         "-nostdin",
@@ -348,6 +385,10 @@ def select_steady_segment(
     values: NDArray[np.float32],
     sample_rate: int,
 ) -> NDArray[np.float32]:
+    """Slice up to ANALYSIS_DURATION_SECONDS after INITIAL_SKIP_SECONDS.
+
+    Raises MediaError if less than MIN_ANALYSIS_SECONDS remains.
+    """
     start = round(INITIAL_SKIP_SECONDS * sample_rate)
     count = round(ANALYSIS_DURATION_SECONDS * sample_rate)
     end = min(values.shape[0], start + count)
@@ -364,6 +405,12 @@ def measure_frequency_levels(
     sample_rate: int,
     frequencies_hz: Sequence[int],
 ) -> tuple[FrequencyLevel, ...]:
+    """Measure peak amplitude (dBFS) near each target frequency using a Hann-windowed FFT.
+
+    Searches ±`2 * sample_rate / signal.size` Hz around each tone (±0.5 Hz for a 4 s window)
+    to cover the Hann main lobe. Blind spot: pitch shifts larger than that radius (such as
+    clock-recovery catch-up up to 0.25%) can shift a valid tone outside the search band.
+    """
     window = np.hanning(signal.size)
     fft_size = signal.size * FFT_ZERO_PADDING
     spectrum = np.fft.rfft(signal * window, n=fft_size)
@@ -390,6 +437,7 @@ def measure_bin(
 
 
 def track_tolerance(codec: str, configured_tolerance: float | None) -> float:
+    """Return allowed gain error (dB): explicit override, else 1.0 dB (AAC) or 0.5 dB."""
     if configured_tolerance is not None:
         return configured_tolerance
     return 1.0 if codec.casefold() == "aac" else 0.5
@@ -438,6 +486,13 @@ def classify_measurement(
     present: Mapping[int, set[tuple[int, int]]],
     leakage_db: float,
 ) -> ChannelResult:
+    """Classify one channel as OK, loss, swap, unwanted sum, and/or gain out of range.
+
+    Blind spot: `was_swapped` becomes True whenever an expected tone missing here is detected
+    on another channel (including if another channel carries a copy of it). When `was_swapped`
+    is True, both `"loss"` (if any tone is detected here) and `"unwanted sum"` are suppressed,
+    even if an extra tone is also mixed into this channel.
+    """
     levels = level_map(measurement)
     expected = {item.freq_hz: item.gain_db for item in measurement.contributions}
     detected = {freq for freq, level in levels.items() if level >= leakage_db}
@@ -481,6 +536,16 @@ def analyze_samples(
     tolerance_db: float | None = None,
     leakage_db: float = -60.0,
 ) -> tuple[ChannelResult, ...]:
+    """Measure and classify every expected channel against all identification tones.
+
+    Proves: each output channel carries exactly its expected prime tone(s) within gain
+    tolerance and leaks no other test tone at or above `leakage_db` (dBFS).
+    Unit: Hz and dBFS; tolerance: 1.0 dB (AAC) or 0.5 dB (other codecs) unless overridden;
+    default leakage floor -60.0 dBFS.
+    Blind spots: inspects only one steady window (up to 4 s after 0.5 s skip), so transient
+    dropouts, late swaps, or silence outside that window are unseen; does not detect phase
+    inversion or non-test-tone noise outside the checked frequency bins.
+    """
     by_index = {track.index: track for track in tracks}
     frequencies = identification_frequencies(expected)
     measurements = tuple(
@@ -636,6 +701,7 @@ def run_analysis(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    """CLI entry point; returns 0 if all checks pass, 1 on check failure, 2 on error."""
     args = create_parser().parse_args()
     try:
         return run_analysis(args)

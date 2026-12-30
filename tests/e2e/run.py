@@ -2,6 +2,9 @@
 """End-to-end acceptance of bme-engine: real processes, real SRT/RTMP, real failures.
 
 Usage: run.py [--encoder x264|openh264|nvenc] [--jobs N] [scenario...]
+
+Spawns isolated `Rig` instances on dedicated port blocks, runs acceptance checks
+from `checks.py` and `transport.py`, and prints PASS/FAIL per scenario.
 """
 from __future__ import annotations
 
@@ -31,20 +34,25 @@ from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, R
 from stall_thread import stall, threads
 from transport import analyze_timeline
 
+# Starting TCP/UDP port for scenario 0; scenario `i` allocates `PORTS_PER_SCENARIO` ports.
 BASE_PORT: Final[int] = 21000
+# Stride of ports per scenario; `rig.py` assigns `+0..+5` (in, srt, api, rtmp, 2 relay ports) and leaves `+6..+9` unused.
 PORTS_PER_SCENARIO: Final[int] = 10
-# At most 30 ms of round trip: SRT needs a window of 4 round trips, and the output has 120 ms.
+# At most 30 ms of round trip: SRT needs a window of 4 round trips (`docs/outputs-srt-rtmp.md`), and the output has 120 ms.
 BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
+# Duration (s) the encoder thread is frozen in `stuck_encoder` (longer than `ENCODER_STALL_MS` + release limit).
 STUCK_S: Final[float] = 20
-# Longer than the engine follows the clock through, shorter than it waits before it hangs up.
+# Longer than the engine follows the clock through (`DISCONTINUITY_NS` = 1 s), shorter than `NO_BYTES_TIMEOUT_MS` (2 s).
 LONG_STALL_S: Final[float] = 1.5
-# 5 s to notice, 2 s to release what still answers.
+# Max exit time (s) for a stuck encoder: 5 s `ENCODER_STALL_MS`, 2 s `RELEASE_LIMIT_AFTER_FAILURE`, plus margin.
 MAX_STUCK_EXIT_S: Final[float] = 10
-# Past one GOP, so a keyframe-aligned cut never includes the switch itself.
+# Past one GOP (1.001 s), so a keyframe-aligned cut never includes the switch itself.
 SETTLE_S: Final[float] = 1.2
+# Max allowed arrival-minus-PTS spread (ms) when `output_buffer` is enabled.
 MAX_UNEVEN_PACE_MS: Final[float] = 40.0
+# Duration (s) of each injected disturbance in `steady_pace`.
 STALL_S: Final[float] = 0.15
-# Below this, the disturbance never happened and the scenario proves nothing.
+# Below this spread (ms), the disturbance never happened and the scenario proves nothing.
 MIN_DISTURBANCE_MS: Final[float] = 70.0
 # Without the buffer an undisturbed signal measures 54 to 59 ms, and one that waits for a sound track 250 to 300 ms.
 MAX_UNBUFFERED_PACE_MS: Final[float] = 100.0
@@ -107,6 +115,7 @@ def bad_network(rig: Rig, report: Report) -> None:
 
 
 def freeze_16ch(rig: Rig, report: Report) -> None:
+    """Tests 16-channel default freeze contingency (no slate, audio preserved) across sender kill and replacement."""
     rig.config.write_text(rig.config.read_text().replace("freeze: null, ", "").replace(", audio: silence", ""))
     capture = on_air(rig)
     rig.start_sender(60)
@@ -434,6 +443,7 @@ def output_buffer(rig: Rig, report: Report) -> None:
 
 
 def freeze_sender(rig: Rig) -> None:
+    """Disturbance helper for `steady_pace`: pauses the sender process for `STALL_S` s via SIGSTOP/SIGCONT."""
     rig.signal("sender", signal.SIGSTOP)
     time.sleep(STALL_S)
     rig.signal("sender", signal.SIGCONT)
@@ -445,6 +455,7 @@ def leave_alone(_rig: Rig) -> None:
 
 
 def hang_encoder(rig: Rig) -> None:
+    """Disturbance helper for `steady_pace`: freezes `encode0:src` thread(s) for `STALL_S` s via ptrace."""
     targets = threads(rig.engine_process(), "encode0:src")
     if not targets:
         raise CheckFailed("no encoder thread found for stall test")
@@ -473,7 +484,13 @@ def stuck_encoder(rig: Rig, report: Report) -> None:
 
 
 def pace_through(rig: Rig, disturb: Callable[[Rig], None]) -> float:
-    """Disturbs the signal five times; returns by how much the pace of the output changed, in ms."""
+    """Disturbs the signal five times; returns by how much the pace of the output changed, in ms.
+
+    What it proves: peak-to-peak spread of `(arrival_ms - pts_ms)` across the
+    disturbed window. Unit: ms. Blind spots: relies on `pace.py` (buffer-level
+    arrival times and PTS order, so scenarios run with `bframes=0`); raises
+    `ValueError` if no pictures arrive after `started_ms`.
+    """
     started_ms = time.monotonic() * 1000
     for _ in range(5):
         time.sleep(1)
@@ -756,6 +773,7 @@ def alarms_and_events(rig: Rig, report: Report) -> None:
     rig.wait_for(lambda: ("input_lost", None) in alarms(), 5, "alarm before the first picture")
     rig.start_sender(60)
     rig.wait_live()
+    # Registered with `keeps_state=False` (empty `BME_STATE_DIR`), so `MappingStorage::Disabled` keeps `state_not_saved` active (`crates/core/src/alarms.rs`).
     rig.wait_for(lambda: alarms() == {("state_not_saved", None)}, 8, "alarms end")
     rig.wait_for(lambda: "input_srt" in rig.status() and "srt" in rig.destination("srt"), 5, "SRT connections measured")
     link = rig.status()["input_srt"]
@@ -861,10 +879,12 @@ def full_range_input(rig: Rig, report: Report) -> None:
 
 # Scenario selection and command line
 
+# Pair of `(scenario_fn, rig_kwargs)` registered in `scenarios()`.
 Scenario = tuple[Callable[[Rig, Report], None], dict[str, object]]
 
 
 def scenarios(encoder: str) -> dict[str, Scenario]:
+    """Returns the registry of acceptance scenarios supported on `encoder` (`x264`, `openh264`, `nvenc`)."""
     # OpenH264 has no B-frames; only x264 encodes fields.
     bframes = 0 if encoder == "openh264" else 2
     available: dict[str, Scenario] = {
@@ -921,6 +941,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
 
 
 def run_scenario(index: int, name: str, scenario: Scenario, encoder: str) -> tuple[str, Report, float]:
+    """Executes one scenario on its own port block and catches runtime failures into its `Report`."""
     run, options = scenario
     report = Report()
     started = time.monotonic()
@@ -933,6 +954,7 @@ def run_scenario(index: int, name: str, scenario: Scenario, encoder: str) -> tup
 
 
 def main() -> int:
+    """CLI entry point: parses flags, pre-builds feeds, runs scenarios in parallel, returns exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="x264")
     parser.add_argument("--jobs", type=int, default=1, help="scenarios at once; each needs about 3 CPU cores")

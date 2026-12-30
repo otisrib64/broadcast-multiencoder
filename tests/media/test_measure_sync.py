@@ -1,3 +1,8 @@
+"""Unit tests for flash detection and A/V marker pairing (measure_sync.py).
+
+Covers the pure pairing and edge-handling logic offline without FFmpeg or media files.
+The 16.683 ms fixture matches one frame at 59.94 fps (`1001 / 60` ms).
+"""
 from __future__ import annotations
 
 import pytest

@@ -2,6 +2,8 @@
 """Sends a recorded transport stream over SRT, byte for byte, paced by its own PCR.
 
 Usage: replay.py URI FILE SECONDS
+Used by `rig.py` to feed cached MPEG-TS fixtures into `bme-engine` without live
+encoding CPU overhead. `alignment=7` packs 7 x 188-byte TS packets per UDP datagram.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from gi.repository import Gst  # noqa: E402
 
 
 def main() -> None:
+    """Streams `FILE` to `URI` via `tsparse ! srtsink sync=true` for up to `SECONDS` s."""
     uri, path, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
     Gst.init(None)
     pipeline = Gst.parse_launch(

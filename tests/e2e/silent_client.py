@@ -2,6 +2,8 @@
 """Connects to an SRT listener and never sends a byte, like an encoder left on standby.
 
 Usage: silent_client.py URI
+Used by `run.py`'s `waiting_peers` scenario to verify `bme-engine` drops silent
+callers after `FIRST_BYTES_TIMEOUT_MS` (5 s in `crates/engine/src/input/ingest.rs`).
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from gi.repository import Gst  # noqa: E402
 
 
 def main() -> None:
+    """Holds an idle SRT caller connection open for up to 60 s or until an error arrives."""
     Gst.init(None)
     pipeline = Gst.parse_launch("appsrc is-live=true ! srtsink name=srt wait-for-connection=false")
     pipeline.get_by_name("srt").set_property("uri", sys.argv[1])

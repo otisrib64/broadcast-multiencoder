@@ -26,19 +26,29 @@ from bench import cpu_seconds, record_feed, replay_feed
 from rig import CheckFailed, Rig
 from transport import analyze_timeline
 
+# Starting TCP/UDP port allocated in blocks of 10 per concurrent program engine (same base as soak.py).
 BASE_PORT: Final[int] = 26000
+# Maximum number of destinations per program; pre-populates BME_CAP_0..7 env vars.
 MAX_EXTRA: Final[int] = 8
-# Until the last engine is live and settled.
+# Until the last engine is live and settled (seconds added to pre-recorded feed duration).
 STARTUP_S: Final[float] = 45
+# Nominal frame period (ms) for 59.94 fps progressive video.
 FRAME_MS: Final[float] = 1001 / 60
+# ABR encoding ladder (resolution, CBR bitrate in kbps) sliced by `case.profiles`.
 LADDER: Final[tuple[tuple[str, int], ...]] = (("1920x1080", 6000), ("1280x720", 3000), ("854x480", 1200))
+# Default capacity sweep cases run when no positional CLI arguments are given.
 CASES: Final[tuple[str, ...]] = ("1x1x2", "4x1x2", "6x1x2", "7x1x2", "8x1x2", "8x1x2-h264-p4", "4x1x8", "8x1x4-h264-p4",
                                  "4x2x2", "4x3x3", "6x2x2-h264-p4", "8x1x2-h265", "8x1x2-av1")
+# nvidia-smi CSV query columns sampled once per second (sessions, %, %, %, MiB, W).
 GPU_FIELDS: Final[str] = "encoder.stats.sessionCount,utilization.encoder,utilization.decoder,utilization.gpu,memory.used,power.draw"
 
 
 @dataclass(frozen=True)
 class Case:
+    """Capacity test shape: concurrent `programs`, video `profiles` and `destinations` per program.
+
+    `codec` defaults to `"h264"`; `preset` is the NVENC speed/quality preset (defaults to `"p5"`).
+    """
     programs: int
     profiles: int
     destinations: int
@@ -47,6 +57,7 @@ class Case:
 
     @classmethod
     def parse(cls, text: str) -> "Case":
+        """Parse a case string like `8x1x2`, `8x1x2-h265`, or `8x1x2-h264-p4`."""
         shape, *options = text.split("-")
         programs, profiles, destinations = (int(part) for part in shape.split("x"))
         codec, preset = [*options, *("h264", "p5")[len(options):]]
@@ -54,6 +65,7 @@ class Case:
 
 
 def profile_yaml(name: str, case: Case, size: str, kbps: int) -> str:
+    """Format one NVENC CBR (constant bitrate) YAML video profile with 1 s VBV buffer and 2 s GOP."""
     return (f"\n  {name}: {{ codec: {case.codec}, encoder: nvenc, resolution: {size}, fps: 60000/1001, interlaced: preserve, "
             f"rate_control: cbr, bitrate_kbps: {kbps}, vbv_buffer_ms: 1000, gop_frames: 120, "
             f"preset: {case.preset}, tune: hq, bframes: 2 }}")
@@ -77,6 +89,7 @@ def write_config(rig: Rig, case: Case) -> None:
 
 
 def allow_extra_addresses() -> None:
+    """Pass BME_CAP_0..7 through to the container when `test_rig.ENGINE_COMMAND` runs Docker."""
     command = test_rig.ENGINE_COMMAND
     if command[0] == "docker":
         options = [part for n in range(MAX_EXTRA) for part in ("-e", f"BME_CAP_{n}")]
@@ -84,17 +97,26 @@ def allow_extra_addresses() -> None:
 
 
 def gpu_sample() -> list[float]:
+    """Query one snapshot of GPU metrics via nvidia-smi (assumes a single GPU line)."""
     line = subprocess.run(["nvidia-smi", f"--query-gpu={GPU_FIELDS}", "--format=csv,noheader,nounits"],
                           capture_output=True, text=True, check=True, timeout=10).stdout
     return [float(value) for value in line.split(",")]
 
 
 def machine_cpu() -> tuple[int, int]:
+    """Return `(total_jiffies, idle_plus_iowait_jiffies)` from the aggregate `/proc/stat` line."""
     fields = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:]]
     return sum(fields), fields[3] + fields[4]
 
 
 def measure(rigs: list[Rig], case: Case, feed: Path, seconds: float) -> dict[str, object]:
+    """Run all engines in `rigs` together for `seconds` (s) and return GPU, CPU, and health stats.
+
+    `dropped_by_program` and `frames_dropped` are deltas over `seconds`; `failures` is cumulative.
+    Blind spots: for AV1, no MPEG-TS capture is recorded so `longest_step_ms` is 0 and only
+    engine counters are checked. For H.264/H.265, only `v:0` of the single SRT capture per
+    program is timeline-checked; RTMP outputs and audio tracks are not decoded or inspected.
+    """
     captures = []
     for rig in rigs:
         rig.start_rtmp_server()
@@ -144,6 +166,14 @@ def measure(rigs: list[Rig], case: Case, feed: Path, seconds: float) -> dict[str
 
 
 def is_clean(case: Case, result: dict) -> bool:
+    """Return True if the capacity case sustained real time with zero drops or failures.
+
+    Proves: no dropped frames, no destination failures, all destinations streaming, no alarms
+    other than `input_sync`, and video DTS step <= FRAME_MS + 1 ms (where captured).
+    Unit: frames, count, and ms; tolerance: +1 ms on video DTS step.
+    Blind spots: `input_sync` alarms are ignored, and for AV1 no MPEG-TS capture is recorded
+    so `longest_step_ms` is always 0 and only engine counters are checked.
+    """
     # FFmpeg sends the feed in uneven steps, and the engine says so.
     alarms = set(result["alarms"]) - {"input_sync"}
     return (result["frames_dropped"] == result["failures"] == 0 and result["streaming"] == case.programs * case.destinations
@@ -151,6 +181,7 @@ def is_clean(case: Case, result: dict) -> bool:
 
 
 def run_case(name: str, seconds: float) -> dict[str, object]:
+    """Build (or reuse) the pre-recorded feed, run one capacity case, and clean up all processes."""
     case = Case.parse(name)
     rigs = [Rig(f"capacity{n}", BASE_PORT + 10 * n, "nvenc", record_rtmp=False, keeps_state=True) for n in range(case.programs)]
     feed = rigs[0].dir.parent / f"capacity-feed-{seconds:.0f}.ts"
