@@ -239,6 +239,7 @@ impl Engine {
             if let Some(error) = self.program.poll_error(SUPERVISOR_TICK) {
                 bail!("program pipeline: {error}");
             }
+            self.program.send_owed_keyframes();
             self.update_contingency();
             self.update_sync_alarm();
             self.update_sound_alarm();

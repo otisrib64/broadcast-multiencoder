@@ -5,7 +5,7 @@
 //! so output cadence depends only on the clock and never on the input.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -284,7 +284,7 @@ pub struct ProgramPipeline {
     clipped_samples: Arc<AtomicU64>,
     peaks: Arc<Mutex<Vec<f32>>>,
     /// Per video profile.
-    last_keyframe_request_ms: Vec<AtomicU64>,
+    keyframe_paces: Vec<KeyframePace>,
     clock: ProgramClock,
 }
 
@@ -292,16 +292,53 @@ const MIN_KEYFRAME_REQUEST_INTERVAL_MS: u64 = 500;
 
 const NEVER_REQUESTED: u64 = u64::MAX;
 
-/// Whether this encoder may be asked again. Destinations ask from their own threads.
-fn claim_keyframe(last_ms: &AtomicU64, now_ms: u64) -> bool {
-    let claim = |last| {
-        let is_due = last == NEVER_REQUESTED
-            || now_ms.saturating_sub(last) >= MIN_KEYFRAME_REQUEST_INTERVAL_MS;
-        is_due.then_some(now_ms)
-    };
-    last_ms
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, claim)
-        .is_ok()
+/// Limits how often one encoder is asked for a keyframe. Destinations ask from their own threads.
+struct KeyframePace {
+    last_ms: AtomicU64,
+    /// Somebody asked too soon. Without an answer they would stay dark until the next GOP, which
+    /// may be 20 s away.
+    is_owed: AtomicBool,
+}
+
+impl KeyframePace {
+    fn new() -> Self {
+        Self {
+            last_ms: AtomicU64::new(NEVER_REQUESTED),
+            is_owed: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the encoder may be asked now. Otherwise [`Self::is_due`] turns true later.
+    fn ask(&self, now_ms: u64) -> bool {
+        self.is_owed.store(true, Ordering::SeqCst);
+        self.is_due(now_ms)
+    }
+
+    fn is_due(&self, now_ms: u64) -> bool {
+        if !self.is_owed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let claim = |last| {
+            let is_allowed = last == NEVER_REQUESTED
+                || now_ms.saturating_sub(last) >= MIN_KEYFRAME_REQUEST_INTERVAL_MS;
+            is_allowed.then_some(now_ms)
+        };
+        let is_claimed = self
+            .last_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, claim)
+            .is_ok();
+        if is_claimed {
+            self.is_owed.store(false, Ordering::SeqCst);
+        }
+        is_claimed
+    }
+}
+
+fn force_keyframe(sink: &gst_app::AppSink) {
+    let event = gst_video::UpstreamForceKeyUnitEvent::builder()
+        .all_headers(true)
+        .build();
+    sink.send_event(event);
 }
 
 fn canvas_caps(cfg: &ProgramConfig, format: &str) -> gst::Caps {
@@ -495,10 +532,7 @@ impl ProgramPipeline {
             mixers,
             clipped_samples,
             peaks,
-            last_keyframe_request_ms: profiles
-                .iter()
-                .map(|_| AtomicU64::new(NEVER_REQUESTED))
-                .collect(),
+            keyframe_paces: profiles.iter().map(|_| KeyframePace::new()).collect(),
             clock,
         })
     }
@@ -532,15 +566,21 @@ impl ProgramPipeline {
     /// break CBR. One destination that keeps reconnecting must not cost the others quality either.
     pub fn request_keyframe(&self, profile: Option<usize>) {
         let now = self.clock.now_ms();
-        let encoders = self.video_sinks.iter().zip(&self.last_keyframe_request_ms);
-        for (index, (sink, last)) in encoders.enumerate() {
-            if profile.is_some_and(|wanted| wanted != index) || !claim_keyframe(last, now) {
-                continue;
+        let encoders = self.video_sinks.iter().zip(&self.keyframe_paces);
+        for (index, (sink, pace)) in encoders.enumerate() {
+            if profile.is_none_or(|wanted| wanted == index) && pace.ask(now) {
+                force_keyframe(sink);
             }
-            let event = gst_video::UpstreamForceKeyUnitEvent::builder()
-                .all_headers(true)
-                .build();
-            sink.send_event(event);
+        }
+    }
+
+    /// Answers the requests that came too soon after another.
+    pub fn send_owed_keyframes(&self) {
+        let now = self.clock.now_ms();
+        for (sink, pace) in self.video_sinks.iter().zip(&self.keyframe_paces) {
+            if pace.is_due(now) {
+                force_keyframe(sink);
+            }
         }
     }
 
@@ -942,7 +982,7 @@ mod tests {
 
     #[test]
     fn asks_each_encoder_for_a_keyframe_at_its_own_pace() {
-        let encoders = [AtomicU64::new(0), AtomicU64::new(0)];
+        let encoders = [KeyframePace::new(), KeyframePace::new()];
         let asks = [
             (0, 1_000, true),
             (0, 1_400, false),
@@ -950,8 +990,20 @@ mod tests {
             (0, 1_500, true),
         ];
         for (encoder, now_ms, is_granted) in asks {
-            assert_eq!(claim_keyframe(&encoders[encoder], now_ms), is_granted);
+            assert_eq!(encoders[encoder].ask(now_ms), is_granted);
         }
+    }
+
+    #[test]
+    fn answers_a_keyframe_request_that_came_too_soon() {
+        let pace = KeyframePace::new();
+        assert!(!pace.is_due(500), "nobody asked");
+        assert!(pace.ask(1_000));
+        assert!(!pace.is_due(2_000), "already answered");
+        assert!(pace.ask(2_000) && !pace.ask(2_100) && !pace.ask(2_200));
+        assert!(!pace.is_due(2_499));
+        assert!(pace.is_due(2_500));
+        assert!(!pace.is_due(3_500), "one answer is enough for both");
     }
 
     #[test]

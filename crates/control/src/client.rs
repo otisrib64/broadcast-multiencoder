@@ -18,7 +18,7 @@ use thiserror::Error;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 /// Few enough that the largest commands, which are events too, fit in one answer.
-pub(crate) const EVENT_PAGE: usize = 100;
+const EVENT_PAGE: usize = 100;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]

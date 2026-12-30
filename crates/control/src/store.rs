@@ -15,7 +15,6 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
-use crate::client::EVENT_PAGE;
 use crate::{
     DestinationSummary, EngineClient, EngineError, EngineLink, ProgramAlarm, ProgramSummary,
 };
@@ -288,7 +287,8 @@ impl ControlStore {
                 json!({ "program": id, "events": page.missed }),
             );
         }
-        let is_full = page.events.len() == EVENT_PAGE;
+        // Large events fill a page by size, long before they fill it by number.
+        let may_have_more = !page.events.is_empty();
         for event in page.events {
             history().record(Event {
                 program: Some(id.to_string()),
@@ -300,7 +300,7 @@ impl ControlStore {
             after: page.next_after,
             is_failing: false,
         };
-        is_full
+        may_have_more
     }
 
     fn is_online(&self, id: &str) -> bool {

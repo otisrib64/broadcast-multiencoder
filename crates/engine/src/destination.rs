@@ -31,6 +31,9 @@ use crate::timeline::{Gate, UnitKind};
 const LINK_INTERVAL: Duration = Duration::from_secs(1);
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Our own delay may hold back what a connection needs to begin, but not for this long. Longer than
+/// the longest delay and GOP together.
+const STARVED_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Connected but no byte accepted by the peer for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Streaming this long proves the destination healthy and resets the backoff.
@@ -547,6 +550,7 @@ impl Destination {
         let mut streaming_since: Option<Instant> = None;
         let mut last_bytes = 0;
         let mut last_progress = Instant::now();
+        let opened_at = Instant::now();
         let mut link_read_at = Instant::now();
         loop {
             match self.commands.try_recv() {
@@ -591,7 +595,9 @@ impl Destination {
                     self.inlet.set_state(DestinationState::Streaming);
                 }
                 None if self.spec.endpoint.is_srt_listener() => {}
-                None if last_progress.elapsed() > CONNECT_TIMEOUT => {
+                None if last_progress.elapsed() > CONNECT_TIMEOUT
+                    || opened_at.elapsed() > STARVED_CONNECT_TIMEOUT =>
+                {
                     return SessionEnd::Failed("connect timeout".into());
                 }
                 None => {}
