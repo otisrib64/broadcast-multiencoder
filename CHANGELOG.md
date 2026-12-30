@@ -4,6 +4,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30 (pre-release)
+
+What the operator stopped stays off air, alarms and events in the API, 16 channels with free mapping, H.265 and AV1 over Enhanced RTMP, and sound that stays with the picture when a sender hangs.
+
+**Not proven yet:** the long battery on the graphics card ran on a revision about 14 fixes older than this one. The release itself passed the unit tests and the end-to-end tests without a card. [What was tested, and what is still missing](docs/measurements.md#before-030)
+
 ### Migration and reliability
 - **The default SRT window is now 300 ms**, on the input (was 200) and on destinations whose address has no `latency` (was 125). It survives a worse network and adds the difference to the total latency. Write your own value to keep the old one.
 - Confirmed video loss now freezes the latest picture. Set freeze to null and audio to silence to retain the old slate policy. [Migration](docs/configuration.md)

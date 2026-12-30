@@ -6,6 +6,8 @@
 
 The production target is four or eight independent SDI programs. Each has 16 local channels and one video encode per used profile. The eight-program target distributes to 16, 24, 32 or more destinations. Include asymmetric loads such as 20 on one program and two on another. Establish configurable recommendations from measurement. [Resource model and failure boundaries](architecture.md#capacity-model)
 
+**Open for 0.3.0:** [the last tests on the card](measurements.md#before-030).
+
 ## Engineering priorities
 
 Priority describes operational importance. Qualification applies to a specific input, signal format, hardware, software build, receiver and duration.

@@ -170,6 +170,30 @@ The new engine alone, in the same night:
 
 Not measured: long clock drift of real equipment.
 
+## Before 0.3.0
+
+RTX 4070 Ti, 29 and 30 December 2026.
+
+| Test | Result |
+|---|---|
+| 295 runs of the failure scenarios: sender, network, destination, encoder, and process | All passed |
+| Five programs, sent and recorded by another container, with a failure every 5 min | 4 h 23 min without a problem, until the test was ended by hand |
+| Four and eight programs with 16 channels each, a different order in each, changed on air | 5 random orders of each, every recording passed channel by channel |
+| Senders with a clock 100 ppm fast and slow, 1 h 58 min | Sound −16.2 to +8.6 ms from the picture |
+
+Twenty cases of hangs, delays, and clock jumps, 24 or 25 runs of each per version:
+
+| | Code before the fixes | Code with the fixes |
+|---|---|---|
+| Cases where a run failed | 11, in every run | 0 |
+| Farthest that sound was from the picture | 103 ms | 12 ms |
+| Longest time to settle | 18 s | Settled at the first mark |
+| Longest silence | 9.8 s | 1.8 s |
+
+**This was not the code of the release.** The battery ran on the revision `test: measure how many programs one card carries`. About 14 fixes came after it, from another review: requests for keyframes, alarms, the state on disk, and the way the engine ends. The release passed the unit tests, and the end-to-end tests of CI with software encoders.
+
+Still to run on the card with the release: `hanging_encoder`, which needs a faster machine than the virtual machine where it failed, `stuck_encoder`, and two hours of everything at once. Run them before you put 0.3.0 on air.
+
 ## Memory after reconnections
 
 An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.

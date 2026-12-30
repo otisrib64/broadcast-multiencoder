@@ -165,7 +165,7 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 
 ## Rode o seu programa
 
-1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.2.0`, ou [compile a sua](#desenvolvimento).
+1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, ou [compile a sua](#desenvolvimento).
 2. O [exemplo do Compose](docker/compose.example.yml) roda quatro programas em uma GPU. Copie o [arquivo de exemplo](config/examples/program-4x-8ch-cbr.yaml) para `docker/programs/pgm1/config.yaml` até `docker/programs/pgm4/config.yaml`. Em cada cópia, ajuste o número em `pgm1` e no prefixo `PGM1_` das variáveis. [Guia de configuração](docs/configuration.md)
 3. Copie [`.env.example`](.env.example) para `.env` e preencha os endereços e as chaves nesse arquivo. Use uma senha diferente para a entrada SRT de cada programa.
 
