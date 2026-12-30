@@ -20,6 +20,7 @@ const TRICKLE_WINDOWS: u8 = 2;
 /// Counts start over, so that a long trickle does not hold back the real return.
 const RETURN_WINDOW_MS: u64 = 1_000;
 
+/// Track arrivals by mixer slot. Only mapped input tracks have slots.
 pub struct AbsentTracks {
     /// When each track last delivered, or when the wait for it began.
     last_ms: Vec<Option<u64>>,
@@ -45,6 +46,7 @@ pub struct Attendance {
 }
 
 impl AbsentTracks {
+    /// Allocate one slot per used track, in ascending input track order.
     pub fn new(tracks: usize) -> Self {
         Self {
             last_ms: vec![None; tracks],
@@ -56,6 +58,8 @@ impl AbsentTracks {
         }
     }
 
+    /// Record an arrival on a decoder thread at program time in milliseconds.
+    /// Pass a zero-based mixer slot. Returned fill indices use the same numbering.
     pub fn delivered(&mut self, track: usize, now_ms: u64) -> Attendance {
         let is_overdue =
             |last: &Option<u64>| last.is_none_or(|at| now_ms.saturating_sub(at) > ABSENT_AFTER_MS);

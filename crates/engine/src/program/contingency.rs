@@ -1,7 +1,6 @@
-//! Pure failover/recovery state machine with confirmation hysteresis.
-//!
-//! Decides *what* is on air (live, freeze or slate). Applying the decision to the
-//! compositor and audio mixer pads is the program pipeline's job.
+//! Choose between live video, a frozen input frame and a slate.
+//! The slate is a standby picture, or black if no image was supplied.
+//! The program pipeline applies the decision to the compositor and audio mixer.
 
 use bme_core::config::{ContingencyConfig, FreezeConfig, RecoveryMode};
 use bme_core::ContingencyMode;
@@ -10,12 +9,14 @@ use bme_core::ContingencyMode;
 const CONTINUITY_GAP_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Picture selection requested for the program mix.
 pub enum OnAir {
     Live,
     Freeze,
     Slate,
 }
 
+/// Keep automatic recovery progress separate from the operator override.
 pub struct Contingency {
     failover_confirm_ms: u64,
     recovery_confirm_ms: u64,
@@ -44,14 +45,17 @@ impl Contingency {
         }
     }
 
+    /// Current operator override or automatic control.
     pub fn mode(&self) -> ContingencyMode {
         self.mode
     }
 
+    /// Set the override without restarting automatic confirmation.
     pub fn set_mode(&mut self, mode: ContingencyMode) {
         self.mode = mode;
     }
 
+    /// Discard continuity evidence after a signal or format break.
     pub fn reset_recovery(&mut self) {
         self.last_return_ms = None;
         self.healthy_since_ms = None;
@@ -63,6 +67,7 @@ impl Contingency {
     }
 
     /// Count distinct input frames, never supervisor ticks or compositor repeats.
+    /// False holds the freeze while recovery is unconfirmed.
     pub fn accept_frame(&mut self, now_ms: u64) -> bool {
         let Some(freeze) = self.freeze else {
             return true;
@@ -89,7 +94,7 @@ impl Contingency {
         false
     }
 
-    /// Advances to `now_ms` given the arrival time of the last input frame.
+    /// Supervisor decision in program milliseconds. None means no accepted picture yet.
     pub fn tick(&mut self, now_ms: u64, last_frame_ms: Option<u64>) -> OnAir {
         let age = last_frame_ms.map(|at| now_ms.saturating_sub(at));
         let is_continuous = age.is_some_and(|age| age < self.continuity_gap_ms());
@@ -131,6 +136,7 @@ impl Contingency {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Identifies which mixer is reporting its next output position.
 pub enum Medium {
     Video,
     Audio,
@@ -149,6 +155,7 @@ pub struct AirSwitch {
 }
 
 impl AirSwitch {
+    /// Start both mixers on the same selection at program time zero.
     pub fn new(on_air: OnAir) -> Self {
         Self {
             before: on_air,

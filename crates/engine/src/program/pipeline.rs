@@ -1,8 +1,8 @@
-//! Always-on program pipeline: composes live input over the slate at an exact
-//! nominal cadence, encodes once per profile/track, and hands off access units.
+//! Compose live input over the standby image (slate) and encode each used video
+//! profile and stereo track. An access unit is one encoded picture or audio frame.
 //!
 //! It touches no network. `compositor` and `audiomixer` run with `force-live`,
-//! so output cadence depends only on the clock and never on the input.
+//! so both mixers can keep producing output during an input gap.
 
 mod branches;
 
@@ -29,7 +29,7 @@ use crate::program::encoder;
 use crate::program::mixer::TrackMixer;
 use crate::program::timeline::{FrameLock, Stamp};
 
-/// Decoded video waiting for its presentation time (covers a 1 s encoder VBV).
+/// Decoded video waiting for presentation, including a second of encoder buffering.
 const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
@@ -41,7 +41,9 @@ use branches::{
 /// Identifies one encoded elementary stream of the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamKey {
+    /// Zero-based index among used video profiles.
     Video(usize),
+    /// Zero-based index across all destination tracks.
     Audio(usize),
 }
 
@@ -49,17 +51,22 @@ pub enum StreamKey {
 #[derive(Clone)]
 pub struct AccessUnit {
     pub stream: StreamKey,
+    /// Negotiated media format needed when a destination joins midstream.
     pub caps: gst::Caps,
     pub buffer: gst::Buffer,
+    /// Presentation and decoding times in program nanoseconds before output delay.
     pub stamp: Stamp,
+    /// True when the encoded buffer has no dependency flag.
     pub is_keyframe: bool,
 }
 
+/// Called inline on encoder streaming threads. Waiting here holds up encoding.
 pub type UnitHandler = Arc<dyn Fn(AccessUnit) + Send + Sync>;
 
 /// One stereo AAC encode, addressed by destination and track index.
 pub struct TrackSpec {
     pub destination_id: String,
+    /// Zero-based position within this destination.
     pub track_index: usize,
     pub bitrate_kbps: u32,
 }
@@ -74,8 +81,10 @@ struct TrackChain {
 /// reaches every track at the same sample.
 type Mixers = Arc<Mutex<Vec<TrackMixer>>>;
 
+/// Continuous composition and encoding shared by all input sessions and destinations.
 pub struct ProgramPipeline {
     pipeline: gst::Pipeline,
+    /// Raw input queues and timing state shared with ingest.
     pub feed: Arc<ProgramFeed>,
     air_switch: Arc<Mutex<AirSwitch>>,
     video_sinks: Vec<gst_app::AppSink>,
@@ -89,6 +98,8 @@ pub struct ProgramPipeline {
 }
 
 impl ProgramPipeline {
+    /// Build the graph before playback. Loading a slate can wait up to five seconds
+    /// for a decoded frame. Setup errors abort startup.
     pub fn build(
         cfg: &ProgramConfig,
         profiles: &[&VideoProfile],
@@ -179,6 +190,7 @@ impl ProgramPipeline {
         })
     }
 
+    /// Request playback. Later streaming errors reach the supervisor through the message bus.
     pub fn play(&self) -> Result<()> {
         self.pipeline
             .set_state(gst::State::Playing)
@@ -186,6 +198,7 @@ impl ProgramPipeline {
         Ok(())
     }
 
+    /// Request teardown during shutdown. This can block on streaming threads.
     pub fn stop(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -200,12 +213,13 @@ impl ProgramPipeline {
         })
     }
 
+    /// Schedule a cut at a common program time for both mixers.
     pub fn set_on_air(&self, on_air: OnAir) {
         lock(&self.air_switch).request(on_air);
     }
 
-    /// Asks one encoder, or all of them, for an IDR. Rate limited: simultaneous reconnects must not
-    /// break CBR. One destination that keeps reconnecting must not cost the others quality either.
+    /// Request an independently decodable picture from one profile, or all for None.
+    /// Limit bursts of large pictures when several destinations reconnect together.
     pub fn request_keyframe(&self, profile: Option<usize>) {
         let now = self.clock.now_ms();
         let encoders = self.video_sinks.iter().zip(&self.keyframe_paces);
@@ -252,6 +266,8 @@ impl ProgramPipeline {
         }
     }
 
+    /// Last mixed bus block’s peak per channel in decibels relative to full scale,
+    /// with a floor of −120 dB for silence. Measured before destination gains.
     pub fn audio_peak_dbfs(&self) -> Vec<f32> {
         let peaks = lock(&self.peaks).clone();
         peaks
@@ -260,6 +276,7 @@ impl ProgramPipeline {
             .collect()
     }
 
+    /// Sum of buffer drops reported by the stereo encoder input queues.
     pub fn dropped_audio(&self) -> u64 {
         self.tracks
             .iter()
@@ -267,6 +284,7 @@ impl ProgramPipeline {
             .sum()
     }
 
+    /// Cumulative count of out-of-range and NaN samples across stereo mixes.
     pub fn clipped_samples(&self) -> u64 {
         self.clipped_samples.load(Ordering::Relaxed)
     }
@@ -317,11 +335,13 @@ pub struct ProgramFeed {
     late_frames: AtomicU64,
     late_audio_blocks: AtomicU64,
     video_input: Mutex<VideoInput>,
+    /// Timing corrections reported by ingest for status and alarms.
     pub sync: SyncMeter,
     absent_tracks: Mutex<AbsentTracks>,
 }
 
 impl ProgramFeed {
+    /// Required raw picture format, or None if the video source has no format set.
     pub fn video_caps(&self) -> Option<gst::Caps> {
         self.video.caps()
     }
@@ -330,8 +350,8 @@ impl ProgramFeed {
         running_time_ns + self.latency_ns < self.clock.now_ns()
     }
 
-    /// Queues a decoded frame for presentation at `running_time_ns`. Returns whether it has a place
-    /// on air. One from the far future has none: it would take that of all that come before it.
+    /// Claim a frame slot on the decoder thread. True counts as an arrival even if a
+    /// freeze holds the picture back. A far future frame would steal earlier slots.
     pub fn push_video(&self, frame: &gst::BufferRef, running_time_ns: i64) -> bool {
         if running_time_ns - self.clock.now_ns() > MAX_LEAD_NS {
             self.late_frames.fetch_add(1, Ordering::Relaxed);
@@ -357,18 +377,22 @@ impl ProgramFeed {
         true
     }
 
+    /// Invalidate recovery evidence after capture loses signal or changes to a wrong format.
     pub fn reset_recovery(&self) {
         lock(&self.video_input).contingency.reset_recovery();
     }
 
+    /// Read the operator override independently of the picture currently visible.
     pub fn contingency_mode(&self) -> bme_core::ContingencyMode {
         lock(&self.video_input).contingency.mode()
     }
 
+    /// Update the override used by the next contingency decision.
     pub fn set_contingency_mode(&self, mode: bme_core::ContingencyMode) {
         lock(&self.video_input).contingency.set_mode(mode);
     }
 
+    /// Run on the supervisor tick. Queue the selected picture once on entry to freeze.
     pub fn update_contingency(&self, previous: OnAir) -> OnAir {
         let mut input = lock(&self.video_input);
         let last = input.last_frame_ms;
@@ -413,11 +437,12 @@ impl ProgramFeed {
         true
     }
 
+    /// Count both late arrivals and blocks rejected for excessive lead.
     pub fn late_audio_blocks(&self) -> u64 {
         self.late_audio_blocks.load(Ordering::Relaxed)
     }
 
-    /// Frames that missed their slot, came from the far future, or overflowed the raw queue.
+    /// Sum of late or far future arrivals and raw queue drops. Late frames can still play.
     pub fn dropped_frames(&self) -> u64 {
         self.late_frames.load(Ordering::Relaxed) + self.video.property::<u64>("dropped")
     }
@@ -430,7 +455,7 @@ const NEVER_REQUESTED: u64 = u64::MAX;
 /// Limits how often one encoder is asked for a keyframe. Destinations ask from their own threads.
 struct KeyframePace {
     last_ms: AtomicU64,
-    /// Somebody asked too soon. Without an answer they would stay dark until the next GOP, which
+    /// A deferred request needs an answer. The next group of pictures (GOP)
     /// may be 20 s away.
     is_owed: AtomicBool,
 }
@@ -517,7 +542,8 @@ fn mix_bus_into_tracks(
     bus.set_callbacks(callbacks);
 }
 
-/// Checks that every element the configuration needs exists before going on air.
+/// Check the baseline plugin list, configured capture and all profile factories.
+/// Decoder selection also depends on the actual stream format at run time.
 pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
     let base = [
         "srtsrc",
@@ -595,6 +621,7 @@ fn f32_buffer(samples: &[f32]) -> gst::Buffer {
     gst::Buffer::from_mut_slice(bytes)
 }
 
+/// Copy little-endian audio samples. None means unreadable storage or a partial sample.
 pub fn read_f32(buffer: &gst::BufferRef) -> Option<Vec<f32>> {
     let map = buffer.map_readable().ok()?;
     let (samples, remainder) = map.as_slice().as_chunks::<4>();
@@ -611,6 +638,7 @@ pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Include the element name and any debug details. Endpoint errors still need redaction.
 pub fn describe_error(err: &gst::message::Error) -> String {
     let source = err
         .src()

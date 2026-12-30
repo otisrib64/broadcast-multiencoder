@@ -1,9 +1,10 @@
-//! One clock and one base time for every pipeline of the program, so running time
+//! One clock and base time for the input and program pipelines. Running time
 //! means the same instant in ingest, program, and any later ingest session.
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+/// Shared time origin that survives an input reconnect.
 #[derive(Clone)]
 pub struct ProgramClock {
     clock: gst::Clock,
@@ -11,12 +12,14 @@ pub struct ProgramClock {
 }
 
 impl ProgramClock {
+    /// Take the current system clock reading as program time zero.
     pub fn start() -> Self {
         let clock = gst::SystemClock::obtain();
         let base = clock.time();
         Self { clock, base }
     }
 
+    /// Set the clock and origin before playback so the pipeline keeps program time.
     pub fn attach(&self, pipeline: &gst::Pipeline) {
         pipeline.use_clock(Some(&self.clock));
         pipeline.set_start_time(gst::ClockTime::NONE);
@@ -28,12 +31,15 @@ impl ProgramClock {
         i64::try_from(self.clock.time().saturating_sub(self.base).nseconds()).unwrap_or(i64::MAX)
     }
 
+    /// Whole milliseconds since this clock started.
     pub fn now_ms(&self) -> u64 {
         self.clock.time().saturating_sub(self.base).mseconds()
     }
 }
 
-/// Signed running time of a sample timestamp (B-frame DTS may precede its segment).
+/// Convert through the sample’s time segment. Reordered pictures can have a
+/// decoding timestamp (DTS) before the segment starts. Return None without
+/// a usable segment or if the result does not fit signed nanoseconds.
 pub fn running_time_ns(sample: &gst::SampleRef, at: gst::ClockTime) -> Option<i64> {
     let segment = sample.segment()?.downcast_ref::<gst::ClockTime>()?;
     match segment.to_running_time_full(at)? {

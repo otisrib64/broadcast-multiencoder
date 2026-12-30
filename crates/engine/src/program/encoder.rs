@@ -1,4 +1,6 @@
-//! Video encoder construction per backend, always CBR-first with an explicit VBV.
+//! Turn each used profile into a video encoder after scaling and rate conversion.
+//! A group of pictures (GOP) starts with a picture that can be decoded independently.
+//! The video buffering verifier (VBV) models how much coded data a decoder can hold.
 
 use anyhow::{anyhow, bail, Context, Result};
 use bme_core::{RateControlMode, VideoCodec, VideoEncoder, VideoProfile};
@@ -27,6 +29,7 @@ fn candidates(encoder: VideoEncoder, codec: VideoCodec) -> &'static [&'static st
     }
 }
 
+/// None leaves the codec profile unconstrained.
 /// Left to choose, NVENC settles for constrained baseline or main, which look worse at the same rate.
 pub fn required_profile(profile: &VideoProfile) -> Option<&'static str> {
     match (profile.encoder, profile.codec) {
@@ -35,6 +38,7 @@ pub fn required_profile(profile: &VideoProfile) -> Option<&'static str> {
     }
 }
 
+/// Return the first registered factory for this pair, or an error listing the candidates.
 pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static str> {
     let names = candidates(encoder, codec);
     names
@@ -44,7 +48,7 @@ pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static
         .ok_or_else(|| anyhow!("no {encoder:?} {codec:?} encoder available (tried {names:?})"))
 }
 
-/// What this machine can encode with, as pairs of `encoder` and `codec`.
+/// List registered encoder and codec pairs without opening an encoding session.
 pub fn available() -> Vec<serde_json::Value> {
     let encoders = [
         VideoEncoder::Nvenc,
@@ -85,6 +89,8 @@ fn set_any(element: &gst::Element, names: &[&str], value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Create and configure one encoder before playback. Unsupported settings
+/// can fail here or during format negotiation when the pipeline starts.
 pub fn build(profile: &VideoProfile, interlaced: bool) -> Result<gst::Element> {
     let factory = find_factory(profile.encoder, profile.codec)?;
     let element = gst::ElementFactory::make(factory)

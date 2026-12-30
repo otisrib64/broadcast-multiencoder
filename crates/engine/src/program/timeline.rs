@@ -1,8 +1,6 @@
-//! Pure timestamp rules for encoded access units, in signed running-time nanoseconds.
-//!
-//! Every unit leaving the engine passes through a [`Retimer`], which owns two
-//! guarantees: DTS strictly increases per stream, and video resumes on a keyframe
-//! after any discontinuity.
+//! Place raw pictures on the program frame grid and retime encoded units for delivery.
+//! DTS tells the decoder when to decode a unit. PTS tells it when to present it.
+//! Both use signed nanoseconds. A keyframe lets a decoder start without earlier pictures.
 
 use bme_core::FrameRate;
 
@@ -11,12 +9,16 @@ pub const NS_PER_MS: i64 = 1_000_000;
 pub const TIMELINE_ORIGIN_NS: i64 = 1_000 * NS_PER_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Two times for one encoded picture or audio frame.
 pub struct Stamp {
+    /// When to present the picture or play the sound, in nanoseconds.
     pub pts: i64,
+    /// When to decode the unit, in nanoseconds. May precede presentation.
     pub dts: i64,
 }
 
 impl Stamp {
+    /// Move both times by the same signed number of nanoseconds to preserve their spacing.
     pub fn shifted(self, by: i64) -> Self {
         Self {
             pts: self.pts + by,
@@ -26,6 +28,7 @@ impl Stamp {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+/// Fan-out decision for one encoded unit after applying the stream delay.
 pub enum Retimed {
     Emit(Stamp),
     /// The timeline has not passed what was already sent.
@@ -34,6 +37,7 @@ pub enum Retimed {
     NeedsKeyframe,
 }
 
+/// Maintain strictly increasing decode times for a single encoded stream.
 pub struct Retimer {
     /// Fixed encoder correction (AAC priming is negative; video is zero).
     correction_ns: i64,
@@ -45,10 +49,12 @@ pub struct Retimer {
 }
 
 impl Retimer {
+    /// Start video waiting for a keyframe with the configured delay in milliseconds.
     pub fn video(delay_ms: u32) -> Self {
         Self::new(0, true, delay_ms)
     }
 
+    /// Subtract the AAC encoder’s startup padding in nanoseconds before adding delay.
     pub fn audio(priming_ns: i64, delay_ms: u32) -> Self {
         Self::new(-priming_ns, false, delay_ms)
     }
@@ -63,16 +69,18 @@ impl Retimer {
         }
     }
 
+    /// Apply a new delay to subsequent units without forgetting the last decode time.
     pub fn set_delay_ms(&mut self, delay_ms: u32) {
         self.delay_ns = i64::from(delay_ms) * NS_PER_MS;
     }
 
+    /// Decode time of the last emitted unit in nanoseconds, or None before the first.
     pub fn last_dts(&self) -> Option<i64> {
         self.last_dts
     }
 
     /// A longer delay leaves a forward gap. A shorter one drops units until the
-    /// new timeline passes the last DTS already sent, then resumes on a keyframe.
+    /// new timeline passes the last DTS already sent. Video then needs a keyframe.
     pub fn retime(&mut self, stamp: Stamp, is_keyframe: bool) -> Retimed {
         let out = stamp.shifted(TIMELINE_ORIGIN_NS + self.correction_ns + self.delay_ns);
         if self.last_dts.is_some_and(|last| out.dts <= last) {
@@ -94,8 +102,9 @@ const FRAME_LOCK_HYSTERESIS: f64 = 0.75;
 
 /// A frame on the program's grid.
 pub struct LockedFrame {
+    /// Midpoint of the selected slot in program nanoseconds.
     pub at_ns: i64,
-    /// Presentation minus timestamp: positive when this frame shows late.
+    /// Slot start minus input time. The timestamp sent to the compositor uses the midpoint.
     pub shift_ns: i64,
     /// One slot stayed empty, so the previous frame was shown twice.
     pub follows_repeat: bool,
@@ -111,6 +120,7 @@ pub struct FrameLock {
 }
 
 impl FrameLock {
+    /// Start an empty grid at the program rate in frames per second.
     pub fn new(rate: FrameRate) -> Self {
         Self { rate, last: None }
     }
@@ -148,13 +158,14 @@ impl FrameLock {
     }
 }
 
-/// Per-destination admission control: whole GOP tails are dropped, never mid-GOP units.
+/// Stop a congested destination until its queues drain and a keyframe arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
     AwaitingKeyframe,
     Open,
 }
 
+/// Only a keyframe can reopen a destination. Delta frames depend on other pictures.
 pub enum UnitKind {
     Keyframe,
     DeltaFrame,

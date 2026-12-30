@@ -1,4 +1,6 @@
-//! How far sound and picture are apart inside the program, and how loudly to say so.
+//! Estimate lip sync from the timing corrections applied to sound and picture.
+//! This measures alignment inside the program. It cannot detect a sender
+//! that already stamped the wrong sound to match a picture.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -40,32 +42,37 @@ impl Default for SyncMeter {
 }
 
 impl SyncMeter {
+    /// Clear the offset and jitter estimates while retaining cumulative counters.
     pub fn forget_shifts(&self) {
         self.video_shift_ns.store(UNKNOWN_SHIFT, Ordering::Relaxed);
         self.audio_shift_ns.store(UNKNOWN_SHIFT, Ordering::Relaxed);
         self.jitter_ns.store(0, Ordering::Relaxed);
     }
 
+    /// Record frame grid error in nanoseconds and whether one slot was skipped.
     pub fn video_shifted(&self, shift_ns: i64, repeated: bool) {
         self.video_shift_ns.store(shift_ns, Ordering::Relaxed);
         self.repeated_frames
             .fetch_add(u64::from(repeated), Ordering::Relaxed);
     }
 
+    /// Count a frame rejected by the frame lock.
     pub fn video_skipped(&self) {
         self.skipped_frames.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record the latest audio timing correction in nanoseconds across all tracks.
     pub fn audio_shifted(&self, shift_ns: i64) {
         self.audio_shift_ns.store(shift_ns, Ordering::Relaxed);
     }
 
+    /// Replace arrival jitter in nanoseconds and add only newly observed jumps.
     pub fn clock_observed(&self, jitter_ns: i64, new_jumps: u64) {
         self.jitter_ns.store(jitter_ns, Ordering::Relaxed);
         self.clock_jumps.fetch_add(new_jumps, Ordering::Relaxed);
     }
 
-    /// Positive when the sound is late.
+    /// Offset in nanoseconds, positive for late sound and zero until both shifts are known.
     fn offset_ns(&self) -> i64 {
         let audio = self.audio_shift_ns.load(Ordering::Relaxed);
         let video = self.video_shift_ns.load(Ordering::Relaxed);
@@ -75,6 +82,7 @@ impl SyncMeter {
         audio - video
     }
 
+    /// Report offset and jitter in milliseconds rounded to tenths, with lifetime counters.
     pub fn status(&self, level: SyncLevel) -> InputSyncStatus {
         InputSyncStatus {
             level,
@@ -91,14 +99,16 @@ fn tenths_of_ms(ns: i64) -> f64 {
     (ns as f64 / NS_PER_MS * 10.0).round() / 10.0
 }
 
+/// Raise severity immediately and require a sustained improvement before lowering it.
 pub struct SyncAlarm {
-    /// Frames only move whole, so up to one frame apart is normal operation.
+    /// The frame grid limits how finely the picture timing can be corrected.
     attention_ns: i64,
     level: SyncLevel,
     calmer_since_ms: Option<u64>,
 }
 
 impl SyncAlarm {
+    /// Use the larger of one program frame and 20 ms as the attention threshold.
     pub fn new(frame_ns: i64) -> Self {
         Self {
             attention_ns: ATTENTION_NS.max(frame_ns),
@@ -107,6 +117,7 @@ impl SyncAlarm {
         }
     }
 
+    /// Current reported severity, including any hold after a peak.
     pub fn level(&self) -> SyncLevel {
         self.level
     }

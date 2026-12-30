@@ -24,6 +24,7 @@ use crate::program::timeline::Stamp;
 
 const SLATE_DECODE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
+/// Describe the common picture size, pixel format and timing before per-profile scaling.
 pub(super) fn canvas_caps(cfg: &ProgramConfig, format: &str) -> gst::Caps {
     let resolution = cfg.input.video.format.resolution;
     let rate = cfg.program_frame_rate();
@@ -60,6 +61,7 @@ fn bus_caps(channels: u16) -> gst::Caps {
         .build()
 }
 
+/// Two interleaved channels with explicit left and right speaker positions.
 pub(super) fn stereo_caps() -> gst::Caps {
     gst::Caps::builder("audio/x-raw")
         .field("format", "F32LE")
@@ -70,6 +72,8 @@ pub(super) fn stereo_caps() -> gst::Caps {
         .build()
 }
 
+/// Queue raw buffers for a streaming thread. Drop the oldest on overflow.
+/// Latency is in nanoseconds and is advertised separately from the queue limit.
 pub(super) fn live_source(
     caps: &gst::Caps,
     latency_ns: i64,
@@ -133,6 +137,7 @@ pub(super) fn load_slate(path: &str, canvas: &gst::Caps) -> Result<gst::Buffer> 
         .with_context(|| format!("decode slate image '{path}'"))
 }
 
+/// Return the live layer’s control pad and the tee that copies output to each profile.
 pub(super) fn build_video_input(
     pipeline: &gst::Pipeline,
     canvas: &gst::Caps,
@@ -176,6 +181,7 @@ pub(super) fn build_video_input(
     Ok((pad, tee))
 }
 
+/// Link one profile to the tee through its own five-frame queue and return its encoded sink.
 pub(super) fn build_video_encoder(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
@@ -244,6 +250,8 @@ fn unit_sink(caps: &gst::Caps) -> gst_app::AppSink {
         .build()
 }
 
+/// Hand timed samples to fan-out on the streaming thread. Skip samples without a
+/// usable presentation time, format or buffer.
 pub(super) fn forward_units(sink: &gst_app::AppSink, stream: StreamKey, on_unit: UnitHandler) {
     let callbacks = gst_app::AppSinkCallbacks::builder()
         .new_sample(move |sink| {
@@ -316,6 +324,8 @@ pub(super) fn follow_switch(
     });
 }
 
+/// Build one raw source and mixer pad per mapped track. The sink delivers all
+/// program channels in blocks sized for AAC encoding.
 pub(super) fn build_audio_bus(
     pipeline: &gst::Pipeline,
     channels: u16,
@@ -325,7 +335,7 @@ pub(super) fn build_audio_bus(
     let caps = bus_caps(channels);
     let mixer = gst::ElementFactory::make("audiomixer")
         .property("force-live", true)
-        // One block per AAC frame, so each encoder call yields exactly one access unit.
+        // Match the number of samples in one AAC audio frame.
         .property(
             "output-buffer-duration-fraction",
             gst::Fraction::new(
@@ -356,6 +366,7 @@ pub(super) fn build_audio_bus(
     Ok((sources, pads, sink))
 }
 
+/// Connect one destination’s stereo source to an AAC encoder and the shared unit handler.
 pub(super) fn build_track_encoder(
     pipeline: &gst::Pipeline,
     index: usize,
