@@ -1,4 +1,6 @@
-//! Mirror of every engine's state, published as whole snapshots.
+//! Cache one snapshot per program and notify subscribers of changes.
+//! Each engine has its own poller and event cursor. Copied events join
+//! the control process's history under new local IDs.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,26 +21,36 @@ use crate::{
     DestinationSummary, EngineClient, EngineError, EngineLink, ProgramAlarm, ProgramSummary,
 };
 
+/// Initial `Unreachable` reason before the first poll; prevents a spurious cleared alarm.
 const NOT_POLLED_YET: &str = "not polled yet";
+/// Cadence between polls of each engine.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Together, everything that an engine keeps.
+/// Together with `EVENT_PAGE` (100), matches the 2,000-event ring buffer kept by an engine.
 const MAX_PAGES_PER_POLL: usize = 20;
 
+/// Error returned by `ControlStore` lookups and command forwarding.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ControlError {
+    /// No loaded program config has this ID (mapped to HTTP 404).
     #[error("program '{0}' not found")]
     ProgramNotFound(String),
+    /// The command targeted a destination absent from the program config (mapped to HTTP 404).
     #[error("destination '{destination}' not found in program '{program}'")]
     DestinationNotFound {
+        /// Program ID from the request path.
         program: String,
+        /// Missing destination ID from the request path or body.
         destination: String,
     },
+    /// The program exists in config, but no `--engine` URL was provided (mapped to HTTP 503).
     #[error("program '{0}' has no engine address configured")]
     EngineNotConfigured(String),
+    /// Error returned by the engine client (HTTP 422 on `Rejected`, HTTP 502 on `Unreachable`).
     #[error(transparent)]
     Engine(#[from] EngineError),
 }
 
+/// Complete program map keyed by program ID for deterministic ordering in API snapshots.
 pub type Snapshot = BTreeMap<String, ProgramSummary>;
 
 fn summary_from_config(cfg: &ProgramConfig, engine: EngineLink) -> ProgramSummary {
@@ -78,7 +90,7 @@ fn link_from(result: Result<EngineStatus, EngineError>) -> EngineLink {
 
 struct Engine {
     client: EngineClient,
-    /// Counts commands, so that a status asked for before one never replaces its result.
+    /// Changes at both ends of a command attempt so polls can detect overlap.
     commands: AtomicU64,
 }
 
@@ -90,14 +102,19 @@ struct EventCursor {
     is_failing: bool,
 }
 
+/// Shared handle to the control plane's cached program snapshots and engine clients.
 #[derive(Clone)]
 pub struct ControlStore {
     engines: Arc<BTreeMap<String, Engine>>,
-    /// A `watch` keeps only the latest snapshot: a slow subscriber skips ahead, never lags or dies.
+    /// Slow subscribers skip intermediate snapshots.
     programs: watch::Sender<Snapshot>,
 }
 
 impl ControlStore {
+    /// Builds a store from loaded program configs and wired engine clients.
+    ///
+    /// Fails if a program ID is duplicated, an engine ID is duplicated, or an engine client
+    /// does not match any loaded config. Programs without a client start as `NotConfigured`.
     pub fn new(configs: &[ProgramConfig], clients: Vec<EngineClient>) -> Result<Self, String> {
         let mut engines = BTreeMap::new();
         for client in clients {
@@ -151,7 +168,9 @@ impl ControlStore {
             .ok_or_else(|| ControlError::ProgramNotFound(id.to_string()))
     }
 
-    /// Forwards a command; success means the engine confirmed it.
+    /// Check targets against local config before forwarding. The log includes the
+    /// command verbatim, so keep secrets out of command fields. Only a successful
+    /// reply publishes a snapshot. Concurrent commands can finish out of order.
     pub async fn execute(
         &self,
         id: &str,
@@ -203,6 +222,7 @@ impl ControlStore {
         Ok(self.engine(id)?.client.info().await?)
     }
 
+    /// Includes synthesized `EngineUnreachable` alarms from offline engines.
     pub fn alarms(&self) -> Vec<ProgramAlarm> {
         let programs = self.programs.borrow();
         programs.values().flat_map(ProgramSummary::alarms).collect()
@@ -219,6 +239,7 @@ impl ControlStore {
             let Some(program) = programs.get_mut(id) else {
                 return false;
             };
+            // Preserve the first Unreachable timestamp (startup time if the first poll fails).
             if let (
                 EngineLink::Unreachable {
                     since_ms: first, ..
@@ -238,7 +259,7 @@ impl ControlStore {
         });
     }
 
-    /// Refreshes one program from its engine.
+    /// Discard the reply if a command started or finished between the two counter reads.
     pub async fn poll(&self, id: &str) {
         let Some(engine) = self.engines.get(id) else {
             return;
@@ -260,7 +281,6 @@ impl ControlStore {
         }
     }
 
-    /// Returns whether there may be more.
     async fn collect_page(&self, id: &str, cursor: &mut EventCursor) -> bool {
         let Some(engine) = self.engines.get(id) else {
             return false;
@@ -290,6 +310,7 @@ impl ControlStore {
         // Large events fill a page by size, long before they fill it by number.
         let may_have_more = !page.events.is_empty();
         for event in page.events {
+            // Keep the engine's timestamp even when collecting a backlog.
             history().record(Event {
                 program: Some(id.to_string()),
                 ..(*event).clone()
@@ -309,12 +330,13 @@ impl ControlStore {
         matches!(engine, Some(EngineLink::Online { .. }))
     }
 
-    /// Polls every engine independently, so one hung engine never delays the others.
+    /// Start one detached task per engine on the current runtime.
     pub fn spawn_pollers(&self) {
         for id in self.engines.keys() {
             let (store, id) = (self.clone(), id.clone());
             tokio::spawn(async move {
                 let mut ticks = tokio::time::interval(POLL_INTERVAL);
+                // Avoid a burst of catch-up polls after a slow or timed-out engine request.
                 ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 let mut cursor = EventCursor::default();
                 loop {
@@ -346,6 +368,8 @@ fn target_destinations(command: &EngineCommand) -> Vec<&str> {
 }
 
 /// An engine that does not answer cannot raise its own alarm.
+///
+/// Relies on `program.alarms().pop()` returning the lone `EngineUnreachable` alarm when offline.
 fn log_engine_alarm(program: &ProgramSummary, link: EngineLink) {
     let before = match &program.engine {
         EngineLink::Unreachable { error, .. } if error == NOT_POLLED_YET => None,

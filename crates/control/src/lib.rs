@@ -1,14 +1,14 @@
-//! Control plane for Bitfocus Companion, Web UI, and Prometheus.
-//!
-//! Holds no program state of its own: it mirrors what each `bme-engine` reports and
-//! forwards commands to it. A command is acknowledged only after the engine applied it.
-//!
-//! Security invariant: DTOs expose destination IDs, protocols, bitrates, and
-//! redacted lifecycle states only — never stream keys, passphrases, or raw credentials.
+//! Control API for Bitfocus Companion (control-surface software), web clients and Prometheus.
+//! Each program combines local configuration with a cached engine snapshot.
+//! Commands go to the engine. Acceptance can precede delivery and persistence.
 
+/// Live status and command router for HTTP, WebSocket, SSE, and Prometheus.
 pub mod api;
+/// HTTP client used to poll and command a single `bme-engine` process.
 pub mod client;
+/// Prometheus text exposition renderer for program and destination telemetry.
 pub mod metrics;
+/// In-memory snapshot mirror, engine poller tasks, and event collector.
 pub mod store;
 
 use bme_core::{Alarm, AlarmCode, ContingencyMode, EngineStatus, Severity};
@@ -23,38 +23,49 @@ pub use store::{ControlError, ControlStore};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DestinationSummary {
     pub id: String,
+    /// SRT uses UDP with retransmission. RTMP and enhanced RTMP use TCP.
     pub protocol: String,
+    /// Configured elementary video bitrate in kbit/s, excluding audio and container overhead.
     pub video_bitrate_kbps: u32,
+    /// Configured MPEG Transport Stream (MPEG-TS) Constant Bitrate (CBR) muxrate in kbit/s.
+    ///
+    /// Includes padding but excludes network overhead. `None` when unset (for example, RTMP outputs).
     pub transport_bitrate_kbps: Option<u32>,
 }
 
-/// What the control plane currently knows about a program's engine.
-///
-/// Live status exists only while the engine answers, so stale data can never be shown as live.
+/// The last link state published by a poll or successful command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "link", rename_all = "snake_case")]
 pub enum EngineLink {
+    /// Program config is loaded, but no `--engine` URL was wired for it.
     NotConfigured,
+    /// Waiting for the first poll, or a poll failed.
     Unreachable {
+        /// `"not polled yet"` before the first poll; otherwise the failure reason after best-effort redaction.
         error: String,
-        /// Unix time of the first attempt that failed.
+        /// Unix milliseconds at store creation or the transition from online to unreachable.
+        ///
+        /// Defaults to `0` when omitted during deserialization.
         #[serde(default)]
         since_ms: u64,
     },
-    Online {
-        status: Box<EngineStatus>,
-    },
+    /// A command failure alone does not invalidate this snapshot.
+    Online { status: Box<EngineStatus> },
 }
 
+/// Combined static config summary and live engine link for one program.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProgramSummary {
+    /// Program identifier unique across the control plane.
     pub id: String,
     pub name: String,
+    /// Highest named or mapped mono channel, with a minimum of two (`2..=64`).
     pub channel_count: u16,
     pub destinations: Vec<DestinationSummary>,
     pub engine: EngineLink,
 }
 
+/// One active alarm tagged with the program it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramAlarm {
     pub program: String,
@@ -63,7 +74,10 @@ pub struct ProgramAlarm {
 }
 
 impl ProgramSummary {
-    /// While the engine does not answer, that is the only thing known about the program.
+    /// Active alarms for this program.
+    ///
+    /// While the engine does not answer, `EngineUnreachable` is the only known alarm.
+    /// Returns an empty list when no engine address is configured.
     pub fn alarms(&self) -> Vec<ProgramAlarm> {
         let alarms = match &self.engine {
             EngineLink::NotConfigured => vec![],
@@ -85,6 +99,9 @@ impl ProgramSummary {
     }
 }
 
+/// Request body to select automatic failover or force the live feed or fallback slate.
+///
+/// A slate is a still image (or black frame) aired in place of missing live video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyCommand {

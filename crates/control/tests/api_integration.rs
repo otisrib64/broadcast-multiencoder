@@ -1,4 +1,11 @@
-//! Exercises the control API against a fake engine speaking the real wire contract over TCP.
+//! Integration tests for `bme-control` against a fake engine over loopback TCP.
+//!
+//! Covers bearer-token auth, live status mirroring without secret leakage, command forwarding
+//! and confirmation, audio mapping read/replace/reset, unreachable and miswired engine
+//! handling, Prometheus metric family grouping, OpenAPI route parity, alarms and reachability
+//! event transitions, config/info passthrough, and event history/SSE resumption.
+//!
+//! Tests share the process-wide `bme-service` event history ring buffer.
 
 use std::sync::{Arc, Mutex};
 

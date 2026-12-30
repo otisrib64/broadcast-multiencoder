@@ -5,6 +5,10 @@ info:
   description: |
     State, alarms, events, configuration, and commands of every program. Guide: docs/api.md.
 
+    The control plane holds no program state of its own: it mirrors what each `bme-engine`
+    reports and forwards commands to it. Live status is exposed only while an engine answers.
+    Responses never include stream keys, passphrases, or raw credentials.
+
     Within v1, fields, event types, and alarm codes may be added and are never renamed or removed.
     Ignore the ones you do not know.
 servers:
@@ -29,6 +33,7 @@ paths:
     get:
       tags: [state]
       summary: Prometheus metrics
+      description: "Served with `Content-Type: text/plain; version=0.0.4; charset=utf-8`."
       responses:
         "200":
           description: Text exposition format 0.0.4
@@ -81,6 +86,9 @@ paths:
     get:
       tags: [events]
       summary: WebSocket with the complete state, at the connection and after each change
+      description: |
+        Sends an initial snapshot on connect and coalesces subsequent changes over 500 ms before
+        pushing the full updated snapshot.
       responses:
         "101": { description: "Messages are {event: snapshot, programs: [Program]}" }
         "429": { description: 64 readers are already connected }
@@ -104,7 +112,10 @@ paths:
     get:
       tags: [events]
       summary: The same events as they happen, as server-sent events
-      description: The id of each message is `run_id.id`. Send it back in `Last-Event-ID` to continue.
+      description: |
+        The id of each message is `run_id.id`. Send it back in `Last-Event-ID` to continue; a valid
+        `Last-Event-ID` header takes precedence over the `after` and `run_id` query parameters.
+        If a client stalls past the send timeout, the server closes the stream with EOF.
       parameters:
         - $ref: "#/components/parameters/After"
         - $ref: "#/components/parameters/RunIdQuery"
@@ -114,8 +125,9 @@ paths:
       responses:
         "200":
           description: |
-            Never ends. The data of each message is an Event. A message of type `missed`, with
-            `{events: N}`, comes first when N events after the one you had are no longer kept.
+            Never ends until disconnect or slow-reader EOF. The data of each message is an Event.
+            A message of type `missed`, with `{events: N}`, comes first when N events after the
+            one you had are no longer kept.
           content: { text/event-stream: { schema: { $ref: "#/components/schemas/Event" } } }
         "429": { description: 64 readers are already connected }
   /api/v1/programs/{id}:
@@ -142,6 +154,7 @@ paths:
     get:
       tags: [state]
       summary: Version of the engine and the encoders of its machine
+      description: "`nvenc` uses the GPU; `openh264` and `x264` run on the CPU."
       responses:
         "200":
           description: Engine
@@ -186,6 +199,7 @@ paths:
     post:
       tags: [commands]
       summary: Command one destination. `reconnect` does nothing to a stopped one
+      description: Calling `reconnect` on a stopped destination is a no-op and returns HTTP 200.
       responses:
         "200": { $ref: "#/components/responses/Program" }
         default: { $ref: "#/components/responses/Error" }
@@ -210,6 +224,10 @@ paths:
     patch:
       tags: [commands]
       summary: Delay picture and sound
+      description: |
+        Applies independent delays to encoded access units (one coded video frame or one coded
+        audio block), up to 10,000 ms per stream. Both fields are replaced: omitting `video_ms`
+        or `audio_ms` resets it to 0.
       requestBody:
         required: true
         content:
@@ -227,6 +245,10 @@ paths:
     patch:
       tags: [commands]
       summary: Turn the output buffer on or off
+      description: |
+        Controls the post-encode buffer that holds encoded units until a fixed schedule time to
+        smooth out uneven encoder delivery before packets hit the network. `ms` defaults to 50 and
+        is validated (`20..=2000`) even when `enabled` is `false`.
       requestBody:
         required: true
         content:
@@ -245,6 +267,12 @@ paths:
     patch:
       tags: [commands]
       summary: Change one gain
+      description: |
+        Adjusts or mutes one discrete mono program channel feeding a left (`1`) or right (`2`)
+        output side of a stereo destination track. `track` is 0-based; `input_channel` (must be
+        `<= channel_count`) and `output_channel` are 1-based. `muted: true` removes the channel.
+        `gain_db` has no lower bound (must be finite `<= 24` and is validated even when muted).
+        `ramp_ms` fades the change linearly to avoid audible clicks.
       requestBody:
         required: true
         content:
@@ -270,7 +298,10 @@ paths:
       summary: The audio mapping on air
       responses:
         "200":
-          description: Edit `destinations` and send only that back
+          description: |
+            Live mapping on air. `PUT` expects only `{ "destinations": [...] }` (optional
+            `ramp_ms`; omit `storage`), with each destination's fixed `tracks` length. Empty
+            `L`/`R` arrays mean silence; duplicate destination IDs or channels on one side fail.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AudioMapping" }
@@ -320,8 +351,11 @@ components:
       content: { application/json: { schema: { $ref: "#/components/schemas/Program" } } }
     Error:
       description: |
-        404 unknown program or destination, 422 refused by the engine, 502 the engine does not
-        answer, 503 the program has no engine
+        400 malformed request, 401 missing/invalid bearer token, 403 non-loopback client without
+        token, 404 unknown program or destination, 405 method not allowed, 413 body too large,
+        415 wrong content type, 422 refused by the engine, 429 reader cap reached, 502 the engine
+        does not answer (including engine 503 ShuttingDown mapped to 502), 503 the program has no
+        engine
       content:
         application/json:
           schema: { type: object, properties: { error: { type: string } } }
@@ -330,23 +364,38 @@ components:
     UnixMs: { type: integer, description: Unix time in milliseconds }
     Storage:
       enum: [disabled, saving, saved, failed]
-      description: Whether a restart would keep it. `failed` and `disabled` mean no
+      description: |
+        Whether a restart would keep this state. `saving` means a disk write is in flight;
+        `disabled` means `BME_STATE_DIR` is unset or empty; `failed` and `disabled` mean a restart
+        loses it.
     Program:
       type: object
       required: [id, name, channel_count, destinations, engine]
       properties:
         id: { type: string }
         name: { type: string }
-        channel_count: { type: integer }
+        channel_count:
+          type: integer
+          description: Declared discrete mono audio channels (`2..=64`).
         destinations:
           type: array
           items:
             type: object
             properties:
               id: { type: string }
-              protocol: { enum: [srt, rtmp, ertmp] }
-              video_bitrate_kbps: { type: integer }
-              transport_bitrate_kbps: { type: [integer, "null"] }
+              protocol:
+                enum: [srt, rtmp, ertmp]
+                description: |
+                  SRT uses UDP with packet retransmission; RTMP/eRTMP push over TCP (eRTMP adds
+                  H.265 and AV1 support).
+              video_bitrate_kbps:
+                type: integer
+                description: Configured elementary video bitrate in kbit/s, before audio and mux overhead.
+              transport_bitrate_kbps:
+                type: [integer, "null"]
+                description: |
+                  Configured MPEG Transport Stream (MPEG-TS) Constant Bitrate (CBR) muxrate in
+                  kbit/s (fixed total wire rate including padding packets), or `null` when unset.
         engine:
           oneOf:
             - type: object
@@ -380,20 +429,179 @@ components:
         - recovery
         - alarms
       properties:
-        program_id: { type: string }
-        uptime_ms: { type: integer }
-        delays: { type: object }
-        output_buffer: { type: object }
-        contingency_mode: { enum: [auto, force_slate, force_live] }
+        program_id: { type: string, description: Identifier of the program run by this engine. }
+        uptime_ms: { type: integer, description: Milliseconds since the engine process started. }
+        delays:
+          type: object
+          description: Applied independent delays on encoded audio and video access units (ms).
+          required: [video_ms, audio_ms]
+          properties:
+            video_ms:
+              type: integer
+              minimum: 0
+              maximum: 10000
+              description: Video delay applied after encoding, in milliseconds.
+            audio_ms:
+              type: integer
+              minimum: 0
+              maximum: 10000
+              description: Audio delay applied after encoding, in milliseconds.
+        output_buffer:
+          type: object
+          description: |
+            Status of the post-encode pacing buffer and encoder delivery unevenness (swing).
+            Swing is measured continuously even while the buffer is disabled.
+          required:
+            - enabled
+            - ms
+            - holding_ms
+            - lowest_margin_ms
+            - late_units_total
+            - swing_ms
+            - highest_swing_ms
+          properties:
+            enabled:
+              type: boolean
+              description: Whether the output pacing buffer is currently enabled.
+            ms:
+              type: integer
+              minimum: 20
+              maximum: 2000
+              description: Configured output buffer target length, in milliseconds (default 50).
+            holding_ms:
+              type: number
+              description: |
+                Smoothed wait time (EMA, 1/60) for video profile 0 in the output buffer, excluding
+                configured delay; 0 when disabled.
+            lowest_margin_ms:
+              type: [number, "null"]
+              description: |
+                Shortest wait margin since the buffer or delays were set (while enabled, after the
+                5 s warm-up), in ms; negative means an access unit left late. `null` until measured.
+            late_units_total:
+              type: integer
+              description: Access units that left late because the output buffer was too short.
+            swing_ms:
+              type: number
+              description: |
+                Widest per-stream arrival margin spread over the last 30–60 s (after the 5 s
+                warm-up) before the buffer, in milliseconds.
+            highest_swing_ms:
+              type: number
+              description: |
+                Highest `swing_ms` observed since engine start or since buffer or delays changed.
+        contingency_mode:
+          enum: [auto, force_slate, force_live]
+          description: |
+            Whether input loss switches automatically to fallback slate/freeze, or the operator
+            forces the slate or live feed.
         ingest_health:
           type: object
           properties:
-            status: { enum: [locked, degraded, lost] }
-            reason: { type: string }
-            since_ms: { type: integer, description: How long ago the last picture arrived }
-        liveness: { type: object }
-        input_sync: { type: object }
-        input_srt: { $ref: "#/components/schemas/SrtLink" }
+            status:
+              enum: [locked, degraded, lost]
+              description: |
+                `lost` when >= 500 ms pass without video or none arrived yet; `degraded` on
+                DeckLink format error (takes precedence over `lost`), missing audio > 1 s (coded
+                silence counts), scan-type mismatch, or unsupported PID; `locked` otherwise.
+            reason: { type: string, description: Present when `status` is `degraded`. }
+            since_ms:
+              type: integer
+              description: |
+                Present when `status` is `lost`. Elapsed ms since the last decoded picture arrived
+                (or engine uptime if no frame ever arrived).
+        liveness:
+          type: object
+          description: Media-progress counters and process resource usage.
+          required:
+            - input_last_frame_age_ms
+            - encoded_last_packet_age_ms
+            - contingency_slate_active
+            - contingency_freeze_active
+            - ingest_sessions_total
+            - ingest_frames_dropped_total
+            - ingest_audio_late_total
+            - audio_encoder_drops_total
+            - audio_clipped_samples_total
+            - process_open_fds
+            - process_rss_bytes
+          properties:
+            input_last_frame_age_ms:
+              type: [integer, "null"]
+              description: Milliseconds since the last ingest frame arrived, or `null` before any.
+            encoded_last_packet_age_ms:
+              type: [integer, "null"]
+              description: |
+                Milliseconds since the slowest video encoder produced a packet, or `null` until
+                every video encoder has produced at least one packet.
+            contingency_slate_active:
+              type: boolean
+              description: True while the fallback slate still image is on air.
+            contingency_freeze_active:
+              type: boolean
+              description: True while holding the last live frame after input loss.
+            ingest_sessions_total:
+              type: integer
+              description: Total ingest sessions opened since the engine started.
+            ingest_frames_dropped_total:
+              type: integer
+              description: |
+                Ingest video frames discarded as late, too far ahead, or overflowing the raw queue.
+            ingest_audio_late_total:
+              type: integer
+              description: |
+                Input audio blocks that arrived late or too far ahead of the program clock.
+            audio_encoder_drops_total:
+              type: integer
+              description: Audio blocks dropped before Advanced Audio Coding (AAC) encoding.
+            audio_clipped_samples_total:
+              type: integer
+              description: |
+                Audio samples clamped to `[-1, 1]` or replaced from `NaN` during destination mixing.
+            process_open_fds:
+              type: integer
+              description: Open file descriptors held by the engine process (0 without procfs).
+            process_rss_bytes:
+              type: integer
+              description: Resident memory (RSS) in bytes held by the engine process (0 without procfs).
+        input_sync:
+          type: object
+          description: |
+            How steadily the input keeps time inside the engine. Cannot detect timing errors that
+            were already baked into the incoming signal.
+          required:
+            - level
+            - av_offset_ms
+            - jitter_ms
+            - clock_jumps_total
+            - frames_skipped_total
+            - frames_repeated_total
+          properties:
+            level:
+              enum: [steady, attention, alert]
+              description: Overall input timing health level.
+            av_offset_ms:
+              type: number
+              description: |
+                Sound-vs-picture offset added by the engine, excluding configured delays.
+                Positive means sound is late relative to picture.
+            jitter_ms:
+              type: number
+              description: |
+                Program Clock Reference (PCR) arrival-delay spread (max minus min) over the last
+                second (ms).
+            clock_jumps_total:
+              type: integer
+              description: Timing corrections too large to spread smoothly over time.
+            frames_skipped_total:
+              type: integer
+              description: Frames dropped to track the sender clock.
+            frames_repeated_total:
+              type: integer
+              description: Frames shown twice to track the sender clock.
+        input_srt:
+          $ref: "#/components/schemas/SrtLink"
+          description: Present only for an SRT input while a sender is connected.
         destinations:
           type: array
           items:
@@ -406,35 +614,66 @@ components:
                 properties:
                   state: { enum: [stopped, connecting, streaming, reconnecting, stopping] }
                   attempt: { type: integer }
-                  next_retry_ms: { type: integer }
+                  next_retry_ms:
+                    type: integer
+                    description: Backoff duration until the next reconnect attempt, in milliseconds.
                   last_error_redacted: { type: string }
               bytes_sent_total: { type: integer }
               failures_total: { type: integer }
-              dropped_units_total: { type: integer }
-              srt: { $ref: "#/components/schemas/SrtLink" }
-        audio_peak_dbfs: { type: array, items: { type: number } }
+              dropped_units_total:
+                type: integer
+                description: |
+                  Access units dropped while congested (whole GOP tails), awaiting a first
+                  keyframe, on pre-keyframe RTMP audio of rebased sessions, or on refusals by the
+                  muxer adapter.
+              srt:
+                $ref: "#/components/schemas/SrtLink"
+                description: Omitted for RTMP/eRTMP and while no SRT peer is connected.
+        audio_peak_dbfs:
+          type: array
+          items: { type: number }
+          description: |
+            Peak level of the latest 1024-sample (21.33 ms) audio bus block per discrete channel
+            (0-based index = channel `1..=N`), in dBFS (0 full scale, -120 floor).
         audio_mapping: { $ref: "#/components/schemas/AudioMapping" }
         recovery:
           type: object
           required: [on_restart, stops, previous_run]
           properties:
-            on_restart: { enum: [resume, stay_off_air] }
+            on_restart:
+              enum: [resume, stay_off_air]
+              description: |
+                `resume` restarts non-stopped destinations automatically; `stay_off_air` waits for
+                an operator command.
             stops: { $ref: "#/components/schemas/Storage" }
             previous_run:
               type: object
               properties:
-                result: { enum: [unknown, clean, failed, interrupted] }
+                result:
+                  enum: [unknown, clean, failed, interrupted]
+                  description: |
+                    `unknown` on first run, without `BME_STATE_DIR`, or with an unreadable/corrupt
+                    `run.json`; `clean` on normal exit; `failed` on reported fatal error;
+                    `interrupted` if killed or crashed.
                 error: { type: string }
         alarms: { type: array, items: { $ref: "#/components/schemas/Alarm" } }
     SrtLink:
       type: object
-      description: Counters start again with each connection
+      description: |
+        SRT connection health measured locally. Counters reset on each new connection; with several
+        receivers on one listener, each field reports the worst value.
       properties:
-        rtt_ms: { type: number }
-        latency_ms: { type: integer }
-        packets_lost: { type: integer }
-        packets_retransmitted: { type: integer }
-        packets_dropped: { type: integer }
+        rtt_ms: { type: number, description: Round-trip time to the peer in milliseconds. }
+        latency_ms:
+          type: integer
+          description: Agreed SRT latency window (higher of both sides' requested buffers), in ms.
+        packets_lost: { type: integer, description: Packets reported lost since this connection opened. }
+        packets_retransmitted:
+          type: integer
+          description: Packets resent by SRT Automatic Repeat reQuest (ARQ).
+        packets_dropped:
+          type: integer
+          description: Packets given up as too late for playback after the latency window.
     Alarm:
       type: object
       required: [code, severity, reason, since_ms]
@@ -465,7 +704,7 @@ components:
         id: { type: integer }
         at_ms: { $ref: "#/components/schemas/UnixMs" }
         level: { enum: [INFO, WARN, ERROR] }
-        type: { type: string }
+        type: { type: string, description: Event type identifier; see `docs/api.md` for known types. }
         program: { type: string }
         details: { type: object }
     EventPage:

@@ -1,4 +1,6 @@
-//! HTTP client for one `bme-engine` API.
+//! Plain HTTP client for one engine on the internal network.
+//! Status checks catch a wrong program ID. The engine checks the ID again
+//! on commands. Other reads have no such check at the server.
 
 use std::time::Duration;
 
@@ -15,16 +17,22 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
 
+/// Timeout for read-only engine polls and metadata fetches.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+/// Timeout for commands; exceeds the engine's 1 s `SAVE_WAIT` for persisting destination stops.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-/// Few enough that the largest commands, which are events too, fit in one answer.
+/// The engine may return fewer events to stay within its page budget.
 const EVENT_PAGE: usize = 100;
+/// Response limit after allowing for the JSON envelope around a page of events.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Failure returned when communicating with a `bme-engine` process.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum EngineError {
+    /// Transport error, timeout, oversize/malformed body, unexpected HTTP status, or ID mismatch.
     #[error("engine unreachable: {0}")]
     Unreachable(String),
+    /// Request returned HTTP 422 (rejected command or incompatible payload).
     #[error("engine rejected the command: {0}")]
     Rejected(String),
 }
@@ -41,6 +49,7 @@ fn with_cause(err: &dyn std::error::Error) -> String {
     )
 }
 
+/// Asynchronous HTTP client bound to one program ID and one `bme-engine` origin.
 #[derive(Clone)]
 pub struct EngineClient {
     program_id: String,
@@ -50,7 +59,10 @@ pub struct EngineClient {
 }
 
 impl EngineClient {
-    /// `base` is a plain `http://host:port` origin on the internal network.
+    /// Creates a client for one engine on the internal network (plain HTTP only, no TLS).
+    ///
+    /// `base` is an HTTP origin with no query or path beyond `/`.
+    /// `token`, when present, is sent as a bearer header on every request.
     pub fn new(program_id: &str, base: &str, token: Option<ApiToken>) -> Result<Self, String> {
         let uri: Uri = base
             .parse()
@@ -70,11 +82,12 @@ impl EngineClient {
         })
     }
 
+    /// Returns the program ID this client expects the engine to serve.
     pub fn program_id(&self) -> &str {
         &self.program_id
     }
 
-    /// Current status, refusing an engine that runs a different program.
+    /// Fetches current status, failing if the engine reports a different `program_id`.
     pub async fn status(&self) -> Result<EngineStatus, EngineError> {
         let request = self.request(Method::GET, "/v1/status", Body::empty())?;
         let status: EngineStatus = self.exchange(request, STATUS_TIMEOUT).await?;
@@ -87,7 +100,9 @@ impl EngineClient {
         )))
     }
 
-    /// Applies `command` and returns the status after it took effect.
+    /// Returns a snapshot after command acceptance. A destination can still be connecting.
+    /// Allow one second for the status check and three for the command. HTTP 422 means
+    /// `Rejected`. Other unsuccessful responses, including 503, mean `Unreachable`.
     pub async fn execute(&self, command: &EngineCommand) -> Result<EngineStatus, EngineError> {
         // A miswired address must never take another program off air.
         self.status().await?;
@@ -96,20 +111,22 @@ impl EngineClient {
         self.exchange(request, COMMAND_TIMEOUT).await
     }
 
-    /// The program file that the engine loaded, which may differ from the one given to us.
+    /// Checks status first, then reads the engine's config, which can differ from ours.
     pub async fn config(&self) -> Result<ProgramConfig, EngineError> {
         self.status().await?;
         let request = self.request(Method::GET, "/v1/config", Body::empty())?;
         self.exchange(request, STATUS_TIMEOUT).await
     }
 
+    /// Checks status first, then reads engine metadata and registered encoder pairs.
     pub async fn info(&self) -> Result<Value, EngineError> {
         self.status().await?;
         let request = self.request(Method::GET, "/v1/info", Body::empty())?;
         self.exchange(request, STATUS_TIMEOUT).await
     }
 
-    /// Events after `after`; `run_id` tells the engine which of its runs that id belongs to.
+    /// Read up to 100 events without another status check. A different `run_id`
+    /// restarts the cursor at the beginning of the engine's retained history.
     pub async fn events(&self, run_id: u64, after: u64) -> Result<EventPage, EngineError> {
         let path = format!("/v1/events?run_id={run_id}&after={after}&limit={EVENT_PAGE}");
         let request = self.request(Method::GET, &path, Body::empty())?;
@@ -125,6 +142,7 @@ impl EngineClient {
         let mut builder = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
+            // `bme-engine` also enforces this header on `POST /v1/command` (HTTP 409 on mismatch).
             .header("x-bme-program-id", &self.program_id)
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(token) = &self.token {
