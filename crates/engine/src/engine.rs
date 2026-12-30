@@ -1,4 +1,6 @@
-//! Wires ingest, program, fan-out, and destinations into one supervised program.
+//! Wire ingest, composition, encoding and delivery into one supervised program.
+//! The fan-out thread schedules encoded media for all destinations.
+//! Each destination can reconnect while the program keeps encoding.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -40,6 +42,7 @@ const ENCODER_START_GRACE_MS: u64 = 15_000;
 /// Encoded units waiting for the fan-out: about 10 s of four outputs with 16 channels each.
 const DISTRIBUTION_UNITS: usize = 16_384;
 
+/// Shared control and supervision state for one running program.
 pub struct Engine {
     config: ProgramConfig,
     previous_run: PreviousRun,
@@ -51,7 +54,7 @@ pub struct Engine {
     missing_tracks: Mutex<Vec<usize>>,
     delays: Mutex<DelayConfig>,
     output_meter: Arc<OutputMeter>,
-    /// Held while a change is applied and saved, so both always see the same order.
+    /// Keep the order of queued snapshots and mixer updates identical.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
     stop_store: StopStore,
@@ -69,6 +72,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Resolve endpoints, read restart state and start the media workers. Setup can
+    /// block on files and pipeline construction. An error aborts startup. Output
+    /// workers wait for a separate start command.
     pub fn start(
         cfg: &ProgramConfig,
         lookup: EnvLookup,
@@ -87,6 +93,8 @@ impl Engine {
         let ids: Vec<String> = cfg.destinations.iter().map(|d| d.id.clone()).collect();
         let stop_store = StopStore::open(state_dir, &cfg.program.id, &ids)?;
 
+        // Encoder callbacks must never wait for a destination. A refused unit marks the
+        // whole distribution path unhealthy for the supervisor.
         let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
         let failed = overflow.clone();
@@ -182,7 +190,8 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Supervises until shutdown. An error is fatal: the container must restart.
+    /// Run on a blocking worker until shutdown. Pipeline errors, distribution failure
+    /// or a stalled encoder end supervision with an error.
     pub fn supervise(&self) -> Result<()> {
         while !self.shutdown.load(Ordering::Relaxed) {
             if let Some(error) = self.program.poll_error(SUPERVISOR_TICK) {
@@ -304,6 +313,7 @@ impl Engine {
         Ok(())
     }
 
+    /// Configured ID used to check that an API command targets this program.
     pub fn program_id(&self) -> &str {
         &self.config.program.id
     }
@@ -313,6 +323,7 @@ impl Engine {
         &self.config
     }
 
+    /// True while the stop list is being saved. Check storage status for the outcome.
     pub fn is_saving_stops(&self) -> bool {
         self.stop_store.storage() == MappingStorage::Saving
     }
@@ -322,6 +333,8 @@ impl Engine {
         self.is_saving_stops() || self.mapping_store.storage() == MappingStorage::Saving
     }
 
+    /// Sample live state for HTTP or alarms. Reads take separate locks, so streaming
+    /// can advance between fields. Video age follows the least recent used profile.
     pub fn status(&self) -> EngineStatus {
         let now = self.clock.now_ms();
         let air = *lock(&self.on_air);
@@ -370,7 +383,8 @@ impl Engine {
         }
     }
 
-    /// Starts every destination, except those that the operator had stopped before the restart.
+    /// Queue startup for destinations allowed by restart policy and saved stops.
+    /// Success includes waiting for an operator and does not confirm connections.
     pub fn go_on_air(&self) -> Result<(), CoreError> {
         if self.config.on_restart == RestartPolicy::StayOffAir {
             log_event(Level::Warn, "waiting_for_operator", json!({}));
@@ -392,7 +406,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Applies one operator command, or explains why it cannot.
+    /// Accept a command on the API worker or return a validation, queue or shutdown error.
+    /// Destination actions and disk writes can still be pending on success.
     pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
         log_event(Level::Info, "command", json!({ "request": command }));
         // Accepted now, a stop could miss the disk, and the next run would undo it.
@@ -425,7 +440,7 @@ impl Engine {
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
-                // Saved first: a refused command must change nothing on air.
+                // Queue persistence first so a refused change cannot reach the mixer.
                 let next = mapping.with_gain(&update)?;
                 self.mapping_store.save(&next)?;
                 *mapping = next;
@@ -499,8 +514,9 @@ impl Engine {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
-    /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
-    /// ended: with one left behind, a normal exit would race the destructors of its libraries.
+    /// Request shutdown and report whether the workers finished within the grace check.
+    /// Stopping the program pipeline afterwards can still block. The main thread
+    /// uses a watchdog because a normal exit could race a stuck library thread.
     pub fn stop(&self, grace: Duration) -> bool {
         self.refuse_commands();
         for destination in &self.destinations {
@@ -568,7 +584,8 @@ fn frame_ns(rate: FrameRate) -> i64 {
     i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
 }
 
-/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
+/// Budget from decoding time (DTS) to encoder output. Reordered pictures can
+/// need decoding before their presentation time (PTS).
 fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
     /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
     const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
@@ -623,6 +640,8 @@ fn plan_destinations(
             .iter()
             .position(|(name, _)| *name == dest.video_profile)
             .context("validated profile reference")?;
+        // Each destination numbers its own tracks from zero. Fan-out needs one unique
+        // key per encoder across all destinations.
         let mut audio = Vec::new();
         for (track_index, mix) in cfg.destination_tracks(dest).into_iter().enumerate() {
             audio.push(StreamKey::Audio(tracks.len()));

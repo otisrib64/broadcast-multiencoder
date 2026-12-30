@@ -1,3 +1,8 @@
+//! Validate, describe or run one program from the command line.
+//! In run mode the main thread binds HTTP before starting media. A blocking
+//! supervisor watches the program while the runtime handles requests and signals.
+//! A watchdog bounds the wait for stuck pipeline teardown.
+
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -166,6 +171,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     let state_dir = env::var_os("BME_STATE_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
+    // Mark this run before opening media so an interruption during startup is visible.
     let record = RunRecord::begin(state_dir.as_deref(), &cfg.program.id);
     let engine = Engine::start(
         cfg,
@@ -190,6 +196,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             () = shutdown_signal() => Ok(()),
         }
     });
+    // Stop accepting changes before setting the deadline for outstanding writes.
     engine.refuse_commands();
     let save_deadline = Instant::now()
         + if outcome.is_ok() {
@@ -198,7 +205,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             SAVE_LIMIT_AFTER_FAILURE
         };
     limit_release_time(&outcome, engine.clone(), save_deadline);
-    // Before the release, which may never end.
+    // Record the supervisor outcome before release can block in a driver.
     record.end(outcome.as_ref().err().map(redacted));
     let is_complete = engine.stop(SHUTDOWN_GRACE);
     runtime.shutdown_timeout(Duration::from_secs(1));

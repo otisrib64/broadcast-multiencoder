@@ -1,5 +1,7 @@
-//! Live program engine: SRT or DeckLink ingest, slate contingency, one encode per profile,
-//! and isolated SRT/RTMP destinations.
+//! Run a continuous program from SRT or DeckLink input. A frozen frame or
+//! a standby image (slate) can cover input loss. Each used video profile
+//! feeds one or more independent SRT or RTMP connections.
+//! Start with [`engine::Engine`] for the worker and pipeline lifetimes.
 
 pub mod api;
 pub mod engine;

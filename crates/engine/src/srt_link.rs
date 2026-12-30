@@ -1,10 +1,12 @@
-//! Reads the health of an SRT connection from the statistics of its element.
+//! Read SRT statistics for input and output status on their session workers.
+//! A caller connects to a remote address. A listener accepts incoming peers.
 
 use bme_core::SrtLinkStatus;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
 #[derive(Clone, Copy)]
+/// Media direction selects the packet counters independently of who connected.
 pub enum Side {
     Sender,
     Receiver,
@@ -27,7 +29,8 @@ impl Side {
     }
 }
 
-/// `None` while nothing is connected.
+/// Return None without a usable round-trip time. For listeners each field is
+/// the largest value across peers, so the fields may describe different peers.
 pub fn read(element: &gst::Element, side: Side) -> Option<SrtLinkStatus> {
     let stats = element.property::<Option<gst::Structure>>("stats")?;
     // A listener has one entry for each peer, and a caller has its own at the top.
