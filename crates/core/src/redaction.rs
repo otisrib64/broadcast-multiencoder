@@ -26,7 +26,7 @@ fn srt_secret_regex() -> &'static Regex {
 
 fn rtmp_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    // Redacts up to whitespace or quotes after the RTMP app name or query marker.
+    // Redacts after the RTMP app name or query marker, or single-segment `rtmp://host/secret`.
     RE.get_or_init(|| {
         Regex::new(r"(?i)(rtmps?://[^/\s\x22']+/(?:[^/?\s\x22']+[/?])?)([^\s\x22']+)")
             .expect("valid rtmp key regex")

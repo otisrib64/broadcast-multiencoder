@@ -593,12 +593,12 @@ fn frame_ns(rate: FrameRate) -> i64 {
 /// Budget from decoding time (DTS) to encoder output. Reordered pictures can
 /// need decoding before their presentation time (PTS).
 fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
-    /// One block to mix, one that the encoder keeps, and the priming that the retimer subtracts (shifting audio earlier relative to the clock).
+    // One block to mix, one held by the encoder, and one for priming (64 ms + 1 ms = 65 ms at 48 kHz).
     const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
     let video_ms = |profile: &&VideoProfile| {
-        // One B-frame span to wait for reordering, plus one for the DTS-to-PTS offset, plus lookahead.
+        // One B-frame span for reordering, one for DTS-to-PTS offset, plus lookahead.
         let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
-        // One to compose, and those that videorate waits for before it lets a frame go.
+        // One frame to compose, plus videorate holdback. Example (59.94p, bframes=2, lookahead=0): (2 + 4) frames = 101 ms.
         let program_frames = if profile.fps == program_rate { 2 } else { 3 };
         let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
         held_ns.div_euclid(1_000_000) as u32 + 1

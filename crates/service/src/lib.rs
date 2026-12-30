@@ -36,7 +36,6 @@ const MIN_TOKEN_LEN: usize = 16;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
-/// Log and event severity, serialized as `"INFO"`, `"WARN"`, or `"ERROR"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Level {
@@ -183,7 +182,7 @@ impl ApiToken {
 
     fn matches(&self, presented: &str) -> bool {
         let (expected, presented) = (self.0.as_bytes(), presented.as_bytes());
-        // Constant time over the token so response timing does not reveal its prefix.
+        // Constant-time for equal-length tokens so timing does not reveal a matching prefix.
         expected.len() == presented.len()
             && expected
                 .iter()
@@ -212,8 +211,8 @@ fn is_loopback(authority: &Authority) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Browsers send `Origin` with a cross-site command and the attacker's name in `Host` after DNS
-/// rebinding. Command-line clients send neither.
+/// Browsers send `Origin` on cross-site requests and an attacker's name in `Host` after DNS
+/// rebinding. CLI clients usually omit `Origin` and send a loopback `Host` (allowed here).
 fn comes_from_this_machine(headers: &HeaderMap) -> bool {
     let text = |name| headers.get(name).map(|value| value.to_str().unwrap_or(""));
     let is_local_host = text(header::HOST)

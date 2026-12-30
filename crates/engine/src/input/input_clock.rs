@@ -35,7 +35,7 @@ struct Stream {
     sent_ns: i64,
     started_ns: i64,
     arrived_ns: i64,
-    /// Arrival minus sending time, smoothed.
+    /// Arrival minus sending time, smoothed (e.g., sender=10 s, arrived=10.2 s -> delay=+0.2 s).
     delay_ns: f64,
     /// (arrival, delay) of the last second.
     window: VecDeque<(i64, i64)>,

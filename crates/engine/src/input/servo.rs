@@ -17,12 +17,13 @@ const YOUNG_SAMPLES: usize = 2 * CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize;
 const YOUNG_ERROR_NS: f64 = 2e6;
 /// The error decays with this time constant, within the speed limits below.
 const TIME_CONSTANT_NS: f64 = 2e9;
-/// 1.7 cents of pitch: enough for any real clock, and inaudible.
+/// 1.7 cents (hundredths of a semitone — inaudible) of pitch: enough for any real clock.
 const FINE_SPEED: f64 = 0.001;
 /// 8.6 cents, only while the error is large enough to be a lip-sync problem.
 const COARSE_SPEED: f64 = 0.005;
 const COARSE_ERROR_NS: f64 = 5e6;
 
+// 32-tap Kaiser-windowed sinc filter: fractional-sample interpolation with low aliasing.
 const HALF_TAPS: usize = 16;
 const TAPS: usize = 2 * HALF_TAPS;
 const PHASES: usize = 512;

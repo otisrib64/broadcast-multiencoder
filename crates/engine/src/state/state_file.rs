@@ -109,7 +109,6 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     }
 }
 
-/// Log the operation, file path and diagnostic at warning level.
 pub(crate) fn warn(operation: &str, path: &Path, error: &str) {
     log_event(
         Level::Warn,

@@ -19,14 +19,12 @@ const MAX_FPS: u32 = 120;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct FrameRate {
-    /// Numerator (frames per `den` seconds).
     pub num: u32,
-    /// Denominator (must be non-zero).
     pub den: u32,
 }
 
 impl FrameRate {
-    /// Constructs a rational rate without normalizing or checking `den > 0`.
+    /// Constructs a rational rate without normalizing or checking `den > 0`. Callers must ensure `den > 0`.
     pub const fn new(num: u32, den: u32) -> Self {
         Self { num, den }
     }
@@ -107,7 +105,6 @@ impl fmt::Display for Resolution {
 #[serde(try_from = "String", into = "String")]
 pub struct VideoFormat {
     name: String,
-    /// Full-frame pixel dimensions.
     pub resolution: Resolution,
     /// `true` for interlaced formats (only `1080i50`, `1080i5994`, and `1080i60` are accepted).
     pub interlaced: bool,

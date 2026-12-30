@@ -6,7 +6,7 @@ What to type on each side. The engine's side was tested; the menus of other prod
 
 - **Latency has two units.** This engine, vMix, and most hardware use milliseconds. OBS and FFmpeg use *microseconds* in the address: 300 ms is `latency=300000` there, and `latency=300` here.
 - **One side calls, the other waits.** `caller` on one end means `listener` on the other. The side that waits needs its UDP port open in the firewall.
-- **The passphrase must be the same on both ends**, from 10 to 79 characters. When it differs, SRT refuses the connection without saying why.
+- **The passphrase must be the same on both ends**, from 10 to 79 UTF-8 bytes (engine error text says `"characters"`). When it differs, SRT refuses the connection without saying why.
 
 ## Sending to the engine
 
@@ -24,7 +24,7 @@ Set OBS to 1920×1080, 59.94 fps, 48 kHz audio, and a 2 s keyframe interval. Not
 
 ### FFmpeg
 
-FFmpeg does not keep an even pace when it reads a file: it strays by up to 0.5 s from its own clock. The engine keeps sound and picture together (at most 10 ms apart in our test), but skips a frame every few seconds. Real-time file replay flags help smooth output in tests, though FFmpeg is still not a substitute for an encoder with a steady hardware clock on air.
+FFmpeg does not keep an even pace when it reads a file: it strays by up to 0.5 s from its own clock. The engine keeps sound and picture together (at most 10 ms apart in our test), but skips a frame every few seconds. Passing `-re` helps pace file replay in tests, though FFmpeg is still not a substitute for an encoder with a steady hardware clock on air.
 
 ### vMix
 

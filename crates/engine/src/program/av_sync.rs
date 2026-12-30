@@ -58,7 +58,6 @@ impl SyncMeter {
             .fetch_add(u64::from(repeated), Ordering::Relaxed);
     }
 
-    /// Count a frame rejected by the frame lock.
     pub fn video_skipped(&self) {
         self.skipped_frames.fetch_add(1, Ordering::Relaxed);
     }
@@ -119,7 +118,6 @@ impl SyncAlarm {
         }
     }
 
-    /// Current reported severity, including any hold after a peak.
     pub fn level(&self) -> SyncLevel {
         self.level
     }

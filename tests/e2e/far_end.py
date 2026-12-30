@@ -399,13 +399,10 @@ class Program:
                 leftover.unlink()
 
     def _check_tones(self, output: str, window: Path, report: Report) -> None:
-        """Following an uneven sender, or catching up after a stall, shifts the pitch by up to 0.25%: the exact analyzer takes it for loss.
+        """Checks each channel's dominant FFT bin is within 1% of its tone and RMS > half nominal.
 
-        What it proves: each channel's dominant FFT bin is within 1% of its
-        assigned prime frequency and RMS exceeds half `TONE_VOLUME_LINEAR`.
-        Units: Hz; linear RMS amplitude. Tolerance: `abs(tone / hz - 1) < 0.01`.
-        Blind spots: checks only the single strongest bin per channel (misses
-        low-level unwanted sums or crosstalk).
+        Clock catch-up shifts pitch by up to 0.25%, outside the exact analyzer's band.
+        Does not detect low-level crosstalk or unwanted sums.
         """
         expected = [CHANNEL_FREQUENCIES_HZ[n - 1] for n in self.srt_order(False)] if output == "SRT" else CHANNEL_FREQUENCIES_HZ[:2]
         heard = decode_channels(window, len(expected) // 2, 0, 8)

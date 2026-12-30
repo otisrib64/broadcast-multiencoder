@@ -326,7 +326,7 @@ async fn never_reports_success_without_an_engine() {
 #[tokio::test]
 async fn drops_live_status_when_the_engine_disappears() {
     let (_engine, url, server) = spawn_engine("pgm1").await;
-    // One connection per poll: a pooled one would outlive the aborted listener.
+    // A second store avoids reusing the first client's pooled keep-alive socket.
     let store = store_for(Some(&url));
     store.poll("pgm1").await;
     let (_, metrics) = send(&store, Method::GET, "/metrics", None).await;

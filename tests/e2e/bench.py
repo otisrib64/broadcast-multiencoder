@@ -87,14 +87,10 @@ class LatencyProbe:
         return Gst.FlowReturn.OK
 
     def latencies_ms(self) -> list[float]:
-        """Compute glass-to-glass latency (ms) by pairing each seen flash with the prior sent flash.
+        """Glass-to-glass video latency (ms) including source x264enc and both SRT windows (320 ms).
 
-        Proves: end-to-end video pipeline latency including source x264enc, both SRT windows
-        (320 ms combined), engine, and decoder.
-        Unit: milliseconds (ms); clock: `time.monotonic()` in one process.
-        Blind spots: checks only byte `size // 2` (pixel (0, 9), left edge of row 9 in a 32x18
-        GRAY8 frame, not center pixel (16, 9) at byte 304), ignores audio latency and A/V skew,
-        and assumes true latency is strictly less than FLASH_PERIOD_FRAMES (~3.0 s).
+        Samples byte `size // 2` (pixel (0, 9) in 32x18 GRAY8, not center) and assumes
+        latency is under `FLASH_PERIOD_FRAMES` (~3.0 s). Ignores audio.
         """
         pairs = ((max((s for s in self.sent if s < seen), default=None), seen) for seen in self.seen)
         return [(seen - sent) * 1000 for sent, seen in pairs if sent is not None]
@@ -159,13 +155,11 @@ def measure_latency(encoder: str, seconds: float) -> dict[str, float]:
 
 
 def measure_load(encoder: str, engines: int, seconds: float) -> list[dict[str, float]]:
-    """Run `engines` concurrent engines for `seconds` (s) and collect per-engine resource metrics.
+    """Runs `engines` concurrent engines for `seconds` (s) and returns per-engine resource metrics.
 
-    `cpu_cores`, `rss_growth_mb`, `fd_growth`, and `frames_dropped` are deltas over `seconds`;
-    `destination_failures` is the cumulative `failures_total` since engine start.
-    Blind spot: does not decode or validate SRT/RTMP media content, only engine counters.
-    Also reads `rig.processes["engine"].pid`, which is the launcher PID (not the inner engine
-    PID) when `BME_ENGINE` wraps a container command (unlike `rig.engine_process()`).
+    `cpu_cores`, `rss_growth_mb`, `fd_growth`, and `frames_dropped` are deltas;
+    `destination_failures` is cumulative. Does not decode outputs. Uses the launcher
+    PID (`rig.processes["engine"].pid`), which is not the inner engine under Docker.
     """
     rigs = [Rig(f"bench_load{n}", 25100 + n * 10, encoder) for n in range(engines)]
     feed = rigs[0].dir / "feed.ts"

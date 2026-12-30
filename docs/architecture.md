@@ -13,7 +13,7 @@ flowchart LR
 ```
 
 - **`bme-engine`**: one process and container per program. Owns the media, the state, and a local HTTP API (`/v1/status`, `/v1/command`, `/healthz`).
-- **`bme-control`**: stateless mirror ([API](api.md)). Polls every engine, forwards commands, and publishes REST, WebSocket snapshots, SSE, and `/metrics`. If it stops, the programs stay on air. It does not start or stop containers; the host service manager or Docker restart policy does.
+- **`bme-control`**: HTTP/WS/SSE/Prometheus mirror with no persistent disk state ([API](api.md)). It caches program snapshots and recent events in memory, polls every engine, and forwards commands. If it stops, the programs stay on air. It does not start or stop containers; the host service manager or Docker restart policy does.
 - **`bme-core`**: configuration, validation, commands, and status types shared by both.
 - **`bme-service`** provides both processes with HTTP access checks, logging, event history and shutdown signals.
 
@@ -61,13 +61,15 @@ Start in [`crates/engine/src/`](../crates/engine/src/). Follow one program from 
 
 ## One picture and one block of sound
 
-Follow one H.264 picture and a block of AAC sound from an SRT socket to an SRT destination. Assume the receiver has joined and its gate is open. An `appsink` delivers samples to Rust on a GStreamer streaming thread. An `appsrc` queues buffers for a streaming thread to take back into GStreamer.
+Follow one H.264 picture and a block of AAC sound from an SRT socket to an SRT destination, assuming an open gate.
 
-1. **Socket to decoders.** The `ingest` thread in `input/ingest.rs` supervises the session. On the `srtsrc` streaming thread, `input/ingest/srt.rs` reads the program map and sender clock through `input/psi.rs` and `input/input_clock.rs`. The sender clock samples are called program clock references (PCR). The source feeds `tsdemux` directly. Each selected stream enters its own coded queue, limited to two seconds or 32 MiB. Separate queue tasks feed the parsers and decoders.
-2. **Picture.** After color normalization in `input/ingest/color.rs`, the video `appsink` callback in `input/ingest.rs` passes the frame to `ProgramFeed` in `program/pipeline.rs`. `program/timeline.rs` uses the presentation timestamp (PTS) to assign a frame slot. The live video `appsrc` has a 1.5-second queue limit. Like the raw audio queues, it drops the oldest buffers on overflow. In `program/pipeline/branches.rs` the compositor mixes live video over the standby picture (slate). `AirSwitch` in `program/contingency.rs` chooses live, freeze, or slate. A tee distributes the result to each profile’s five-frame queue. Each `encode{index}` queue task feeds conversion, scaling, rate adjustment, the encoder configured in `program/encoder.rs` and the parser.
-3. **Sound.** The audio `appsink` callback in `input/ingest.rs` resamples with `input/servo.rs`. The callback uses `program/mixer.rs` to route samples to the audio bus, the shared set of program channels. `ProgramFeed` queues them in the mapped track’s five-second `appsrc`, while `program/absent_tracks.rs` fills silent blocks for absent tracks so one missing track does not delay the mixer for `reserve_ms`. In `program/pipeline/branches.rs` the audio mixer produces blocks of 1,024 samples per channel at 48 kHz. Its streaming callback in `program/pipeline.rs` mixes all stereo tracks under one lock, then queues each mix in a separate five-second `appsrc` feeding an AAC encoder.
-4. **Encoded handoff.** At startup, `forward_units` in `program/pipeline/branches.rs` installs an `appsink` callback on each encoder branch. On a streaming thread it hands each timed unit to the closure in `engine.rs`, which tries to send it through a shared 16,384-entry channel. The `fanout` thread in `output/fanout.rs` adjusts each stream’s presentation and decoding timestamps (PTS and DTS) and holds units in a heap ordered by release time, then arrival order.
-5. **Destination.** On that same thread, `Inlet::deliver` in `output/destination.rs` selects the streams, checks queue pressure and pushes into separate video and audio `appsrc` queues. Streaming tasks feed `h264parse` (or `h265parse` for H.265) and `aacparse` into `mpegtsmux`, which combines the streams for `srtsink`. Enhanced RTMP uses `flvmux` with `output/enhanced_flv.rs` (and `output/hevc_flv.rs` for H.265) to `rtmp2sink`. The `dest-{id}` worker watches the connection and handles retries.
+- **Key GStreamer terms:** an `appsink` hands media buffers from a GStreamer **streaming thread** (background pipeline thread) into Rust. An `appsrc` queues buffers from Rust back into GStreamer.
+
+1. **Socket to decoders.** The `ingest` thread (`input/ingest.rs`) supervises the session. On the `srtsrc` streaming thread, `input/ingest/srt.rs` reads the program map (`input/psi.rs`) and sender clock references / PCR (`input/input_clock.rs`). `tsdemux` splits streams into per-stream coded queues (2 s or 32 MiB) feeding parsers and decoders.
+2. **Picture.** After color normalization (`input/ingest/color.rs`), the video `appsink` callback passes each frame to `ProgramFeed` (`program/pipeline.rs`). `FrameLock` (`program/timeline.rs`) snaps its PTS to a frame slot and pushes it into a 1.5 s live video `appsrc` (oldest dropped on overflow). `compositor` layers live video over the slate according to `AirSwitch` (`program/contingency.rs`). A `tee` fans out to each profile's 5-frame `encode{index}` queue, conversion, scaling, encoder (`program/encoder.rs`), and parser.
+3. **Sound.** The audio `appsink` callback resamples via `input/servo.rs` and routes samples onto the shared audio bus (`program/mixer.rs`). Each mapped track feeds a 5 s `appsrc`, while `program/absent_tracks.rs` injects silence for absent tracks so the mixer never stalls for `reserve_ms`. `audiomixer` emits 1,024-sample blocks at 48 kHz; `program/pipeline.rs` mixes all stereo tracks under one lock and queues each mix into its own 5 s `appsrc` feeding `avenc_aac`.
+4. **Encoded handoff.** `forward_units` (`program/pipeline/branches.rs`) hands encoded units from each encoder's streaming thread into a 16,384-unit channel. The `fanout` thread (`output/fanout.rs`) adjusts PTS/DTS and holds units in a heap ordered by release time, then arrival order.
+5. **Destination.** `Inlet::deliver` (`output/destination.rs`) checks the destination gate and pushes into per-stream `appsrc` queues. Streaming threads feed parsers into `mpegtsmux` → `srtsink` (or `flvmux` + `enhanced_flv.rs`/`hevc_flv.rs` → `rtmp2sink`). The `dest-{id}` worker manages connections and retries.
 
 ## Programs, encodes and destinations
 
@@ -90,7 +92,7 @@ Assume one used video profile per program. Each SRT destination in the multichan
 
 These are configuration counts. In a mixed case with one full SRT feed and three stereo feeds per program, eight programs create 88 AAC encoders. With identical full mixes across four destinations, sharing could reduce 256 AAC instances to 64. That is a theoretical instance count. A prototype must demonstrate independent gain ramps, mapping changes and restart behavior before sharing AAC. Measure CPU first.
 
-The [density tests](measurements.md#density) used SRT and eight audio channels. Eight programs consumed about 3.7 GB total GPU memory and 673 MB RAM per engine. The separate 20-second capacity sweep reached 80% encoder load at eight. SDI removes compressed input decoding but adds capture DMA and raw conversion. Neither the available PCIe bandwidth nor sustained 32-destination operation has been measured on the target host.
+The [density tests](measurements.md#density) used SRT and eight audio channels. Eight programs consumed about 3.7 GB total GPU memory and 673 MB RAM per engine. In the [longer capacity sweeps](measurements.md#how-many-fit-on-one-rtx-4070-ti) (40 s or more; an earlier 20 s sweep ended before frame loss began and was retracted), eight H.264 `p5` programs lost frames, whereas seven `p5` or eight `p4`/H.265/AV1 programs lost none. SDI removes compressed input decoding but adds capture DMA and raw conversion. Neither PCIe bandwidth nor sustained 32-destination operation has been measured on the target host.
 
 ## Where isolation can break
 
@@ -109,6 +111,18 @@ Raw audio is collected into float vectors, routed into bus buffers, mixed per tr
 For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), preserve the source description and branch before irreversible downsampling. The first used encoder currently selects an 8-bit 4:2:0 canvas. A later 4:2:2 branch cannot recover discarded chroma. Compare scaling before and after rate reduction on progressive inputs. Check field handling separately. Keep device selection local to the program so future GPU placement can be evaluated independently of failover.
 
 ## Clock, sync, and latency
+
+```text
+Sender PCR (27 MHz) ─► InputClock (smooth arrival, slew ≤ 0.05%/0.25%)
+                           │
+                           ▼  offset applied in remove_stray_stamps
+                      ProgramClock (shared by ingest & program pipelines)
+                       ├─► Video: FrameLock (slot grid, ±0.75 frame hysteresis)
+                       └─► Audio: ClockServo (resample ≤ 0.1%/0.5%)
+                           │
+                           ▼
+                      Fan-out Retimer (delays + optional output_buffer + AAC priming)
+```
 
 - Within one engine, the input and program pipelines share a clock and base time. Each program starts its own timeline. Compare timestamps across programs only after establishing a common reference.
 - On SRT, the arrival of each clock reference is smoothed before anything is timed by it, so an uneven sender moves sound and picture **together**. The demuxer sees only the sender's own clock: it has a filter of its own, and the offset is added to each unit after it in `remove_stray_stamps` (`input/ingest/srt.rs`). The correction slews by at most 0.05% fine (0.25% coarse above 40 ms error); a stream late past the jump threshold (`reserve_ms` minus 70 ms decoding allowance, floored at 30 ms) jumps once.
@@ -140,8 +154,18 @@ For future [format conversion](video-roadmap.md#hdr-and-universal-conversion), p
 
 ## Qualification boundary and optional synchronization
 
-The initial latency target is **below 1,000 ms from physical SDI arrival to server packet egress**. Include capture DMA, driver queues, frame selection, deinterlacing, conversion, audio alignment, encode reorder and lookahead, intentional delays, optional pacing, mux, local SRT or RTMP queues, kernel and NIC. Timestamp the same identifiable picture at the input and its first and last original payload packets at egress using a calibrated common reference. Use last-packet latency for acceptance. Correlate packet traces with mux logs before encryption. Report clock uncertainty, median, p95, p99, maximum and missed deadlines. Log retransmissions separately. Internet paths, remote buffering, decoding and display are outside this budget. Existing loopback numbers measure another boundary.
+**Current latency target** — **below 1,000 ms** from physical SDI arrival to server packet egress:
+- Include capture DMA, driver queues, frame selection, deinterlacing, conversion, audio alignment, encode reorder/lookahead, delays, optional pacing, mux, local SRT/RTMP queues, kernel, and NIC.
+- Exclude internet paths, remote buffering, decoding, and display (existing loopback figures measure another boundary).
+- Timestamp the same picture at input and its last original payload packet at egress using a calibrated common reference; correlate packet traces with mux logs before encryption.
+- Report clock uncertainty, median, p95, p99, maximum, missed deadlines, and retransmissions separately.
 
-Study optional alignment at capture, processed PTS, encoded DTS, mux PCR and actual packet departure. Measure relative skew with a common flash and audio impulse. Estimate fixed delay separately from rate error. Use shared reference or calibrated clock translation before comparing unrelated timestamps. A fixed offset may need bounded holding. Sustained drift may need controlled resampling. Account for the latency cost of the slowest participant and define removal of an unhealthy member before introducing shared barriers. Matching departure times cannot guarantee matching playout across networks.
+**Future study — optional cross-program alignment:**
+- Compare capture, processed PTS, encoded DTS, mux PCR, and actual packet departure.
+- Measure skew with a common flash and audio impulse, separating fixed delay from clock drift.
+- Account for the slowest participant's latency and unhealthy-member removal before adding shared barriers. Matching departure times cannot guarantee matching playout across networks.
 
-Keep one independent capture per program today. Future sharing needs ownership outside either program, independent consumer queues and a policy for reconfiguration while another consumer is on air. For future video conversion, carry field order, rational rate, chroma, depth, color metadata and timestamps through shared stages. Benchmark a 10-bit 4:2:2 master against early conversion, including 1080p to UHD, before choosing a default. Native interlaced output means a coded stream. Physical SDI playout is outside this phase.
+**Current boundary vs. future sharing:**
+- **Today:** one independent capture per program.
+- **Future capture sharing:** requires ownership outside either program, independent queues, and reconfiguration policy while another consumer is on air.
+- **Future video conversion:** carry field order, rational rate, chroma, depth, color metadata, and timestamps through shared stages. Benchmark a 10-bit 4:2:2 master before choosing a default. Physical SDI playout is outside this phase.

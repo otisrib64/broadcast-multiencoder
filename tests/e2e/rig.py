@@ -20,9 +20,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final
 
-# Repository root, two levels above `tests/e2e/rig.py`.
 ROOT: Final[Path] = Path(__file__).resolve().parents[2]
-# Bearer token configured on the test engine API.
 TOKEN: Final[str] = "e2e-test-token-0123456789"
 # 720 lets a 2-core CI runner keep real time; the interlaced scenario is always 1080i.
 PROGRESSIVE_HEIGHT: Final[int] = int(os.environ.get("BME_E2E_HEIGHT", "1080"))
@@ -185,12 +183,12 @@ def feed_without_sound(name: str, *losses: dict[str, float | int]) -> Path:
 
 
 def private_sound_feed() -> Path:
-    """The second track is AC-3 the European way: private data that only a descriptor calls sound."""
+    """The second track is AC-3 the European way (DVB-style descriptors via `+system_b`)."""
     return recoded_sound_feed("private-sound", "-c:a", "copy", "-c:a:1", "ac3", "-b:a:1", "192k", "-mpegts_flags", "+system_b")
 
 
 def latm_sound_feed() -> Path:
-    """AAC in LATM (Low-overhead MPEG-4 Audio Transport Multiplex), as used by ISDB-T and DVB-T2."""
+    """AAC in LATM (Low-overhead MPEG-4 Audio Transport Multiplex), as used by ISDB-T and DVB-T2 (Japanese/Brazilian and European digital TV standards)."""
     return recoded_sound_feed("latm-sound", "-c:a", "aac", "-b:a", "128k", "-mpegts_flags", "+latm")
 
 
@@ -236,6 +234,7 @@ def contribution_feed() -> Path:
         subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-i", str(source), "-map", "0", "-c", "copy",
              "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv422p10le", "-b:v", "12M", "-g", "30",
+             # `+ildct+ilme`: interlaced DCT/motion estimation; `tff=1`: top field first signaling.
              "-flags", "+ildct+ilme", "-x264-params", "tff=1", "-muxdelay", "0", "-f", "mpegts", str(partial)],
             check=True, timeout=300)
         partial.rename(path)
@@ -418,7 +417,6 @@ paths:
         raise CheckFailed("no engine process")
 
     def signal(self, name: str, signum: int) -> None:
-        """Sends OS signal `signum` to the tracked child process `name`."""
         self.processes[name].send_signal(signum)
 
     def cpu_busy(self) -> float:
@@ -427,7 +425,6 @@ paths:
         return 1 - (idle - idle_before) / max(1, total - total_before)
 
     def wait_exit(self, name: str, timeout: float) -> int:
-        """Blocks up to `timeout` s for child process `name` to exit and returns its exit code."""
         return self.processes[name].wait(timeout=timeout)
 
     def request(self, method: str, path: str, body: object = None, token: str = TOKEN, program: str = "pgm1") -> tuple[int, dict]:

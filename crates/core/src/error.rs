@@ -5,7 +5,6 @@
 
 use thiserror::Error;
 
-/// Domain errors returned by config, URI, live command validation, and engine shutdown paths.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CoreError {
     #[error("unsupported config_version {0}: expected 1")]

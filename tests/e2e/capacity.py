@@ -110,12 +110,11 @@ def machine_cpu() -> tuple[int, int]:
 
 
 def measure(rigs: list[Rig], case: Case, feed: Path, seconds: float) -> dict[str, object]:
-    """Run all engines in `rigs` together for `seconds` (s) and return GPU, CPU, and health stats.
+    """Runs all engines in `rigs` together for `seconds` (s) and returns GPU, CPU, and health stats.
 
-    `dropped_by_program` and `frames_dropped` are deltas over `seconds`; `failures` is cumulative.
-    Blind spots: for AV1, no MPEG-TS capture is recorded so `longest_step_ms` is 0 and only
-    engine counters are checked. For H.264/H.265, only `v:0` of the single SRT capture per
-    program is timeline-checked; RTMP outputs and audio tracks are not decoded or inspected.
+    `dropped_by_program` and `frames_dropped` are deltas over `seconds`; `failures` is
+    cumulative. AV1 has no MPEG-TS capture (`longest_step_ms` stays 0); for H.264/H.265,
+    only `v:0` on the SRT capture is timeline-checked.
     """
     captures = []
     for rig in rigs:
@@ -166,13 +165,10 @@ def measure(rigs: list[Rig], case: Case, feed: Path, seconds: float) -> dict[str
 
 
 def is_clean(case: Case, result: dict) -> bool:
-    """Return True if the capacity case sustained real time with zero drops or failures.
+    """True when drops, failures, and non-`input_sync` alarms are zero and video steps stay <= `FRAME_MS + 1` ms.
 
-    Proves: no dropped frames, no destination failures, all destinations streaming, no alarms
-    other than `input_sync`, and video DTS step <= FRAME_MS + 1 ms (where captured).
-    Unit: frames, count, and ms; tolerance: +1 ms on video DTS step.
-    Blind spots: `input_sync` alarms are ignored, and for AV1 no MPEG-TS capture is recorded
-    so `longest_step_ms` is always 0 and only engine counters are checked.
+    `input_sync` is ignored because FFmpeg `-re` pacing is uneven. For AV1,
+    `longest_step_ms` is always 0 (no SRT capture).
     """
     # FFmpeg sends the feed in uneven steps, and the engine says so.
     alarms = set(result["alarms"]) - {"input_sync"}

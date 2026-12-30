@@ -39,7 +39,7 @@ Double it above 5% loss. A window that is too short does not disconnect anything
 
 Destinations of one program may use different codecs. Each codec is one more encode on the GPU.
 
-AV1 and H.265 over RTMP were tested with MediaMTX as the server, not with YouTube or any other platform yet. The engine does not announce its codecs when it connects (`fourCcList`), which a server may ask for.
+AV1 and H.265 over RTMP were tested with MediaMTX as the server, not with YouTube or any other platform yet. The engine does not announce its codecs during the handshake (`fourCcList`). MediaMTX does not require it, though other Enhanced RTMP servers may.
 
 ## Recovery
 

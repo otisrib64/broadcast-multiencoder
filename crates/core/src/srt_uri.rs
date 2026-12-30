@@ -98,9 +98,9 @@ pub fn validate_srt_uri(uri: &str) -> Result<&str, CoreError> {
     Ok(uri)
 }
 
-/// Adds `DEFAULT_SRT_LATENCY_MS` if no latency option (`latency`, `rcvlatency`, `peerlatency`)
-/// is present (even with an empty value like `?latency=`). GStreamer's default is 125 ms.
-/// Call `validate_srt_uri` first.
+/// Adds `DEFAULT_SRT_LATENCY_MS` if no lowercase latency option (`latency`, `rcvlatency`,
+/// `peerlatency`) is present (even with an empty value like `?latency=`). GStreamer's default is
+/// 125 ms. Call `validate_srt_uri` first.
 pub fn with_default_srt_latency(uri: &str) -> String {
     let query = uri.split_once('?').map(|(_, query)| query);
     let chooses_window = query.is_some_and(|query| {

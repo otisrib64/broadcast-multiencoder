@@ -42,7 +42,9 @@ The end-to-end tests give each channel its own tone and look for exactly the exp
 
 ## Embedded SDI
 
-The experimental input uses GStreamer DeckLink video and embedded audio sources on the same sub-device. Select the profile and connector in Desktop Video before starting the engine. The host needs compatible drivers, runtime libraries, device permissions and a free capture input. A container also needs access to those resources. The plugin alone cannot provide them. Verify the index after hardware or profile changes.
+Embedded SDI audio carries up to 16 PCM channels inside the coax video signal, organized in four-channel groups.
+
+The experimental input uses GStreamer DeckLink video and embedded audio sources on the same sub-device. Select the profile and connector in Desktop Video before starting the engine. The host needs compatible drivers, runtime libraries, device permissions, and a free capture input (mounted into the container if containerized). Verify the index after hardware or profile changes.
 
 Example input section swapping embedded channels 1 and 16 into program positions 2 and 1. Map all remaining positions explicitly for a full 16-channel bus.
 
@@ -58,7 +60,8 @@ input:
 
 Capture requests 16 interleaved channels at 48 kHz. The plugin exposes 2, 8 or 16 channels and a device-dependent maximum. The SDK also describes larger counts on applicable hardware. Check the model, profile and source, including whether all groups actually contain PCM. [Blackmagic input API](https://sdk-doc.blackmagicdesign.com/decklink-sdk/DeckLinkAPI/interfaces/idecklinkinput.html) and [GStreamer source](https://gstreamer.freedesktop.org/documentation/decklink/decklinkaudiosrc.html)
 
-The input map is read at startup. The engine converts to float, uses the audio clock servo, then routes the single track into the existing program bus. Use the live mapping API to select, reorder or mix bus channels for each destination. SRT `aac-8x2` carries all 16. RTMP takes one stereo pair. Physical SDI playout and card crosspoints are separate capabilities. Match the configured raster, cadence and scan to the incoming SDI. On loss the video source drops no-signal frames and resets the recovery counter. Verify cable pulls, rapid relock, field order, audio-only loss, channel permutation and simultaneous ports on real equipment.
+- **Signal path:** the input map is read at startup. The engine converts PCM to float, runs the audio clock servo, and routes track 0 onto the program bus. Use the live mapping API to select, reorder, or mix bus channels per destination (`aac-8x2` carries all 16 on SRT; RTMP takes one stereo pair).
+- **Boundaries:** physical SDI playout and card crosspoints are separate capabilities. Match the configured raster, cadence, and scan to the incoming SDI. On loss, the video source drops no-signal frames and resets recovery. Verify cable pulls, rapid relock, field order, audio-only loss, channel permutation, and simultaneous ports on real equipment.
 
 ## Qualification and priorities
 
@@ -83,12 +86,12 @@ For general definitions of drift (`ppm`), clock servo, and `FrameLock`, see the 
 - **Latency** is path delay. A fixed 40 ms difference can be corrected by buffering the faster path. Variable delay requires a bounded jitter budget. Current delays affect the whole program.
 - **Clock domains** have different origins and rates. Translate each source timestamp into one reference timeline and identify discontinuities on reconnect. A common reference such as PTP or genlock requires verifying how the capture hardware timestamps samples.
 - **Drift** changes the offset over time. A relative 100 ppm difference accumulates 360 ms in an hour. Measure the slope independently of fixed offset and packet jitter.
-- **Resampling** adjusts sample count gradually when rates diverge. Keep all channels of a source phase-coherent. The current servo follows each input track's timestamps. A discontinuity calls for a new anchor, with a bounded recovery policy.
+- **Resampling** adjusts sample count gradually when rates diverge. Keep all channels of a source **phase-coherent** (shifted together with identical timing). The current servo follows each input track's timestamps; a discontinuity calls for a new anchor with a bounded recovery policy.
 
 Before sharing audio across programs, measure skew and drift on two timestamped sources with independent clocks. Compare common-reference capture against timestamp translation and bounded resampling. Set an acceptable latency, phase error and failure radius before choosing a design.
 
 ## Deferred diagnostics and routing
 
-Distinguish missing buffers from delivered digital silence. Study sample peaks and clipped runs, sustained abnormal levels, timestamp gaps, invalid samples and decoder errors separately. Validate false positives with intentional silence, quiet microphones and slate transitions. An event should identify program, source, channels, time, duration, evidence, cause or unknown, and recovery. Expose history and configurable thresholds, hold times and triggers through the API. Leave automatic corrective actions off by default. The operator or external controller decides.
-
-Eight 16-channel inputs would yield 128 sources. A possible first experiment is a read-only, timestamped, bounded buffer per source with independent readers per program. Compare shared memory on one host and timestamped transport across hosts. Account for clock translation, copy cost, independent reader delays, access control and missing-source behavior. Test a stalled reader and source restart without disturbing other programs. Keep the current program-local matrix as the operational boundary.
+- **Signal diagnostics:** distinguish missing buffers from delivered digital silence. Study sample peaks, clipped runs, sustained abnormal levels, timestamp gaps, invalid samples, and decoder errors separately. Validate false positives against intentional silence, quiet microphones, and slate transitions.
+- **Event shape and controls:** include program, source, channels, time, duration, evidence, cause (or unknown), and recovery. Expose history, thresholds, hold times, and triggers via the API. Keep automatic corrective actions off by default so operators decide.
+- **Cross-program routing (future):** eight 16-channel inputs yield 128 sources. A first experiment is a read-only, timestamped, bounded buffer per source with independent readers per program. Compare shared memory (single host) vs. timestamped transport (multi-host), and test stalled readers and source restarts without disturbing other programs. Keep the program-local matrix as the operational boundary.

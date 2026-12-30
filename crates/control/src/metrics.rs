@@ -154,17 +154,8 @@ type ProgramMetric = (
 
 /// Per-program metrics emitted only when `EngineLink::Online`.
 ///
-/// Broadcast terms used across this table:
-/// - Access unit: one coded video frame or one coded audio block (1024 samples / 21.33 ms).
-/// - Ingest locked: video arrived < 500 ms ago, mapped tracks delivered within 1 s (coded
-///   silence counts), and no format, scan-type, or unsupported-PID error is active.
-/// - Output buffer / swing: post-encode delay smoothing delivery; swing is the widest
-///   per-stream arrival margin spread over the last 30–60 s (after 5 s warm-up) before it.
-/// - Slate / freeze: fallback still image or held frame aired after input loss.
-/// - AV offset: sound-vs-picture shift added by the engine (`.abs()` drops sign here).
-/// - Jitter: Program Clock Reference (PCR) arrival-delay spread (max minus min) over 1 s.
-/// - SRT / RTT: UDP transport with packet retransmission and its round-trip time.
-/// - Resident memory: physical RAM pages (RSS) held by the engine process.
+/// For broadcast terms (access unit, ingest locked, output buffer/swing, slate/freeze,
+/// AV offset, PCR jitter, SRT/RTT, RSS), see `docs/glossary.md`.
 const PROGRAM_METRICS: [ProgramMetric; 28] = [
     (
         "bme_engine_uptime_ms",
@@ -343,9 +334,9 @@ type DestinationMetric = (&'static str, &'static str, fn(&DestinationStatus) -> 
 
 /// Cumulative per-destination counters; none reset on reconnect.
 ///
-/// `bme_destination_dropped_units_total` counts access units dropped while congested (whole
-/// GOP tails only), awaiting a first keyframe, on pre-keyframe RTMP audio of rebased sessions,
-/// or on refusals by the muxer adapter.
+/// `bme_destination_dropped_units_total` counts access units dropped while the gate is closed
+/// (before the first keyframe or whole GOP tails while congested), for negative shifted
+/// timestamps on a rebased RTMP session, or on refusals by the muxer adapter.
 const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
     (
         "bme_destination_bytes_sent_total",

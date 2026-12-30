@@ -57,10 +57,12 @@ def decode_time(packet: bytes) -> int | None:
     Only inspects packets with the Payload Unit Start Indicator (PUSI) and a
     payload containing a PES start code with a PTS (and optional DTS) field.
     """
+    # 0x40: PUSI (Payload Unit Start Indicator); 0x10: has_payload; 0x20: has_adaptation.
     if not packet[1] & 0x40 or not packet[3] & 0x10:
         return None
     start = 5 + packet[4] if packet[3] & 0x20 else 4
     pes = packet[start:]
+    # 0x80: has_pts; 0x40: has_dts (DTS follows the 5-byte PTS when set).
     if len(pes) < 14 or pes[:3] != b"\x00\x00\x01" or not pes[7] & 0x80:
         return None
     pos = 14 if pes[7] & 0x40 else 9
@@ -72,20 +74,12 @@ def decode_time(packet: bytes) -> int | None:
 
 
 def analyze_transport(path: Path) -> TransportReport:
-    """Inspects raw MPEG-TS packets for continuity, PCR, PES timing, and muxrate.
+    """Inspects raw MPEG-TS packets for continuity, PCR, PES timing, and average muxrate.
 
-    What it proves: packet-level health across non-null PIDs (no lost/corrupted
-    packets, monotonic PCR, PES timestamps at or after the preceding PCR, and
-    average byte rate measured between first and last PCR).
-    Units: `max_pcr_gap_ms` in ms; `muxrate_kbps` in kbps; `null_ratio` in 0..1.
-    Tolerance: zero continuity errors, zero PCR regressions, and zero late PES
-    packets are enforced by callers (`checks.check_transport`).
-    Blind spots: locks on only two 0x47 bytes 188 bytes apart; skips timed PES
-    packets arriving before the first PCR; checks average muxrate rather than
-    instantaneous burstiness; cannot inspect elementary-stream contents, audio
-    levels, or A/V lip sync. Raises `StopIteration`, `IndexError`, `ValueError`,
-    or `ZeroDivisionError` if sync bytes, two PCRs, or positive elapsed PCR
-    time are missing.
+    Units: `max_pcr_gap_ms` (ms), `muxrate_kbps` (kbps), `null_ratio` (0..1).
+    Locks on only two `0x47` bytes 188 bytes apart, skips timed PES packets before
+    the first PCR, and measures average (not instantaneous) muxrate between the
+    first and last PCR.
     """
     data = path.read_bytes()
     start = next(i for i in range(PACKET) if data[i] == 0x47 and data[i + PACKET] == 0x47)
@@ -100,9 +94,10 @@ def analyze_transport(path: Path) -> TransportReport:
         if pid == NULL_PID:
             nulls += 1
             continue
+        # 0x10: has_payload.
         if packet[3] & 0x10:
             previous = last_packets.get(pid)
-            # ISO 13818-1 2.4.3.3 allows a packet to be sent twice with the same counter.
+            # ISO 13818-1 2.4.3.3 allows a packet to be sent twice with the same continuity counter (low 4 bits, mask 0x0F).
             is_repeat = previous == packet
             if previous and not is_repeat and packet[3] & 0x0F != (previous[3] + 1) % 16:
                 errors += 1
@@ -148,6 +143,7 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
     for start in range(0, len(out) - 187, 188):
         control = out[start + 3]
         payload = start + 4
+        # 0x20: has_adaptation; 0x10 in byte 5: PCR flag.
         if control & 0x20:
             length = out[start + 4]
             if length and out[start + 5] & 0x10:
@@ -157,9 +153,11 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
                 out[at:at + 4] = (base >> 1).to_bytes(4, "big")
                 out[at + 4] = (base & 1) << 7 | out[at + 4] & 0x7F
             payload += 1 + length
+        # 0x40: PUSI; 0x10: has_payload.
         starts_pes = out[start + 1] & 0x40 and control & 0x10 and out[payload:payload + 3] == b"\x00\x00\x01"
         if not starts_pes:
             continue
+        # Top 2 bits of PES byte 7: 2 = has_pts, 3 = has_pts + has_dts.
         flags = out[payload + 7] >> 6
         for index in range({2: 1, 3: 2}.get(flags, 0)):
             at = payload + 9 + 5 * index
@@ -186,7 +184,6 @@ def stray_picture(data: bytes, after_pictures: int, lead_s: float) -> bytes:
 
 
 def _pid(packet: bytes) -> int:
-    """Returns the 13-bit Packet Identifier (PID) of a 188-byte TS packet."""
     return (packet[1] & 0x1F) << 8 | packet[2]
 
 
@@ -278,17 +275,9 @@ class TimelineReport:
 def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> bool:
     """One AAC packet may be missing at either end, never in the middle.
 
-    A live capture can stop partway through multiplexing the last group of packets, and a destination
-    can open on a keyframe that arrives partway through the first one. Both can happen to one capture.
-
-    What it proves: allowing at most one missing packet at the start of either
-    `reference` or `track`, every remaining paired timestamp matches within
-    `REMUX_ROUNDING_S` (1 ms) with at most one extra trailing packet.
-    Unit: s. Tolerance: `REMUX_ROUNDING_S` (1 ms).
-    Blind spots: because either sequence may drop its first element, a constant
-    1-packet shift (e.g. `(1.0, 2.0, 3.0)` vs `(2.0, 3.0, 4.0)`) returns `True`;
-    also compares container timestamps only, not decoded audio content, channel
-    order, or phase inside a packet.
+    A live capture can stop mid-group, and a destination can open partway through
+    the first one. Remaining timestamps must match within `REMUX_ROUNDING_S` (1 ms).
+    Note: dropping either first element allows a constant 1-packet shift to pass.
     """
     starts = ((reference, track), (reference[1:], track), (reference, track[1:]))
     return any(_same_until_the_last(a, b) for a, b in starts)
@@ -303,20 +292,10 @@ def _same_until_the_last(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
 def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:
     """Checks packet timestamp monotonicity and max step within one stream via `ffprobe`.
 
-    DTS (not PTS) must increase strictly: PTS legitimately reorders with B-frames.
-    When the recorder made up the DTS, the pictures count in the order they are shown.
-
-    What it proves: the selected stream (`selector`, e.g. `"v:0"` or `"a:0"`)
-    has no backward steps and no step larger than `max_gap_ms`.
-    Units: `timestamps` and `duration_s` in s; `max_gap_ms` in ms.
-    Tolerance: callers compare `non_monotonic_dts == 0` and `max_gap_ms` against
-    the nominal frame period plus `FLV_ROUNDING_MS` (1 ms).
-    Blind spots: ignores packets without `pts_time`; ignores DTS ordering when
-    `is_dts_recomputed=True` and drops the final `REORDERED_PICTURES` (4)
-    sorted timestamps; cannot detect constant offset between streams, missing
-    content at the start/end, or corrupt payloads. Raises `ValueError` if fewer
-    than two timed packets exist, or `subprocess.SubprocessError` on `ffprobe`
-    failure or 60 s timeout.
+    DTS (not PTS) must increase strictly because B-frames reorder PTS. When the
+    recorder recomputed DTS, checks sorted PTS and drops the last `REORDERED_PICTURES`
+    (4) frames. Ignores packets without `pts_time`. Units: `timestamps`/`duration_s` (s),
+    `max_gap_ms` (ms). Raises `ValueError` with fewer than two timed packets.
     """
     command = ["ffprobe", "-v", "error", "-select_streams", selector, "-show_entries",
                "packet=pts_time,dts_time", "-of", "json", str(path)]

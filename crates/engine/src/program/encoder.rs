@@ -156,7 +156,7 @@ fn configure_x264(element: &gst::Element, profile: &VideoProfile, interlaced: bo
     element.set_property_from_str("speed-preset", "superfast");
     // Disable scene-cut keyframes to keep GOP cadence steady; force-cfr holds frame timing.
     element.set_property_from_str("option-string", "scenecut=0:force-cfr=1");
-    // Signal CBR buffering parameters (HRD) and pad to constant rate.
+    // Signal CBR buffering parameters (HRD, Hypothetical Reference Decoder) and pad to constant rate.
     element.set_property_from_str("nal-hrd", "cbr");
     Ok(())
 }

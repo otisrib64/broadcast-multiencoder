@@ -364,6 +364,7 @@ impl Ingest {
             .caps()
             .and_then(|caps| gst_video::VideoInfo::from_caps(caps).ok());
         let Some(info) = info else { return };
+        // Runs after deinterlacing, so deinterlaced 1080i is expected to be progressive here.
         let expects_interlaced = self.interlaced && !self.deinterlace;
         if info.is_interlaced() != expects_interlaced {
             self.monitor.set_degraded(Some(format!(

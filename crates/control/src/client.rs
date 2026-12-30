@@ -82,7 +82,6 @@ impl EngineClient {
         })
     }
 
-    /// Returns the program ID this client expects the engine to serve.
     pub fn program_id(&self) -> &str {
         &self.program_id
     }

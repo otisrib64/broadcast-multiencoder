@@ -14,10 +14,10 @@ pub const MAX_DELAY_MS: u32 = 10_000;
 /// Independent configurable audio and video delays for a program (milliseconds).
 ///
 /// Applied by `Fanout` to *encoded* access units, so 10 s of 1080p59.94 costs megabytes
-/// (6 Mbps x 10 s = 7.5 MB) instead of the 1.8 GB raw frames would need. Changing delays online
-/// inserts silent AAC frames across the forward gap on audio (video leaves a timestamp gap) when
-/// lengthened, or drops units until Decoding Timestamp (DTS) passes the last sent timestamp
-/// (resuming video on a keyframe) when shortened; queued units are never overtaken.
+/// (6 Mbps x 10 s = 7.5 MB) instead of the 1.8 GB raw frames would need. Lengthening audio
+/// inserts silent AAC frames across the forward gap (video leaves a timestamp gap). Shortening
+/// drops units until Decoding Timestamp (DTS) passes the last sent time, resuming video on a
+/// keyframe; queued units are never overtaken.
 ///
 /// Warning: because of `#[serde(default)]`, omitting `video_ms` or `audio_ms` in
 /// `PATCH /api/v1/programs/{id}/delays` resets the omitted field to `0` (full replacement).

@@ -12,7 +12,8 @@ const PAT_TABLE_ID: u8 = 0x00;
 const PMT_TABLE_ID: u8 = 0x02;
 const MAX_SECTION_LEN: usize = 1024;
 const CRC_LEN: usize = 4;
-/// MPEG-1/2 audio, ADTS AAC, LATM AAC, AC-3, E-AC-3.
+/// Stream types: 0x03 MPEG-1 audio, 0x04 MPEG-2 audio, 0x0F ADTS AAC, 0x11 LATM AAC,
+/// 0x81 AC-3, 0x87 E-AC-3.
 const AUDIO_STREAM_TYPES: [u8; 6] = [0x03, 0x04, 0x0F, 0x11, 0x81, 0x87];
 
 /// DVB (Digital Video Broadcasting) sends these as private data and names the codec in a descriptor.
@@ -61,6 +62,7 @@ impl SectionAssembler {
         if !starts_section {
             return [self.append(payload), None];
         }
+        // `pointer` gives the byte offset before the new section starts (`tail` finishes the previous section).
         let parts = payload
             .split_first()
             .and_then(|(pointer, rest)| rest.split_at_checked(usize::from(*pointer)));
@@ -149,6 +151,7 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
 /// Program clock reference in 27 MHz ticks (33-bit 90 kHz base and 9-bit extension in `0..=299`),
 /// if the packet carries a valid one.
 fn clock_reference(packet: &[u8]) -> Option<u64> {
+    // 0x20: adaptation field present; packet[4]: adaptation length; 0x10: PCR flag.
     let has_adaptation = packet[3] & 0x20 != 0;
     let has_reference = has_adaptation && packet[4] >= 7 && packet[5] & 0x10 != 0;
     let extension = has_reference.then(|| u64::from(be16(packet, 10) & 0x01FF))?;
@@ -195,7 +198,7 @@ impl ProgramMapReader {
                 continue;
             }
             let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
-            // The sender's receiver marked it as damaged: not even its PID can be trusted.
+            // 0x80: Transport Error Indicator (TEI); the packet is damaged, so even its PID is untrusted.
             if packet[1] & 0x80 != 0 {
                 at += PACKET_LEN;
                 continue;
@@ -219,7 +222,9 @@ impl ProgramMapReader {
         if pid != PAT_PID && Some(pid) != self.pmt_pid {
             return None;
         }
+        // 0x40: Payload Unit Start Indicator (PUSI).
         let starts_section = packet[1] & 0x40 != 0;
+        // Adaptation-field control bits: 01 = payload only, 11 = adaptation field then payload.
         let payload = match (packet[3] >> 4) & 0b11 {
             0b01 => &packet[4..],
             0b11 => packet.get(5 + usize::from(packet[4])..)?,

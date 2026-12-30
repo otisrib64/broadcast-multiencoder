@@ -22,7 +22,7 @@ pub enum AlarmCode {
     EngineUnreachable,
     /// No decoded video frames are arriving from the input.
     InputLost,
-    /// Format or scan-type mismatch (DeckLink `format_error` takes precedence over `InputLost`),
+    /// Format or scan-type mismatch (DeckLink format errors take precedence over `InputLost`),
     /// missing audio track, or unsupported MPEG-TS PID (Packet Identifier).
     InputDegraded,
     /// The audience sees the slate (backup still/black) or a frozen picture instead of live input.
@@ -270,7 +270,7 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
     // One alarm for both; the last one wins a tie, and the stops matter more.
     found.extend(unsaved.max_by_key(|alarm| alarm.severity));
     found.extend(status.destinations.iter().filter_map(|destination| {
-        // An SRT listener waits for receivers to pull; zero failures means none connected yet.
+        // Zero failures means nothing failed yet (e.g., first attempt or waiting listener).
         let severity = if destination.failures_total == 0 {
             Severity::Warning
         } else {

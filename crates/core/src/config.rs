@@ -1,8 +1,8 @@
 //! Parse one program before starting input, encoders and destinations.
 //! Start at `ProgramConfig::from_yaml_str` for parsing and validation.
 //! Fields ending in `_env` name environment variables read at engine startup.
-//! Names start with an uppercase ASCII letter or underscore. Subsequent
-//! characters can also be digits.
+//! Names start with an uppercase ASCII letter or underscore and contain only
+//! uppercase ASCII letters, digits, or underscores.
 //! The schema also covers settings reserved for future use. The engine checks
 //! which inputs and encoder settings it can run in `bme-engine`'s `ensure_supported`.
 
@@ -407,7 +407,8 @@ pub struct DestinationConfig {
     pub audio_format: Option<AudioLayout>,
     /// Optional fixed SRT transport rate in kbps. Must cover video plus audio
     /// and at least 5% overhead. None selects variable transport rate. Fixed
-    /// muxrate can push PCR ahead of decoding time (`bme-engine` warns on startup).
+    /// muxrate can push the stream clock (PCR, Program Clock Reference) ahead of
+    /// decoding time (`bme-engine` warns on startup).
     #[serde(default)]
     pub transport_bitrate_kbps: Option<u32>,
     /// Explicit stereo mixes in delivery order. RTMP and Enhanced RTMP permit one track.
@@ -430,7 +431,6 @@ pub enum AudioLayout {
 }
 
 impl AudioLayout {
-    /// Number of stereo tracks generated for this layout.
     pub fn stereo_pairs(self) -> u16 {
         match self {
             Self::Aac4x2 => 4,

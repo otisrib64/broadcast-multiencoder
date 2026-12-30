@@ -78,7 +78,7 @@ docker build -f docker/Dockerfile.qa \
   -t broadcast-multiencoder:qa .
 ```
 
-The production image ([`Dockerfile.engine`](../docker/Dockerfile.engine)) rebuilds an LGPL-only FFmpeg from source and installs [`docker/zero-gpl-gate.sh`](../docker/zero-gpl-gate.sh) as `/usr/local/bin/bme-zero-gpl-gate`, running it during build so no GPL or nonfree codec library enters the image. Never redistribute the QA image: it includes GPL test tools (`x264enc`, `ffmpeg`) and MediaMTX (an open-source local SRT/RTMP media server used for demo and tests).
+The production image ([`Dockerfile.engine`](../docker/Dockerfile.engine)) rebuilds an LGPL-only FFmpeg from source and installs [`docker/zero-gpl-gate.sh`](../docker/zero-gpl-gate.sh) as `/usr/local/bin/bme-zero-gpl-gate`. It runs the gate during build so no GPL or nonfree codec library enters the image. Never redistribute the QA image: it includes GPL test tools (`x264enc`, `ffmpeg`) and MediaMTX.
 
 Verify the Zero-GPL gate and CLI binaries inside the production image:
 
@@ -152,6 +152,7 @@ docker run --rm --network host --user 0 \
 # `--user 0` and `-v /var/run/docker.sock` let the QA container invoke `docker run` to spawn the
 # production engine container; `run.py` populates IN_PORT, IN_URL, IN_PASS, SRT_URL, SRT_PASS,
 # RTMP_URL, RTMP_KEY, BME_API_TOKEN, and BME_STATE_DIR.
+# `--network host` shares loopback ports; `-v /tmp/e2e:/tmp/e2e` keeps paths identical across host and child container.
 # CI passes `--skip-thread-stall` to skip `ptrace` thread-stall tests (attaching/pausing an encoder
 # thread to simulate a hang; restricted on default CI runners) and `crash_recovery`.
 mkdir -p /tmp/e2e
@@ -169,13 +170,13 @@ Useful `run.py` options and environment variables:
 
 | Option or variable | Default | Purpose |
 |---|---|---|
-| `--encoder` | `x264` | Choose `x264`, `openh264`, or `nvenc`. Controls which scenarios register and whether B-frames or interlaced preserve are enabled. Pass `--gpus all` (NVIDIA Container Toolkit) when running `nvenc` in the QA container |
-| `--jobs` | `1` | Run multiple scenarios in parallel; each needs about 3 CPU cores |
-| `--skip-thread-stall` | off | Skip `hanging_encoder` (pauses `encode0:src` 150 ms to verify `output_buffer` smoothing), `stuck_encoder` (pauses `encode0:src` 20 s to verify watchdog exit within 10 s), and `crash_recovery` (`SIGKILL` restart, corrupt stop-state file, and `stay_off_air` checks) |
+| `--encoder` | `x264` | `x264`, `openh264`, or `nvenc`. Selects registered scenarios, B-frames, and interlaced support. Pass `--gpus all` when running `nvenc` in Docker |
+| `--jobs` | `1` | Parallel scenario count; each needs about 3 CPU cores |
+| `--skip-thread-stall` | off | Skips `hanging_encoder` (150 ms pause on `encode0:src`), `stuck_encoder` (20 s pause verifying watchdog exit within 10 s), and `crash_recovery` (`SIGKILL` restart, corrupt stop file, `stay_off_air` — uses `SIGKILL`, not `ptrace`) |
 | `BME_ENGINE` | `bme-engine` | Engine binary or wrapper command line (split with `shlex.split`) |
-| `BME_E2E_HEIGHT` | `1080` | Progressive feed height; CI uses `720` on small runners. Interlaced scenarios always use `1080i` |
-| `BME_E2E_OUT` | `out/e2e` | Directory for cached synthetic feeds, logs, and recordings |
-| `BME_TEST_FIXED_RATE` | unset | Set to `1` to add a constant `transport_bitrate_kbps` muxrate to the SRT output and assert average muxrate in `check_transport` |
+| `BME_E2E_HEIGHT` | `1080` | Progressive feed height (CI uses `720`). Interlaced scenarios always use `1080i` |
+| `BME_E2E_OUT` | `out/e2e` | Directory for cached feeds, logs, and recordings |
+| `BME_TEST_FIXED_RATE` | unset | Set to `1` to add `transport_bitrate_kbps` to SRT output and check average muxrate |
 
 Hardware qualification (NVENC, combinations, far-end, density, endurance, HDR VUI, and picture quality) is documented in [`bench/README.md`](../bench/README.md).
 
@@ -187,7 +188,7 @@ End-to-end scenarios live under [`tests/e2e/`](../tests/e2e/). Edit these files 
 2. **Checks (only if needed):** add shared assertions in [`tests/e2e/checks.py`](../tests/e2e/checks.py). Every check calls `report.check(label, ok, detail)` instead of raising, so all checks in a scenario run and report together.
 3. **Scenario function:** add `def my_scenario(rig: Rig, report: Report) -> None` in [`tests/e2e/run.py`](../tests/e2e/run.py). Use `rig` helpers (`on_air`, `start_sender`, `wait_live`, `command`, `request`, `signal`, `events`) and finish with `finish(report, rig)` to verify a clean `SIGTERM` exit and zero secret leaks in `engine.log`.
 4. **Register the scenario:** add an entry to `available` in `scenarios(encoder)` in [`tests/e2e/run.py`](../tests/e2e/run.py) as `(fn, rig_kwargs)`.
-   - `rig_kwargs` passes keyword options to `Rig.__init__` (`interlaced`, `deinterlace`, `bframes`, `recovery_ms`, `record_rtmp`, `network`, `has_rollover`, `is_contribution`, `calls_sender`, `is_output_listener`, `keeps_state`, `srt_codec`, `rtmp_codec`, `channels`).
+   - `rig_kwargs` passes keyword options to `Rig.__init__` in [`tests/e2e/rig.py`](../tests/e2e/rig.py) (`interlaced`, `deinterlace`, `bframes`, `recovery_ms`, `record_rtmp`, `network`, `has_rollover` for 33-bit PCR wrap, `is_contribution` for 4:2:2 10-bit interlaced input, `calls_sender`, `is_output_listener`, `keeps_state`, `srt_codec`, `rtmp_codec`, `channels`).
    - Gate encoder-specific scenarios with `if encoder == "nvenc":`, `if encoder == "x264":`, or `if bframes:`. OpenH264 sets `bframes = 0`.
    - Each scenario gets an isolated block of 10 consecutive TCP/UDP ports starting at `BASE_PORT` (`21000`).
 5. **Run it:** `python3 tests/e2e/run.py --encoder <enc> my_scenario`. Run inside the QA image unless `gst-launch-1.0`, `mediamtx`, `ffmpeg`/`ffprobe`, `numpy`, and `x264` (if needed) are installed on the host.
@@ -204,9 +205,9 @@ Configuration is parsed with `#[serde(deny_unknown_fields)]`, so typos fail at s
 5. **Consume the setting:** read it from the appropriate module under [`crates/engine/src/`](../crates/engine/src/) (`input/`, `program/`, `output/`, or `state/`). See the [engine map](architecture.md#inside-the-engine).
 6. **API exposure (if readable in status or changeable live):**
    - Update `EngineStatus` or `EngineCommand` in [`crates/core/src/contracts.rs`](../crates/core/src/contracts.rs).
-   - Handle the command in [`crates/engine/src/engine.rs`](../crates/engine/src/engine.rs). In [`crates/engine/src/api.rs`](../crates/engine/src/api.rs), `wait_for_stops` waits for disk **only** on stop-state commands (`Start`, `Stop`, `Destination`); audio-mapping commands (`SetGain`, `SetAudioMapping`, `ResetAudioMapping`) intentionally skip the disk wait so emergency mutes never block on storage.
+   - Handle the command in [`crates/engine/src/engine.rs`](../crates/engine/src/engine.rs). In [`crates/engine/src/api.rs`](../crates/engine/src/api.rs), `wait_for_stops` waits for disk only on stop-state commands (`Start`, `Stop`, `Destination`). Audio commands intentionally skip this wait so emergency mutes never block on storage.
    - Add or update the route in [`crates/control/src/api.rs`](../crates/control/src/api.rs) (and `target_destinations` in [`crates/control/src/store.rs`](../crates/control/src/store.rs) if it targets a destination).
-   - Update [`crates/control/openapi.yaml`](../crates/control/openapi.yaml) and [`docs/api.md`](api.md). The integration test `serves_every_operation_of_the_openapi_document` in [`crates/control/tests/api_integration.rs`](../crates/control/tests/api_integration.rs) runs under `cargo test --workspace` and checks that every OpenAPI operation is wired in the router.
+   - Update [`crates/control/openapi.yaml`](../crates/control/openapi.yaml) and [`docs/api.md`](api.md). `serves_every_operation_of_the_openapi_document` in [`crates/control/tests/api_integration.rs`](../crates/control/tests/api_integration.rs) verifies every OpenAPI route is wired (skipping `/api/v1/events/stream`).
 7. **Examples and docs:** update affected files in [`config/examples/`](../config/examples/) (CI runs `bme-engine validate` on every file there) and document the field in [`docs/configuration.md`](configuration.md). Add unit tests in `crates/core` and `crates/engine`.
 
 ## Add an alarm

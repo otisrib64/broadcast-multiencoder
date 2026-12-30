@@ -136,8 +136,7 @@ impl ProgramConfig {
                 format!("must be in {INPUT_RESERVE_MS:?}"),
             ));
         }
-        // Each input is expanded onto the shared bus before addition. Duplicate targets
-        // would let two sources feed the same program channel.
+        // `route_to_bus` writes directly without mixing at ingest, so two sources cannot share a target.
         let mut routed = HashSet::with_capacity(input.audio_map.len());
         for entry in &input.audio_map {
             validate_channel(entry.to)?;

@@ -218,7 +218,7 @@ impl Fanout {
         let stream = streams
             .entry(unit.stream)
             .or_insert_with(|| self.open_stream(unit.stream));
-        // The first sound counts from where it would be without any delay.
+        // Zero-delay retimed DTS (+TIMELINE_ORIGIN_NS - AAC_PRIMING_NS), matching `stream.retimer.last_dts()`.
         let undelayed_ns = unit.stamp.dts + TIMELINE_ORIGIN_NS - AAC_PRIMING_NS;
         let last_dts = stream.retimer.last_dts();
         let sent_until_ns = last_dts.unwrap_or(undelayed_ns - AAC_FRAME_NS);

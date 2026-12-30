@@ -462,7 +462,7 @@ const NEVER_REQUESTED: u64 = u64::MAX;
 struct KeyframePace {
     last_ms: AtomicU64,
     /// A deferred request needs an answer. The next group of pictures (GOP)
-    /// may be up to 25 s away.
+    /// may be up to 25 s away (`MAX_GOP_FRAMES = 600` frames at 24 fps).
     is_owed: AtomicBool,
 }
 
@@ -637,7 +637,8 @@ pub fn read_f32(buffer: &gst::BufferRef) -> Option<Vec<f32>> {
     Some(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
-/// Locks ignoring poisoning: release builds abort on panic, so state is never torn.
+/// Locks ignoring poisoning: release builds abort on panic, so state is never torn
+/// in release; debug/test builds can unwind and poison.
 pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()

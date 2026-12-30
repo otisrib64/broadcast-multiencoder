@@ -38,7 +38,8 @@ from transport import analyze_timeline
 BASE_PORT: Final[int] = 21000
 # Stride of ports per scenario; `rig.py` assigns `+0..+5` (in, srt, api, rtmp, 2 relay ports) and leaves `+6..+9` unused.
 PORTS_PER_SCENARIO: Final[int] = 10
-# At most 30 ms of round trip: SRT needs a window of 4 round trips (`docs/outputs-srt-rtmp.md`), and the output has 120 ms.
+# Up to 30 ms worst-case RTT (2 x (5 + 10) ms): SRT needs 4 RTTs (`docs/outputs-srt-rtmp.md`).
+# Default output window is 120 ms; `rig.py` raises it to 300 ms when `network` is enabled.
 BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
 # Duration (s) the encoder thread is frozen in `stuck_encoder` (longer than `ENCODER_STALL_MS` + release limit).
 STUCK_S: Final[float] = 20
@@ -484,12 +485,10 @@ def stuck_encoder(rig: Rig, report: Report) -> None:
 
 
 def pace_through(rig: Rig, disturb: Callable[[Rig], None]) -> float:
-    """Disturbs the signal five times; returns by how much the pace of the output changed, in ms.
+    """Disturbs the signal five times and returns peak-to-peak `arrival_ms - pts_ms` spread (ms).
 
-    What it proves: peak-to-peak spread of `(arrival_ms - pts_ms)` across the
-    disturbed window. Unit: ms. Blind spots: relies on `pace.py` (buffer-level
-    arrival times and PTS order, so scenarios run with `bframes=0`); raises
-    `ValueError` if no pictures arrive after `started_ms`.
+    Relies on `pace.py` (buffer-level arrival times, PTS order so B-frames stay 0).
+    Raises `ValueError` if no pictures arrive after the disturbance starts.
     """
     started_ms = time.monotonic() * 1000
     for _ in range(5):
@@ -593,7 +592,7 @@ def private_sound(rig: Rig, report: Report) -> None:
 
 
 def latm_sound(rig: Rig, report: Report) -> None:
-    """AAC in LATM is decoded. It used to end the whole input, picture included, over and over."""
+    """AAC in LATM is decoded without restarting the input session."""
     signal_feed = latm_sound_feed()
     capture = on_air(rig)
     rig.start_sender(16, signal_feed)

@@ -6,8 +6,8 @@ use bme_core::SrtLinkStatus;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-#[derive(Clone, Copy)]
 /// Media direction selects the packet counters independently of who connected.
+#[derive(Clone, Copy)]
 pub enum Side {
     Sender,
     Receiver,

@@ -13,7 +13,6 @@ use crate::config::RestartPolicy;
 use crate::delay::{DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 
-/// Canonical internal audio sample rate across all buses (Hz).
 pub const CANONICAL_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
 /// AAC frame length; also the FFmpeg AAC encoder priming delay (leading filter-warmup samples
 /// emitted before real audio, 21.333 ms at 48 kHz).
@@ -29,13 +28,13 @@ pub const MAX_RAMP_MS: u32 = 5_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IngestHealth {
-    /// Video age `< 500 ms`, `format_error` and `degraded` are `None`, and every mapped audio
+    /// Video age `< 500 ms`, no format or degradation error is active, and every mapped audio
     /// track delivered within `1 s` (coded silence counts).
     Locked,
     /// Format or scan-type mismatch, missing audio, or an unsupported stream degraded ingest.
     Degraded { reason: String },
     /// No video frame yet, or none for at least 500 ms. `since_ms` is an elapsed age in ms,
-    /// unlike `Alarm.since_ms` and `EngineLink::Unreachable.since_ms` (Unix timestamps).
+    /// unlike `Alarm.since_ms` (a Unix timestamp).
     Lost { since_ms: u64 },
 }
 
@@ -148,7 +147,7 @@ pub enum DestinationAction {
 pub struct LivenessMetrics {
     /// Milliseconds since the last decoded input frame; `None` until the first frame arrives.
     pub input_last_frame_age_ms: Option<u64>,
-    /// Age (ms) of the oldest video encoder's last output packet; `None` until all produce one.
+    /// Age (ms) since fan-out last received a video unit from the oldest profile; `None` until all send one.
     pub encoded_last_packet_age_ms: Option<u64>,
     /// `true` while the backup slate image (or black) is on air.
     pub contingency_slate_active: bool,
@@ -157,7 +156,8 @@ pub struct LivenessMetrics {
     pub contingency_freeze_active: bool,
     /// Total ingest sessions opened since engine start (monotonic).
     pub ingest_sessions_total: u64,
-    /// Input frames dropped for arriving late, too far ahead, or overflowing the raw queue.
+    /// Input frames rejected for excessive lead (`> 3 s`), arriving past `reserve_ms` (late frames
+    /// with a free slot still play), or overflowing the raw queue.
     pub ingest_frames_dropped_total: u64,
     /// Input audio blocks that arrived late or too far ahead of the program clock.
     pub ingest_audio_late_total: u64,
@@ -212,8 +212,9 @@ pub struct OutputBufferStatus {
     pub enabled: bool,
     /// Configured buffer margin in ms (`20..=2_000`).
     pub ms: u32,
-    /// EMA (`1/60`) wait time (ms) for `StreamKey::Video(0)` only, excluding configured delay;
-    /// `0.0` when disabled. Multiplexer wait makes total added latency slightly smaller.
+    /// Exponential moving average (~1 s at 60 fps) wait time (ms) for the first video profile only,
+    /// excluding configured delay. Clears when fan-out applies a delay or output-buffer change (not
+    /// a process restart); multiplexer wait makes total added latency slightly smaller.
     pub holding_ms: f64,
     /// Shortest wait since the buffer or delays were set; negative: something left late.
     /// `None` until measured (buffer enabled, after 5 s warm-up).
@@ -250,9 +251,9 @@ pub struct DestinationStatus {
     pub state: DestinationState,
     pub bytes_sent_total: u64,
     pub failures_total: u64,
-    /// Access units (single encoded video/audio frames) dropped while congested (whole GOP tails,
-    /// never mid-GOP holes), awaiting a keyframe, before the first RTMP keyframe on a rebased
-    /// session, or refused by the muxer adapter.
+    /// Access units (single encoded video/audio frames) dropped while the gate is closed (before the
+    /// first keyframe or whole GOP tails while congested, never mid-GOP holes), for negative shifted
+    /// timestamps on a rebased RTMP session, or when refused by the muxer adapter.
     pub dropped_units_total: u64,
     /// Absent for RTMP and while nothing is connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,10 +267,11 @@ pub enum PreviousRun {
     /// The first run, or no `BME_STATE_DIR` to remember it in.
     #[default]
     Unknown,
-    /// Previous run exited cleanly after shutdown.
     Clean,
     /// The engine gave up and said why.
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
     /// It ended without a word: killed, crashed, or the power went out.
     Interrupted,
 }
@@ -277,11 +279,9 @@ pub enum PreviousRun {
 /// What a restart does, and what the last one was about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryStatus {
-    /// Configured startup behavior (`resume` or `stay_off_air`).
     pub on_restart: RestartPolicy,
     /// Persistence state for stopped destinations (reuses `MappingStorage` via `StopStore`).
     pub stops: MappingStorage,
-    /// Outcome recorded for the previous engine process run.
     pub previous_run: PreviousRun,
 }
 
@@ -327,8 +327,8 @@ pub struct EngineStatus {
 ///
 /// `Start`, `Stop`, and `Destination` signal destination threads asynchronously (HTTP waits up to
 /// 1 s for stop persistence). `SetDelays` and `SetOutputBuffer` enqueue onto the fan-out thread.
-/// `SetContingency`, `SetGain`, `SetAudioMapping`, and `ResetAudioMapping` apply in-process (the
-/// audio ones also queue an async state-file write).
+/// `SetContingency` and the audio commands apply in-process; audio commands also queue an async
+/// state-file write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum EngineCommand {

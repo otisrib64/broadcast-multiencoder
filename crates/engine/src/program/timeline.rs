@@ -8,8 +8,8 @@ pub const NS_PER_MS: i64 = 1_000_000;
 /// Added to every timestamp so B-frame DTS and AAC priming never go negative.
 pub const TIMELINE_ORIGIN_NS: i64 = 1_000 * NS_PER_MS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Two times for one encoded picture or audio frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
     /// When to present the picture or play the sound, in nanoseconds.
     pub pts: i64,
@@ -27,8 +27,8 @@ impl Stamp {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
 /// Fan-out decision for one encoded unit after applying the stream delay.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Retimed {
     Emit(Stamp),
     /// The timeline has not passed what was already sent.

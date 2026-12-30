@@ -27,9 +27,7 @@ const PAGE_BYTES: usize = 1024 * 1024;
 pub struct Event {
     /// Grows by one with each event of the process, from 1. Callers pass 0; `record` assigns it.
     pub id: u64,
-    /// Unix time in milliseconds.
     pub at_ms: u64,
-    /// Severity level (`INFO`, `WARN`, or `ERROR`).
     pub level: Level,
     /// Operation name (serialized on the wire as `"type"`).
     #[serde(rename = "type")]
@@ -37,7 +35,6 @@ pub struct Event {
     /// The program it is about, when the process looks after several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    /// Operation-specific JSON fields.
     pub details: Map<String, Value>,
 }
 

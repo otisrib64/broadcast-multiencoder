@@ -8,8 +8,8 @@ use bme_core::ContingencyMode;
 /// A gap longer than this restarts the recovery confirmation window.
 const CONTINUITY_GAP_MS: u64 = 250;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Picture selection requested for the program mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnAir {
     Live,
     Freeze,
@@ -46,7 +46,6 @@ impl Contingency {
         }
     }
 
-    /// Current operator override or automatic control.
     pub fn mode(&self) -> ContingencyMode {
         self.mode
     }
@@ -140,8 +139,8 @@ impl Contingency {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Identifies which mixer is reporting its next output position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Medium {
     Video,
     Audio,

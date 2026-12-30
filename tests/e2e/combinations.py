@@ -258,13 +258,10 @@ destinations:
 
 
 def check_picture(report: Report, name: str, capture: Path, case: Case, codec: str) -> None:
-    """Checks codec, pixel dimensions, and monotonic uninterrupted video/audio timelines.
+    """Checks codec, 16:9 raster, and uninterrupted video/audio timelines.
 
-    What it proves: output matches target codec and 16:9 raster, with no
-    timestamp regressions or gaps beyond `period_ms + FLV_ROUNDING_MS` (allowing
-    even silence-fill spacing during an opening audio delay).
-    Units: pixels; ms. Blind spots: does not inspect decoded pixel quality,
-    color range, scan-type flags, or A/V sync.
+    Allows `FLV_ROUNDING_MS` (1 ms) on top of nominal period (or even silence-fill
+    steps during an opening audio delay). Does not check pixel quality, scan flags, or sync.
     """
     check_codec(report, name, capture, codec)
     shown = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
@@ -293,13 +290,10 @@ def has_steady_steps(timestamps: tuple[float, ...], opening_s: float, opening_ms
 
 
 def check_delay(report: Report, name: str, capture: Path, case: Case, marker_ms: float = 1000) -> None:
-    """A picture can only move by whole frames, of the input and of the output.
+    """Checks measured audio-minus-video offset matches `audio_ms - video_ms` modulo `marker_ms`.
 
-    What it proves: measured audio-minus-video offset matches configured
-    `audio_ms - video_ms` modulo `marker_ms` across at least three markers.
-    Unit: ms. Tolerance: `< 1000 / min(output_rate, input_rate)` ms (one frame
-    of the slower rate). Blind spots: wrapping modulo `marker_ms` hides errors
-    equal to a whole number of marker periods; checks position 0 only.
+    Needs at least three matched markers, each within one frame of the slower rate
+    (input or output). Wrapping modulo `marker_ms` hides whole-period errors; checks position 0 only.
     """
     video_ms, audio_ms = case.delays
     # The meter pairs each flash with the nearest beep, so a longer delay shows less whole periods.

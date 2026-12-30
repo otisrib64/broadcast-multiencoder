@@ -39,7 +39,7 @@ Every command answers with the new state of the program.
 | `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination. `reconnect` does nothing to one that is stopped |
 | `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
 | `GET /programs/{id}/audio/mapping` | | The mapping on air ([below](#audio-mapping)) |
-| `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings at once |
+| `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings of **listed** destinations; omitted ones keep theirs |
 | `DELETE /programs/{id}/audio/mapping` | | Goes back to the program file |
 
 Bring the commentary (channel 5) down 6 dB on the left side of one destination, over 200 ms:
@@ -76,7 +76,7 @@ The state of each program has `input_sync`, which says how well the input keeps 
 |---|---|
 | `av_offset_ms` | Distance between sound and picture that the engine adds right now. Positive: the sound is late. The delays you configured are not included |
 | `jitter_ms` | How uneven the arrivals of the last second were |
-| `level` | `attention` from 20 ms apart (or one frame, if longer) or with arrivals 50 ms uneven, `alert` from twice that distance. It returns to `steady` after 5 calm seconds, and every change is in the log |
+| `level` | `attention` from 20 ms apart (or one frame, if longer) or with arrivals 50 ms uneven; `alert` from twice that offset (never jitter alone). It returns to `steady` after 5 calm seconds, and every change is in the log |
 | `frames_skipped_total`, `frames_repeated_total` | Single frames skipped or shown twice to follow the clock of the sender |
 | `clock_jumps_total` | Corrections too large to spread over time: each one is a visible skip |
 
@@ -172,7 +172,7 @@ This covers the changes of single gains too. Delays and the slate still go back 
 | `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart, while the input is on air |
 | `state_not_saved` | warning, critical | A restart would lose the audio mapping or stopped destinations (`warning`, including when `BME_STATE_DIR` is unset and storage is `disabled`), or fail to keep stopped destinations off air (`critical`, when storage is `failed`). Also `warning` when the disk takes more than 1 s to save |
 
-An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred.
+An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred (`input_sync` takes 8 s total: 5 s calm in `SyncAlarm` plus 3 s here).
 
 ## Events
 
@@ -238,7 +238,7 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 
 `bme_input_srt_packets_dropped` and `bme_destination_srt_packets_dropped` count packets that the network lost for good since the connection began. If they grow, use a longer SRT `latency`: about four times `rtt_ms`.
 
-`bme_ingest_frames_dropped_total` counts frames that arrived too late or did not fit the queue. It does not count the single frames skipped to follow a sender whose clock runs fast. `audio_peak_dbfs`, `recovery.*`, `srt.latency_ms`, and `srt.packets_retransmitted` are not exported to Prometheus.
+`bme_ingest_frames_dropped_total` counts frames rejected for excessive lead (`> 3 s`), frames that arrived past `input.reserve_ms` (which may still be accepted if their slot is free), and frames dropped from full raw queues. It does not count single frames skipped to follow a fast sender clock. `audio_peak_dbfs`, `recovery.*`, `srt.latency_ms`, and `srt.packets_retransmitted` are not exported to Prometheus.
 
 ## The engine's own API
 
@@ -246,7 +246,10 @@ Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1
 
 ## Integration and failure contract
 
-Use the v1 paths and tolerate new JSON fields. Read program, ingest, contingency and destination states separately. A healthy HTTP endpoint only proves that the process answered. A missing peak array on an older engine means no measurement. Read `liveness.contingency_freeze_active` alongside `contingency_slate_active`. A false value on a legacy peer cannot establish live video.
+- Use the v1 paths and tolerate new JSON fields.
+- Read program, ingest, contingency, and destination states separately. A healthy HTTP endpoint only proves the process answered.
+- Treat a missing `audio_peak_dbfs` array on an older engine as no measurement.
+- Read `liveness.contingency_freeze_active` alongside `contingency_slate_active`; `false` on a legacy peer cannot establish live video.
 
 ```bash
 curl --fail-with-body -H "$AUTH" "$API/programs/pgm1"

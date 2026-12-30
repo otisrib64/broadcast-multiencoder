@@ -3,7 +3,6 @@
 //! Fan-out takes the session lock to queue encoded units. Streaming threads
 //! feed a muxer, which combines picture and sound for the network sink.
 //! The destination worker monitors bytes sent and reconnects after a stall.
-//! A keyframe lets a receiver start decoding without earlier pictures.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -188,8 +187,8 @@ impl UnitConsumer for Inlet {
             0
         };
         let stamp = unit.stamp.shifted(-origin);
-        // Audio that precedes the first keyframe of a rebased session.
-        // Both presentation time (PTS) and decode time must fit the unsigned output clock.
+        // Pre-keyframe audio was dropped by `Gate::AwaitingKeyframe` above; this drops
+        // units after the first keyframe whose shifted PTS or DTS would go negative.
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;

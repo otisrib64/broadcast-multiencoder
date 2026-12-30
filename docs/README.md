@@ -1,5 +1,7 @@
 # Documentation
 
+New to broadcasting? Start with the [glossary](glossary.md) and [How it works](../README.md#how-it-works).
+
 ## Operators
 
 | I want to | Read |

@@ -39,9 +39,9 @@ pub struct MappingStore {
 
 impl MappingStore {
     /// Read synchronously at startup and return the initial mix. An unreadable file
-    /// leaves configured routes in use and is left untouched. `None` disables disk
-    /// storage. When readable, queues a startup probe write asynchronously (does not block on disk).
-    /// Failure to start the background writer aborts setup.
+    /// leaves configured routes in use and skips the startup probe write (a later `save`
+    /// overwrites it). `None` disables disk storage. Failure to start the background
+    /// writer aborts setup.
     pub fn open(
         state_dir: Option<&Path>,
         program_id: &str,
@@ -137,7 +137,8 @@ fn read(path: &Path) -> Result<Option<SavedMapping>> {
     Ok(Some(saved))
 }
 
-/// The mapping to start with, and whether the file may be replaced: not one that nobody could read.
+/// Returns the starting mapping and whether to write it back at once. An unreadable file is
+/// left alone here, but the next live change replaces it.
 fn restore(path: &Path, configured: &AudioMapping) -> (AudioMapping, bool) {
     let mut mapping = configured.clone();
     let saved = match read(path) {

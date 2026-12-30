@@ -29,7 +29,7 @@ const TAG_LENGTH_LEN: usize = 4;
 type FourCc = [u8; 4];
 const AV1: FourCc = *b"av01";
 const HEVC: FourCc = *b"hvc1";
-/// The metadata property followed by the AMF0 number type marker (`0x00`, not a C terminator).
+/// `videocodecid` followed by the AMF0 number type marker (`0x00`, not a C terminator).
 const CODEC_PROPERTY: &[u8] = b"videocodecid\0";
 
 struct Obu<'a> {
@@ -39,6 +39,7 @@ struct Obu<'a> {
     payload: &'a [u8],
 }
 
+/// Unsigned LEB128 integer decoder (7 data bits per byte, MSB continuation flag).
 fn leb128(data: &[u8]) -> Option<(usize, usize)> {
     let mut value = 0;
     for (index, byte) in data.iter().take(4).enumerate() {
@@ -90,7 +91,7 @@ fn sequence_header(unit: &[u8]) -> Option<Obu<'_>> {
 fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     const VERSION_1: u8 = 0x81;
     const CHROMA_420: u8 = 0b0000_1100;
-    /// Reduced still picture, timing info, and display delay move the level elsewhere.
+    // Reduced still picture, timing info, and display delay move the level elsewhere.
     const OPTIONAL_FIELDS: u32 = 0b0000_1110 << 24;
     const HIGHEST_LEVEL_WITHOUT_TIER: u32 = 7;
 
@@ -154,6 +155,7 @@ fn rewrite_tag(tag: &mut Vec<u8>, codec: FourCc) {
                 .position(|window| window == CODEC_PROPERTY);
             let value = property.map(|at| at + CODEC_PROPERTY.len());
             if let Some(value) = value.and_then(|at| tag.get_mut(at..at + 8)) {
+                // AMF0's only numeric type is big-endian IEEE 754 `f64`.
                 value.copy_from_slice(&f64::from(u32::from_be_bytes(codec)).to_be_bytes());
             }
         }
@@ -169,7 +171,7 @@ fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
     if kinds & 0x0f != CODEC_ID_AVC {
         return;
     }
-    // Sequence start, coded frames, and sequence end are 0, 1, and 2 in both.
+    // Enhanced RTMP packet types match legacy AVC: 0 = sequence start, 1 = coded frames, 2 = sequence end.
     // `0x70` preserves the lower 3 bits of the FLV frame type (keyframe = 1, inter = 2).
     let mut header = vec![IS_ENHANCED | (kinds & 0x70) | packet_type];
     header.extend_from_slice(&codec);

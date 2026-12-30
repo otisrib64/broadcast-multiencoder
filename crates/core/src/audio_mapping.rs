@@ -68,7 +68,6 @@ pub enum MappingStorage {
 /// Persistence state and current live audio mappings reported in `EngineStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMappingStatus {
-    /// Disk persistence status for the audio mapping file.
     pub storage: MappingStorage,
     /// Current mapping of every destination in configuration order.
     pub destinations: Vec<DestinationMapping>,
@@ -87,7 +86,6 @@ fn merge_repeated(side: &[ChannelContribution]) -> Vec<ChannelContribution> {
     for next in side {
         match merged.iter_mut().find(|c| c.channel == next.channel) {
             Some(first) => {
-                // Convert dB to linear amplitude to add gains, then convert back to dB.
                 let sum = 10f64.powf(first.gain_db / 20.0) + 10f64.powf(next.gain_db / 20.0);
                 first.gain_db = 20.0 * sum.log10();
             }

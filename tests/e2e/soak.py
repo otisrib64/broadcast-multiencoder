@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs engines for hours and checks every second of their SRT output, while things fail around them.
 
-Usage: soak.py --out DIR [--encoder nvenc|x264|openh264] [--seconds S] [--fault-every S]
+Usage: soak.py --out DIR [--encoder nvenc|x264|openh264] [--channels 8|16] [--seconds S] [--fault-every S] [--deep-every N] [--deep-seconds S]
 
   steady   nothing fails
   fast     its sender's clock runs 100 ppm fast
@@ -155,13 +155,10 @@ class Station:
                 shutil.copy(path, self.log.out / f"{self.role.name}_{index}.ts")
 
     def _transport_failures(self, path: Path) -> list[str]:
-        """Check MPEG-TS continuity, PCR (Program Clock Reference) pacing, and stream DTS steps.
+        """Checks MPEG-TS continuity, PCR gap <= 40.5 ms (tighter than `checks.py`), and DTS steps.
 
-        Proves: zero continuity errors, no PES (Packetized Elementary Stream) arriving behind PCR,
-        PCR gap <= 40.5 ms (tighter than checks.py's MAX_PCR_GAP_MS = 100.0 ms) with zero
-        regressions, and monotonic video/audio DTS steps within `period_ms + 1 ms`.
-        Unit: errors/regressions (count), ms.
-        Blind spots: checks only SRT output (RTMP is not recorded); does not decode frames or audio.
+        Checks SRT only (RTMP is not recorded); requires zero continuity errors, zero
+        late PES packets, zero PCR regressions, and DTS steps within `period_ms + 1` ms.
         """
         ts = analyze_transport(path)
         failures = [] if ts.continuity_errors == 0 else [f"{ts.continuity_errors} continuity errors"]
@@ -178,14 +175,10 @@ class Station:
         return failures
 
     def _content_failures(self, path: Path, index: int) -> list[str]:
-        """Decode a `deep_seconds` slice to check A/V sync (position 0) and all channel tones.
+        """Checks A/V sync (position 0, within ±`MAX_SYNC_ERROR_MS` = 21 ms) and all channel tones.
 
-        Proves: at least 3 interior marker pairs within ±MAX_SYNC_ERROR_MS (21 ms) and all
-        expected stereo AAC pairs pass analyze_channels.py.
-        Unit: ms (sync), Hz/dBFS (channels).
-        Blind spots: segment 0 is always skipped (`and index` in `_check`), samples only
-        `deep_seconds` of one segment every `deep_every` segments, checks A/V sync on audio
-        position 0 only, and skips segments overlapping recent faults.
+        Needs at least three interior marker pairs in a `deep_seconds` slice. Segment 0
+        and segments overlapping recent faults are skipped.
         """
         sample = cut(path, 3, self.deep_seconds, f"deep_{index % 4}.ts")
         # The cut may separate the first or last flash from its beep.
@@ -296,12 +289,10 @@ def take_sample(stations: list[Station], log: Log, started: float) -> dict[str, 
 
 
 def judge(first: dict[str, dict], last: dict[str, dict], elapsed_s: float, log: Log) -> dict:
-    """Evaluate soak pass/fail from logged problems and counter deltas between `first` and `last`.
+    """Evaluates soak pass/fail from logged problems and counter deltas between `first` and `last`.
 
-    Proves: non-faulty stations had zero destination failures, no input session restarts, and
-    dropped frames within `expected_from_clock * 1.2 + 3`; faulty station had zero SRT failures.
-    Does not assert `process_rss_bytes`, `process_open_fds`, or `audio_clipped_samples_total`
-    (those are recorded in `samples.jsonl` and in `summary.json` under `first`/`last`, not checked).
+    Allows clock-explained frame drops (`expected * 1.2 + 3`) on non-faulty stations and
+    requires zero SRT failures everywhere. RSS, FD count, and clipping are logged only.
     """
     problems = list(log.problems)
     for role in ROLES:

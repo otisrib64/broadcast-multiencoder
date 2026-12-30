@@ -30,12 +30,9 @@ from aac_priming import (  # noqa: E402
 )
 from channels import CHANNEL_FREQUENCIES_HZ, TONE_VOLUME_LINEAR  # noqa: E402
 
-# Output video scan mode: "p" for progressive frames, "i" for interlaced (two fields per frame).
 Format = Literal["p", "i"]
 
-# Samples per audio source buffer (480 samples = 10 ms at 48 kHz).
 SAMPLES_PER_BUFFER: Final[int] = 480
-# Sync marker beep frequency (Hz) summed into channel 1.
 BEEP_FREQUENCY_HZ: Final[float] = 3_000.0
 # Sync marker beep duration (ns; 40 ms).
 BEEP_DURATION_NS: Final[int] = 40_000_000
@@ -95,7 +92,6 @@ def positive_float(value: str) -> float:
 
 
 def create_parser() -> argparse.ArgumentParser:
-    """Build the command-line argument parser for sender.py."""
     parser = argparse.ArgumentParser(description="Synthetic 16-channel SRT sender")
     parser.add_argument(
         "--destination",
@@ -171,7 +167,6 @@ def calculate_counts(config: Config) -> BufferCounts:
 
 
 def output_rate(video_format: Format) -> tuple[int, int]:
-    """Return the rational output frame rate `(num, den)` in frames per second."""
     return (60_000, 1_001) if video_format == "p" else (30_000, 1_001)
 
 
@@ -207,12 +202,10 @@ def pair_selection_matrix(pair: int) -> str:
 
 
 def video_description(config: Config, counts: BufferCounts) -> str:
-    """Build the GStreamer video branch feeding `ts_mux.sink_256` (PID 256).
+    """Builds the GStreamer video branch feeding `ts_mux.sink_256` (PID 256).
 
-    Encodes 16:9 BT.709 (the standard HD color space) H.264 at 8 Mbps with a 1-second GOP
-    (Group of Pictures, i.e., keyframe interval: 60 frames at 59.94p, 30 at 29.97i).
-    Uses `config-interval=-1` so H.264 SPS/PPS headers (Sequence and Picture Parameter
-    Sets, the decoder configuration needed to start decoding) repeat on every keyframe.
+    Encodes 16:9 BT.709 H.264 at 8 Mbps with a 1 s GOP (60 frames at 59.94p, 30 at
+    29.97i). `config-interval=-1` repeats SPS/PPS headers on every keyframe.
     """
     raster = f"width={config.height * 16 // 9},height={config.height}"
     caps_p = (
@@ -240,6 +233,7 @@ def video_description(config: Config, counts: BufferCounts) -> str:
             "x264enc tune=zerolatency speed-preset=ultrafast threads=2 "
             f"bitrate=8000 key-int-max={keyint}{interlaced}",
             "h264parse config-interval=-1",
+            # Annex B byte stream, 1 coded frame (access unit) per buffer.
             "video/x-h264,stream-format=byte-stream,alignment=au",
             "queue name=video_output_queue",
             "ts_mux.sink_256",
@@ -291,11 +285,9 @@ def audio_sources_description(counts: BufferCounts) -> list[str]:
 
 
 def audio_outputs_description() -> list[str]:
-    """Return GStreamer branches splitting the 16-channel bus into 8 stereo AAC-LC tracks.
+    """Builds eight stereo AAC-LC branches (192 kbps, PIDs 257..264) with priming compensation.
 
-    Each pair is encoded at 192 kbps and muxed into MPEG-TS PIDs 257..264 with an
-    `identity` element placed right after `avenc_aac` for priming compensation.
-    Uses channel-mask 0x3 (standard stereo L+R) rather than 0x0 (unpositioned mono/16ch caps).
+    Uses stereo channel-mask `0x3` (L+R) instead of unpositioned `0x0`.
     """
     caps = (
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2,"
@@ -360,7 +352,6 @@ def link_channels_to_interleave(pipeline: Gst.Pipeline) -> None:
 
 
 def get_element(pipeline: Gst.Pipeline, name: str) -> Gst.Element:
-    """Return the named element from `pipeline`, or raise RuntimeError if missing."""
     element = pipeline.get_by_name(name)
     if element is None:
         raise RuntimeError(f"missing element {name}")
@@ -430,7 +421,6 @@ def schedule_markers(
 
 
 def log_markers(markers_ns: tuple[int, ...]) -> None:
-    """Write scheduled marker timestamps and durations to stderr for inspection."""
     for index, pts in enumerate(markers_ns, start=1):
         print(
             f"marker {index}: pts={pts} ns ({pts / Gst.SECOND:.6f} s), "

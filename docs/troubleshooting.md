@@ -7,9 +7,9 @@ Diagnostic entries for failures proven by the engine, control service, and field
 ### Container refuses to start with `BME_REQUIRE_GPU=1`
 
 - **Symptom:** The engine container exits immediately before loading the program file.
-- **What the API or log shows:** JSON error on stderr with `"operation": "preflight"` and one of `"nvidia-smi unavailable with BME_REQUIRE_GPU=1"`, `"NVIDIA GPU inaccessible (check Container Toolkit / cgroupfs #48)"`, or `"GStreamer NVENC plugin (nvcudah264enc/nvh264enc) unavailable"`.
-- **Cause:** `docker/entrypoint.sh` blocks startup when `BME_REQUIRE_GPU=1` and the GPU or NVENC plugins are missing. On Linux servers using Docker with systemd cgroups, `systemctl daemon-reload` can remove GPU access from running containers.
-- **What to do:** Run `bench/host_preflight.sh`. Verify the NVIDIA driver and NVIDIA Container Toolkit are installed, and switch Docker to `native.cgroupdriver=cgroupfs` as described in [preparing a Linux server](hardware.md#preparing-a-linux-server). Note that the preflight check does not verify free NVENC sessions; confirm session capacity separately.
+- **What the API or log shows:** JSON error on stderr with `"operation": "preflight"` and one of `"nvidia-smi unavailable with BME_REQUIRE_GPU=1"`, `"NVIDIA GPU inaccessible (check Container Toolkit / cgroupfs #48)"` (NVIDIA Container Toolkit issue #48, a systemd cgroups bug), or `"GStreamer NVENC plugin (nvcudah264enc/nvh264enc) unavailable"`.
+- **Cause:** `docker/entrypoint.sh` blocks startup when `BME_REQUIRE_GPU=1` and the GPU or NVENC plugins are missing. With systemd cgroups, `systemctl daemon-reload` can remove GPU access from running containers.
+- **What to do:** Run `bench/host_preflight.sh`. Confirm the NVIDIA driver and Container Toolkit are installed. Switch Docker to `native.cgroupdriver=cgroupfs` as described in [preparing a Linux server](hardware.md#preparing-a-linux-server). Preflight does not check free NVENC sessions; verify session capacity separately.
 
 ### Unknown field or typo in program file
 
@@ -48,15 +48,15 @@ Diagnostic entries for failures proven by the engine, control service, and field
 
 - **Symptom:** Startup fails immediately when resolving endpoints.
 - **What the API or log shows:** `"operation": "bme_engine"` with `environment variable is not set`, `SRT passphrase must have 10 to 79 characters`, `must start with srt://`, `parameter '...' is missing '='`, or `must start with rtmp:// or rtmps://`.
-- **Cause:** A `*_env` variable is missing/empty, a literal secret was typed instead of an uppercase variable name, an SRT passphrase is outside 10–79 characters, or an SRT URI has a bare query key without `=`, a `#` fragment, quotes, or whitespace.
-- **What to do:** Set the named environment variable with a 10–79 character passphrase for SRT. Fix SRT URIs so every query parameter uses `key=value` (for example `?mode=caller&latency=300`). Never put secrets in the YAML file.
+- **Cause:** A `*_env` variable is missing or empty, a literal secret was typed instead of an uppercase variable name, or an SRT passphrase is outside 10–79 bytes (UTF-8 byte length; the error message says `"characters"`). SRT URIs also fail on a bare query key without `=`, a `#` fragment, quotes, or whitespace.
+- **What to do:** Set the named environment variable (10–79 bytes for SRT passphrases). Use `key=value` for every SRT query parameter (e.g., `?mode=caller&latency=300`). Never put secrets in YAML.
 
 ### Encoder `bframes`, `lookahead`, `preset`, or `tune` rejected
 
 - **Symptom:** Startup fails on video profile settings, or a GPU exits when initializing the encoder.
 - **What the API or log shows:** `this encoder takes at most N` (for `bframes` or `lookahead`), `expected p1 to p7`, `expected hq, ll, or ull`, or `<element>: '<value>' is invalid for <property>`.
 - **Cause:** Encoder limits are: `nvenc` allows up to 7 B-frames and 32 lookahead frames; `x264` allows 16 and 250; `openh264` allows 0 for both. Some NVIDIA cards accept fewer B-frames for H.265 than the general limit, so the engine fails during element setup.
-- **What to do:** Lower `bframes` or `lookahead` to fit the encoder and GPU card. Keep `preset` (`p1`–`p7`) and `tune` (`hq`, `ll`, `ull`) populated even on CPU encoders.
+- **What to do:** Lower `bframes` or `lookahead` to fit the encoder and GPU card. Keep `preset` and `tune` populated on CPU encoders (any string is accepted because CPU encoders skip the `p1`–`p7` / `hq`–`ll`–`ull` value checks).
 
 ### Startup refuses non-loopback bind without token
 
@@ -71,8 +71,8 @@ Diagnostic entries for failures proven by the engine, control service, and field
 
 - **Symptom:** Outputs carry only the slate (or black when no slate PNG is set).
 - **What the API or log shows:** `input_last_frame_age_ms` stays `null`, `ingest_health` is `lost`, and alarms `input_lost` (critical) and `not_live` are active. `input_srt` is absent.
-- **Cause:** Firewall blocks the UDP port, both ends are configured as `caller` (or both as `listener`), the port is not published with `/udp` in Docker, or the SRT passphrases do not match (SRT refuses mismatched passphrases without explaining why).
-- **What to do:** Verify one side is `listener` and the other is `caller`, open the UDP port on the listener (and publish `/udp` in Compose), confirm both passphrases match identically (10–79 characters), and check latency units (milliseconds in both `latency_ms` and this engine's `srt://` URIs, and in vMix; microseconds in OBS and FFmpeg). See [Three traps](connecting.md#three-traps).
+- **Cause:** Firewall blocks the UDP port, both ends use `caller` (or both `listener`), Docker lacks `/udp`, or SRT passphrases do not match. SRT rejects mismatched passphrases without explaining why.
+- **What to do:** Set one side to `listener` and the other to `caller`. Open and publish the UDP port (`/udp` in Compose). Confirm identical 10–79 UTF-8 byte passphrases (error text says `"characters"`). Check latency units: milliseconds in `latency_ms`, this engine's `srt://` URIs, and vMix; microseconds in OBS and FFmpeg. See [Three traps](connecting.md#three-traps).
 
 ### SRT input disconnects every 2 s, 5 s, or 8 s
 
@@ -81,14 +81,14 @@ Diagnostic entries for failures proven by the engine, control service, and field
   - `"client connected but sent nothing for 5000 ms"` — a peer connected and sent no bytes.
   - `"sender silent for 2000 ms"` — a connected sender stopped sending data.
   - `"connected but no decodable video for 8000 ms"` — bytes arrived, but no video frame decoded.
-- **Cause:** The engine drops idle or silent SRT callers so a replacement sender can take the listener slot, and tears down sessions that deliver no decodable video (wrong codec, no keyframes, or corrupted transport).
-- **What to do:** For 5 s/2 s timeouts, check the sender's network path and restart the sender. For 8 s timeouts, verify the sender delivers H.264 or H.265 in MPEG-TS with a 1–2 s keyframe interval. Confirm an appropriate decoder exists if sending 4:2:2 or 10-bit video (RTX 40 cards decode 4:2:2 and 10-bit H.264 on CPU).
+- **Cause:** The engine drops idle or silent callers so a replacement sender can take the listener slot. It also tears down sessions that produce no decodable video (wrong codec, no keyframes, or corrupt transport).
+- **What to do:** For 5 s/2 s timeouts, check the sender's network path and restart the sender. For 8 s timeouts, send H.264 or H.265 in MPEG-TS with a 1–2 s keyframe interval. Confirm a decoder exists for 4:2:2 or 10-bit video (RTX 40 decodes 4:2:2 and 10-bit H.264 on CPU).
 
 ### `input_degraded` from scan-type mismatch or unsupported PID
 
 - **Symptom:** Video may still play, but `ingest_health` reports `degraded`.
 - **What the API or log shows:** Alarm `input_degraded` (warning) with reason `"input is interlaced, configuration expects progressive"`, `"input is progressive, configuration expects interlaced"`, or `"unsupported stream <kind> on PID 0x<hex> ignored"`.
-- **Cause:** Incoming stream scan type does not match the program file, or the MPEG-TS PMT declares a codec the engine ignores (for example AC-3, E-AC-3, or Opus). Ignored audio PIDs still occupy their track index so later languages do not shift.
+- **Cause:** Incoming stream scan type does not match the program file, or the MPEG-TS PMT declares a codec the engine ignores (for example AC-3, E-AC-3, or Opus). Ignored PIDs matching known audio stream types or descriptors (`psi.rs`) still occupy their track index so later languages do not shift.
 - **What to do:** Match `input.video.format` (and `video_profiles.<name>.interlaced`) to the actual incoming signal. Configure the sender to output AAC (ADTS or LATM/LOAS) or MPEG-1/2 audio at 48 kHz.
 
 ### Missing DeckLink plugin, hardware, or device permissions
@@ -102,8 +102,8 @@ Diagnostic entries for failures proven by the engine, control service, and field
 
 - **Symptom:** Experimental DeckLink capture stays on slate/freeze or drops incoming frames.
 - **What the API or log shows:** Alarm `input_degraded` (warning) with reason `"expected <format>, received <caps>"`. When signal drops without a caps change, `ingest_health` becomes `lost` and `input_lost` fires.
-- **Cause:** The configured `input.video.format` does not match the SDI signal detected by `decklinkvideosrc`. `build_decklink` drops frames while incompatible and resets recovery on signal loss. DeckLink bypasses SRT inactivity timeouts (`2 s` / `5 s` / `8 s`), so a stalled driver without a bus error will not auto-reopen the session.
-- **What to do:** Verify the Blackmagic driver, Desktop Video duplex profile, and `device_number`. Match `input.video.format` to the physical SDI raster, scan type, and frame rate. Check physical cable lock and restart the engine if a stalled capture produces no bus error.
+- **Cause:** The configured `input.video.format` does not match the SDI signal detected by `decklinkvideosrc`. DeckLink capture drops frames while incompatible and resets recovery on signal loss. It bypasses SRT inactivity timeouts (`2 s` / `5 s` / `8 s`), so a stalled driver without a bus error will not auto-reopen.
+- **What to do:** Check the Blackmagic driver, Desktop Video duplex profile, and `device_number`. Match `input.video.format` to the physical SDI raster, scan type, and frame rate. Check cable lock and restart the engine if capture stalls without a bus error.
 
 ### 1080i combing on movement
 
@@ -131,9 +131,9 @@ Diagnostic entries for failures proven by the engine, control service, and field
 ### A/V drift or uneven arrivals (`input_sync`)
 
 - **Symptom:** Sound and picture drift apart or arrivals become bursty.
-- **What the API or log shows:** `"operation": "input_sync"`, alarm `input_sync` (`warning` at `attention`, `critical` at `alert`), and `input_sync.av_offset_ms`, `jitter_ms`, `clock_jumps_total`, `frames_skipped_total`, `frames_repeated_total`. Note: Prometheus `bme_input_av_offset_ms` drops the sign (absolute value only); read the JSON API to tell whether audio is late (positive) or early (negative).
-- **Cause:** `attention` fires when `|av_offset_ms| >= max(20 ms, 1 frame)` or `jitter_ms >= 50 ms`; `alert` fires at twice the offset threshold. It clears after 5 calm seconds. Large `jitter_ms` or `clock_jumps_total` indicates an unsteady sender (such as FFmpeg reading a file) or a network stall exceeding `input.reserve_ms`.
-- **What to do:** Use a sender with a steady hardware clock for on-air feeds. Raise `input.reserve_ms` (default 150 ms, up to 1000 ms) for unsteady senders, and check `input_sync.av_offset_ms` in JSON. Stray future timestamps log `"operation": "stray_timestamp"` and are stripped automatically by `StampGuard`. Note that `input_sync` measures only offset added by the engine; use a flash/beep test to verify source sync.
+- **What the API or log shows:** `"operation": "input_sync"`, alarm `input_sync` (`warning` at `attention`, `critical` at `alert`), and `input_sync.av_offset_ms`, `jitter_ms`, `clock_jumps_total`, `frames_skipped_total`, `frames_repeated_total`. Prometheus `bme_input_av_offset_ms` drops the sign (absolute value only). Use the JSON API to tell late audio (positive) from early audio (negative).
+- **Cause:** `attention` fires when `|av_offset_ms| >= max(20 ms, 1 frame)` or `jitter_ms >= 50 ms`. `alert` fires at twice the offset threshold (never on jitter alone). It clears after **8 s total** (5 s calm in `SyncAlarm` plus 3 s clear hold in `AlarmBook`), and resets immediately when leaving live video. Large `jitter_ms` or `clock_jumps_total` signals an unsteady sender (like FFmpeg reading a file) or a stall exceeding `input.reserve_ms`.
+- **What to do:** Use a steady hardware clock for on-air feeds. Raise `input.reserve_ms` (default 150 ms, up to 1000 ms) for unsteady senders. Stray future timestamps log `"operation": "stray_timestamp"` and are stripped by `StampGuard`. `input_sync` measures only offset added by the engine; use a flash/beep test to check source sync.
 
 ### Clipped audio samples (`audio_clipped_samples_total`)
 
@@ -155,7 +155,7 @@ Diagnostic entries for failures proven by the engine, control service, and field
 
 - **Symptom:** A destination cycles through `connecting` and `reconnecting`, while other destinations keep streaming unaffected.
 - **What the API or log shows:** Alarm `destination_down` (warning when `failures_total == 0`, critical once a failure occurs), `"operation": "destination_state"`, and `last_error_redacted` containing one of:
-  - `"connect timeout"` (10 s timeout for callers; 60 s if starved — meaning at least one source queue is empty while the gate is open, or all queues are empty while the gate is closed, e.g. waiting for a delay line or first keyframe)
+  - `"connect timeout"` (10 s timeout for callers; 60 s if waiting for media — for example, while a delay line fills up or before the first keyframe, when at least one source queue is empty while the gate is open, or all queues are empty while closed)
   - `"peer stopped accepting data"` (connected, but zero bytes accepted for 5 s)
   - `"Unacceptable TLS certificate"` (on `rtmps://`)
   - `"'publish' cmd failed"` (RTMP server refused the stream)
@@ -174,13 +174,15 @@ Diagnostic entries for failures proven by the engine, control service, and field
 
 - **Symptom:** Receiver sees skipped video seconds while other destinations stay clean.
 - **What the API or log shows:** `dropped_units_total` (Prometheus `bme_destination_dropped_units_total`) rises on the affected destination.
-- **Cause:** The destination gate closes when queued video reaches at or above 2 s or total queued bytes reach at or above 64 MiB. It drops whole GOP tails (never mid-GOP holes) and reopens on a keyframe once queued duration drains to 500 ms or below and total bytes drop below 64 MiB. Audio arriving before the first keyframe of a rebased RTMP session (timestamps reset relative to zero after reconnect), or units refused by the Enhanced FLV muxer (`"operation": "unit_refused"`), also increment `dropped_units_total`.
+- **Cause:**
+  - The destination gate starts closed (`AwaitingKeyframe`), dropping pre-keyframe audio until the first keyframe opens it. Once open, it closes when queued video reaches 2 s or queued bytes reach 64 MiB, dropping whole GOP tails (never mid-GOP holes). It reopens on a keyframe once drained to 500 ms or below and under 64 MiB.
+  - Other increments of `dropped_units_total`: units arriving after the first keyframe of a rebased RTMP session whose shifted `pts`/`dts` would be negative, or units refused by Enhanced FLV (`"operation": "unit_refused"`).
 - **What to do:** Check bandwidth and receiver throughput on that single destination. Confirm `gop_frames` is reasonable (for example 120 at 59.94 fps = 2 s) so recovery waits are short.
 
 ### SRT packet drops and picture glitches
 
 - **Symptom:** Periodic macroblocking (blocky squares in compressed video) or brief audio cutouts over SRT without disconnecting.
-- **What the API or log shows:** `packets_dropped` (Prometheus `bme_input_srt_packets_dropped` or `bme_destination_srt_packets_dropped`) rises. `packets_lost` and `packets_retransmitted` (exposed in the JSON API, not Prometheus) alone are normal over the internet when recovered in time.
+- **What the API or log shows:** `packets_dropped` (Prometheus `bme_input_srt_packets_dropped` or `bme_destination_srt_packets_dropped`) rises. `packets_lost` (Prometheus `bme_input_srt_packets_lost` or `bme_destination_srt_packets_lost`) and `packets_retransmitted` (JSON API only, not Prometheus) alone are normal over the internet when recovered in time.
 - **Cause:** The SRT latency window is too short for the RTT and loss rate (below 4× RTT), or Linux kernel UDP socket buffers are too small.
 - **What to do:** Set SRT `latency` to at least 4× `rtt_ms` (double it above 5% loss; see [Choosing the SRT window](outputs-srt-rtmp.md#choosing-the-srt-window)). Raise kernel UDP buffers on the host:
   ```bash
@@ -192,7 +194,7 @@ Diagnostic entries for failures proven by the engine, control service, and field
 
 - **Symptom:** Hardware MPEG-TS receiver drops frames or drifts out of sync when a still scene becomes busy.
 - **What the API or log shows:** `"operation": "unsafe_fixed_muxrate"` warning logged at startup with `"risk": "PCR may lead decode timestamps"`.
-- **Cause:** With `transport_bitrate_kbps` set, `mpegtsmux` emits null-padded constant-muxrate bursts per frame, and PCR can run up to about 1 s ahead of decode timestamps on scene transitions.
+- **Cause:** With `transport_bitrate_kbps` set, `mpegtsmux` emits null-padded constant-muxrate bursts per frame. When a calm scene jumps to a busy one, filler packets carry the stream clock ahead of the next coded frame's decode timestamp, so PCR can run up to about 1 s ahead.
 - **What to do:** Remove `transport_bitrate_kbps` from the destination unless the receiver strictly requires constant-rate MPEG-TS. See [Transport](outputs-srt-rtmp.md#transport).
 
 ## State and recovery
@@ -214,9 +216,9 @@ Diagnostic entries for failures proven by the engine, control service, and field
 ### Corrupt or unreadable `<program_id>.audio-mapping.json`
 
 - **Symptom:** After a restart, saved live audio mappings do not return, and `state_not_saved` may fire.
-- **What the API or log shows:** `"operation": "audio_mapping_ignored"` naming the file path. If the JSON is unreadable or has an unknown version, `audio_mapping.storage` is `failed` and alarm `state_not_saved` (warning) is raised. If the file parses but one destination is missing from the config, changed in the config, or invalid, only that destination logs `audio_mapping_ignored` while other valid destinations restore.
-- **Cause:** Corrupted/truncated file or unsupported `version` field (the engine leaves the damaged file untouched as evidence and refuses to overwrite it), or an edit to the program file or destination list.
-- **What to do:** Inspect the damaged file in `BME_STATE_DIR` if you need to recover old mappings, then move/remove it so the engine can save new changes cleanly (or re-apply overrides via `PUT /api/v1/programs/{id}/audio/mapping`).
+- **What the API or log shows:** `"operation": "audio_mapping_ignored"` naming the file path. If JSON is unreadable or has an unknown version, `audio_mapping.storage` is `failed` and `state_not_saved` (warning) fires. If one destination is missing, changed in config, or invalid, only that destination logs `audio_mapping_ignored` while other valid destinations restore.
+- **Cause:** Corrupt/truncated file or unsupported `version` field (the engine leaves the damaged file untouched at startup until an operator explicitly saves a new mapping), or an edit to the program file or destination list.
+- **What to do:** Inspect the damaged file in `BME_STATE_DIR` if you need old mappings, then move or remove it so new changes save cleanly. You can also re-apply overrides via `PUT /api/v1/programs/{id}/audio/mapping`.
 
 ### Program file edit overrides saved live audio mapping
 
@@ -228,7 +230,11 @@ Diagnostic entries for failures proven by the engine, control service, and field
 ### Engine exits due to encoder stall or full fan-out queue
 
 - **Symptom:** The engine container exits and restarts (if a restart policy is set). On the next start, `engine_started` logs at `WARN` level with `previous_run` set to `failed` or `interrupted`.
-- **What the API or log shows:** `"operation": "bme_engine"` with `"encoder <key> stopped producing packets"` (no packet for 5 s after running, or 15 s startup grace), `"encoded distribution queue exhausted or closed"` (16,384-unit fan-out channel filled), or `"program pipeline: <error>"`. If pipeline teardown hangs in a GPU driver during exit, logs show `"operation": "release_stuck"` and the process calls `_exit(1)` after 7 s on normal shutdown (or 2 s after a failure). If a state write is still in progress, it waits until 9 s total (or 5 s after a failure) before calling `_exit(1)`.
+- **What the API or log shows:** `"operation": "bme_engine"` with:
+  - `"encoder <key> stopped producing packets"` — no packet for 5 s after running (15 s startup grace).
+  - `"encoded distribution queue exhausted or closed"` — 16,384-unit fan-out channel filled.
+  - `"program pipeline: <error>"` — fatal GStreamer pipeline error.
+  After a failure, the 2 s watchdog starts before `engine.stop(5 s)` finishes, so `release_stuck` fires at 2 s even while workers drain (waiting up to 5 s total for in-flight state writes before `_exit(1)`). On normal shutdown, the 7 s `release_stuck` watchdog waits for teardown (up to 9 s total for state writes); if workers hang past the 5 s stop wait, the main thread calls `_exit(1)` directly without logging `release_stuck`.
 - **Cause:** A wedged video/AAC encoder, saturated fan-out thread, or fatal GStreamer pipeline error. The supervisor exits intentionally so the host service manager or Docker can restart the process cleanly.
 - **What to do:** Check GPU load, encoder density ([sizing](hardware.md#sizing)), driver health, and CPU headroom. Inspect `recovery.previous_run` in the API after restart.
 
@@ -267,9 +273,9 @@ Diagnostic entries for failures proven by the engine, control service, and field
 ### HTTP 502 / 503 and `engine_unreachable` alarm
 
 - **Symptom:** Control plane shows a program offline or commands fail.
-- **What the API or log shows:** Alarm `engine_unreachable` (raised by `bme-control`, never by the engine), `bme_engine_up == 0` in Prometheus, HTTP `502` (`engine unreachable: ...`), or HTTP `503` (`has no engine address configured`, or `shutting down` from the engine itself). Live Prometheus series for that program disappear while it is unreachable so dashboards never graph stale values.
-- **Cause:** Engine process is stopped, restarting, shutting down, timed out (1 s status poll, 3 s command), or answered with a different `program_id`.
-- **What to do:** Check the engine container/process status, logs, and `/healthz` endpoint (`/healthz` requires no token). Verify the `--engine` URL in `bme-control` uses plain `http://host:port` matching the engine's `program_id`. Read back state before retrying mutating commands.
+- **What the API or log shows:** Alarm `engine_unreachable` (raised by `bme-control`, never by the engine), `bme_engine_up == 0` in Prometheus, HTTP `502` (`engine unreachable: ...`), or HTTP `503` (`has no engine address configured` from `bme-control`, or `"the engine is ending: the command was not applied"` from the engine during shutdown). Live Prometheus series disappear while unreachable so dashboards never graph stale values.
+- **Cause:** Engine is stopped, restarting, shutting down, timed out (1 s status poll; up to 4 s for commands because `status()` runs first for 1 s before the 3 s `POST /v1/command`; up to 2 s for `config`/`info`), or answered with a different `program_id`.
+- **What to do:** Check engine status, logs, and `/healthz` (open without a token). Verify `--engine` uses plain `http://host:port` matching the engine's `program_id`. Read back state before retrying mutating commands.
 
 ### Missing log lines (`log_lines_dropped`)
 

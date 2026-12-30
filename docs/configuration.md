@@ -28,15 +28,15 @@ Program and destination IDs accept ASCII letters, digits, underscores and hyphen
 | `mode` | `listener` (default), `caller` | Wait for the sender, or call it |
 | `port_env` | variable name | UDP port, for `listener` |
 | `url_env` | variable name | `srt://` address, for `caller` |
-| `passphrase_env` | variable name | SRT encryption, 10 to 79 characters. Without it, anyone who reaches the port can feed the program |
-| `latency_ms` | default 300, up to 10000 | SRT window passed to `srtsrc`: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
+| `passphrase_env` | variable name | SRT encryption, 10 to 79 UTF-8 bytes (engine error text says `"characters"`). Without it, anyone who reaches the port can feed the program |
+| `latency_ms` | default 300, 0 to 10000 | SRT window passed to `srtsrc`: [at least 4 round trips](outputs-srt-rtmp.md#choosing-the-srt-window) |
 | `reserve_ms` | default 150, 100 to 1000 | How late a frame may arrive and still go on air. It costs latency only while part of the input is missing, or with the [output buffer](#output_buffer) on. Raise it for an unsteady sender |
 | `video.format` | `1080p5994`, `1080i5994`, `720p5994`, `1080i50`… | What the sender delivers |
 | `video.field_order` | `tff` (default), `bff` | Interlaced input only |
 | `video.color` | `bt709-limited` | HDR values parse, but the engine refuses them. Full-range and BT.601 input is converted |
 | `audio_map` | list | `track` (audio PIDs in ascending order, from 0, including tracks that the engine cannot decode), `channel` (inside the track, from 0), `to` (program channel, from 1) |
 
-The four-program example requires distinct `PGM1_SRT_IN_PASSPHRASE` through `PGM4_SRT_IN_PASSPHRASE` values in the environment. Match each sender and use 10–79 characters.
+The four-program example requires distinct `PGM1_SRT_IN_PASSPHRASE` through `PGM4_SRT_IN_PASSPHRASE` values in the environment. Match each sender and use 10–79 UTF-8 bytes.
 
 ## `channels`
 
@@ -93,7 +93,7 @@ Each profile is encoded **once**, however many destinations use it.
 | `codec` | `h264`, `h265`, `av1` | `h265` and `av1` need `nvenc`. [Which goes where](outputs-srt-rtmp.md#which-codec-goes-where) |
 | `encoder` | `nvenc`, `openh264`, `x264` | GPU; CPU; CPU in the test image only (GPL) |
 | `resolution` | `1920x1080` | |
-| `fps` | `60000/1001` | In **frames**: 1080i59.94 is `30000/1001` |
+| `fps` | `60000/1001` | In **frames**: `1080i59.94` uses `30000/1001` with `interlaced: preserve` (x264) or `60000/1001` with `interlaced: deinterlace` (NVENC/OpenH264) |
 | `interlaced` | `preserve`, `deinterlace` | On progressive inputs, `preserve` passes frames through without deinterlacing. 1080i input needs `deinterlace` on `nvenc` and `openh264` ([why](hardware.md#1080i)) |
 | `chroma` | `yuv420` | |
 | `rate_control` | `cbr`, `vbr` | `x264` and `openh264` accept only `cbr`. `cqp` is refused: it would ignore `bitrate_kbps` |
@@ -109,7 +109,7 @@ Each profile is encoded **once**, however many destinations use it.
 |---|---|
 | `id` | Used by the API and the metrics |
 | `protocol` | `srt`, `rtmp`, or `ertmp` (Enhanced RTMP, for H.265 and AV1) |
-| `url_env`, `key_env`, `passphrase_env` | Required `url_env` (SRT URIs without `latency`/`rcvlatency`/`peerlatency` default to `latency=300`); optional RTMP stream key and SRT passphrase |
+| `url_env`, `key_env`, `passphrase_env` | Required `url_env` (SRT URIs without `latency`, `rcvlatency` [local receive], or `peerlatency` [remote peer] default to `latency=300`); optional RTMP stream key and SRT passphrase |
 | `video_profile` | One of the profiles above |
 | `tracks` | The audio mix: see [Audio matrix](audio-matrix.md). RTMP takes one track |
 | `audio_format` | SRT-only shortcut without a mix: `aac-4x2` sends channels 1–8 as four stereo 192 kbps AAC tracks, `aac-8x2` sends 1–16 as eight |

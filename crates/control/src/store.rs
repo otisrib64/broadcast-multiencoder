@@ -37,7 +37,7 @@ pub enum ControlError {
     /// The command targeted a destination absent from the program config (mapped to HTTP 404).
     #[error("destination '{destination}' not found in program '{program}'")]
     DestinationNotFound {
-        /// Program ID from the request path.
+        /// Program ID from the request path or caller.
         program: String,
         /// Missing destination ID from the request path or body.
         destination: String,
