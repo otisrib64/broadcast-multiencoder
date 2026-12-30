@@ -1,4 +1,8 @@
-//! The recent past of this process, for whoever asks through the API: every log line is an event.
+//! Bounded in-memory event log exposed over HTTP and SSE by `bme-engine` and `bme-control`.
+//!
+//! Every `log_event` call appends to this process's `EventHistory`. `bme-control` polls
+//! each engine's `/v1/events` and copies entries into its own history, assigning local IDs.
+//! Readers clone `Arc<Event>` pointers and skip ahead via `missed` when evicted.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -18,18 +22,22 @@ const CAPACITY_BYTES: usize = 16 * 1024 * 1024;
 /// A page has at least one event, however large, so that a reader always advances.
 const PAGE_BYTES: usize = 1024 * 1024;
 
+/// One structured process event kept in `EventHistory` and emitted as JSON on stderr.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// Grows by one with each event of the process, from 1.
+    /// Grows by one with each event of the process, from 1. Callers pass 0; `record` assigns it.
     pub id: u64,
-    /// Unix time.
+    /// Unix time in milliseconds.
     pub at_ms: u64,
+    /// Severity level (`INFO`, `WARN`, or `ERROR`).
     pub level: Level,
+    /// Operation name (serialized on the wire as `"type"`).
     #[serde(rename = "type")]
     pub kind: String,
     /// The program it is about, when the process looks after several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
+    /// Operation-specific JSON fields.
     pub details: Map<String, Value>,
 }
 
@@ -38,6 +46,7 @@ pub struct Event {
 pub struct EventPage {
     /// Another value means another run of the process, whose ids start again.
     pub run_id: u64,
+    /// Oldest-first batch of matching events (at least one when available, capped by `PAGE_BYTES`).
     pub events: Vec<Arc<Event>>,
     /// Events after the requested one that are no longer kept.
     pub missed: u64,
@@ -49,13 +58,16 @@ pub struct EventPage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventQuery {
+    /// Return events with `id > after` (0 reads from the oldest retained event).
     pub after: u64,
     /// The `run_id` that `after` belongs to.
     pub run_id: Option<u64>,
+    /// Maximum events to return; defaults to 200 and clamps to `1..=2000`.
     pub limit: Option<usize>,
 }
 
 impl EventQuery {
+    /// Reads a bounded page from `history`, applying the default and maximum page size.
     pub fn read(&self, history: &EventHistory) -> EventPage {
         let limit = self.limit.unwrap_or(DEFAULT_PAGE).clamp(1, CAPACITY);
         history.page(self.after, self.run_id, limit)
@@ -68,6 +80,7 @@ struct Kept {
     bytes: usize,
 }
 
+/// Thread-safe ring buffer of recent events, capped by both count (2,000) and size (16 MiB).
 pub struct EventHistory {
     run_id: u64,
     kept: Mutex<Kept>,
@@ -81,6 +94,7 @@ pub fn history() -> &'static EventHistory {
     &HISTORY
 }
 
+/// Current wall-clock time as milliseconds since the Unix epoch (0 if before epoch).
 pub fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,12 +110,15 @@ impl EventHistory {
         }
     }
 
+    /// Unix timestamp captured when `EventHistory` is first created so clients detect restarts.
     pub fn run_id(&self) -> u64 {
         self.run_id
     }
 
-    /// Gives the event its id. Readers copy only pointers, so a media thread never waits for them.
+    /// Gives the event its id. Readers copy only `Arc` pointers under the lock to keep
+    /// contention short.
     pub fn record(&self, mut event: Event) {
+        // Measure before assigning `id` and outside the lock to keep contention short.
         let bytes = serde_json::to_string(&event).map_or(0, |text| text.len());
         let mut kept = self.lock();
         event.id = *self.latest.borrow() + 1;

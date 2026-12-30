@@ -1,14 +1,23 @@
+//! Best-effort pattern redaction for secrets appearing in URLs and error messages.
+//!
+//! Shared by `bme-engine` and `bme-control` before logging diagnostics or returning HTTP
+//! errors. Regex-only matching is fail-open on unrecognized patterns; in `bme-engine`,
+//! `settings::Redactor` first strips known configured secret values verbatim. Does not
+//! redact HTTP `Bearer` tokens (`BME_API_TOKEN`).
+
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 fn userinfo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // Greedy match handles literal '@' characters inside passwords.
     RE.get_or_init(|| Regex::new(r"(://)([^/\s\x22']+)@").expect("valid userinfo regex"))
 }
 
 fn srt_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // Matches bare and prefixed names (e.g. `srt_passphrase=`) and quoted values with spaces.
     RE.get_or_init(|| {
         Regex::new(r#"(?i)(passphrase|streamid)=("[^"]*"|'[^']*'|[^&\s"']+)"#)
             .expect("valid srt secret regex")
@@ -17,14 +26,15 @@ fn srt_secret_regex() -> &'static Regex {
 
 fn rtmp_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // Redacts up to whitespace or quotes after the RTMP app name or query marker.
     RE.get_or_init(|| {
         Regex::new(r"(?i)(rtmps?://[^/\s\x22']+/(?:[^/?\s\x22']+[/?])?)([^\s\x22']+)")
             .expect("valid rtmp key regex")
     })
 }
 
-/// Fail-closed redaction of RTMP/RTMPS stream keys, SRT passphrases/streamids,
-/// and embedded URL credentials before logging or returning errors.
+/// Redacts RTMP/RTMPS stream keys, SRT passphrases/streamids, and URL userinfo (`user:pass@`)
+/// by replacing them with `[REDACTED]`. Safe to call on arbitrary error text.
 pub fn redact_secrets(input: &str) -> String {
     let step1 = userinfo_regex().replace_all(input, "${1}[REDACTED]@");
     let step2 = srt_secret_regex().replace_all(&step1, "${1}=[REDACTED]");

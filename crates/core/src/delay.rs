@@ -1,3 +1,9 @@
+//! Per-stream encoded delay and output-buffer configuration, with bounds validation.
+//!
+//! `bme-engine`'s `Fanout` thread applies these settings to *encoded* access units
+//! (single compressed video or audio frames) before delivery to destinations. Holding
+//! compressed bytes instead of raw video keeps a 10 s delay in megabytes, not gigabytes.
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -7,13 +13,21 @@ pub const MAX_DELAY_MS: u32 = 10_000;
 
 /// Independent configurable audio and video delays for a program (milliseconds).
 ///
-/// Applied by the engine to *encoded* access units, so 10 s of 1080p59.94 costs
-/// megabytes (6 Mbps x 10 s = 7.5 MB) instead of the 1.8 GB raw frames would need.
+/// Applied by `Fanout` to *encoded* access units, so 10 s of 1080p59.94 costs megabytes
+/// (6 Mbps x 10 s = 7.5 MB) instead of the 1.8 GB raw frames would need. Changing delays online
+/// inserts silent AAC frames across the forward gap on audio (video leaves a timestamp gap) when
+/// lengthened, or drops units until Decoding Timestamp (DTS) passes the last sent timestamp
+/// (resuming video on a keyframe) when shortened; queued units are never overtaken.
+///
+/// Warning: because of `#[serde(default)]`, omitting `video_ms` or `audio_ms` in
+/// `PATCH /api/v1/programs/{id}/delays` resets the omitted field to `0` (full replacement).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelayConfig {
+    /// Delay added to encoded video streams (ms, `0..=MAX_DELAY_MS`).
     #[serde(default)]
     pub video_ms: u32,
+    /// Delay added to encoded audio tracks (ms, `0..=MAX_DELAY_MS`).
     #[serde(default)]
     pub audio_ms: u32,
 }
@@ -35,8 +49,8 @@ const OUTPUT_BUFFER_MS: std::ops::RangeInclusive<u32> = 20..=2_000;
 #[serde(deny_unknown_fields)]
 pub struct OutputBufferConfig {
     pub enabled: bool,
-    /// For the encoding time and for moments when the encoder hangs. The input reserve and the
-    /// frames that the encoder reorders are added to it.
+    /// Extra margin (ms) for encoding jitter and stalls. Also adds the input reserve (wait window
+    /// for late input frames) and frames reordered by the encoder (B-frames).
     #[serde(default = "default_output_buffer_ms")]
     pub ms: u32,
 }
@@ -55,6 +69,7 @@ impl Default for OutputBufferConfig {
 }
 
 impl OutputBufferConfig {
+    /// Checks that `ms` is within `20..=2_000`, even when `enabled` is `false`.
     pub fn validate(self) -> Result<(), CoreError> {
         if OUTPUT_BUFFER_MS.contains(&self.ms) {
             return Ok(());

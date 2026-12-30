@@ -1,4 +1,9 @@
-//! Which program channel each output position carries, for every destination.
+//! Which discrete program channels feed each stereo output track, for every destination.
+//!
+//! A discrete channel is one independent mono audio channel (`1..=64`) on the 48 kHz
+//! internal bus. Each destination carries one or more stereo tracks mixed from those
+//! channels. `bme-engine` validates live updates with this module before persisting
+//! them via `MappingStore` and ramping mixer gains without clicks.
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +11,7 @@ use crate::config::{AudioTrackMix, ChannelContribution, ProgramConfig};
 use crate::contracts::{validate_gain_db, validate_ramp_ms, AudioGainMatrix};
 use crate::error::CoreError;
 
+/// Default gain-ramp (ms) for `ResetAudioMapping` and omitted `AudioMappingUpdate.ramp_ms`.
 pub const DEFAULT_RAMP_MS: u32 = 20;
 
 /// Channels mixed into the two positions of one stereo track, as in the YAML `tracks`.
@@ -18,10 +24,12 @@ pub struct TrackMapping {
     pub right: Vec<ChannelContribution>,
 }
 
+/// Complete audio track mapping for one destination.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationMapping {
     pub id: String,
+    /// Stereo tracks in configured order; length is fixed while encoders are running.
     pub tracks: Vec<TrackMapping>,
 }
 
@@ -29,7 +37,9 @@ pub struct DestinationMapping {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioMappingUpdate {
+    /// Non-empty list of destinations to replace, each appearing at most once.
     pub destinations: Vec<DestinationMapping>,
+    /// Linear crossfade duration in ms (`0..=MAX_RAMP_MS`); defaults to `DEFAULT_RAMP_MS` (20 ms).
     #[serde(default = "default_ramp_ms")]
     pub ramp_ms: u32,
 }
@@ -38,20 +48,29 @@ fn default_ramp_ms() -> u32 {
     DEFAULT_RAMP_MS
 }
 
-/// Whether the live audio mapping or the list of stopped destinations would survive a restart.
+/// Whether persisted state would survive a restart.
+///
+/// Reused for both live audio mappings (`AudioMappingStatus.storage`, via `MappingStore`)
+/// and stopped destinations (`RecoveryStatus.stops`, via `StopStore`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MappingStorage {
-    /// The engine runs without a state directory.
+    /// The engine runs without a state directory (`BME_STATE_DIR` unset or empty).
     Disabled,
+    /// A snapshot is queued or being written on the background state-writer thread.
     Saving,
+    /// The latest snapshot has been atomically written to disk.
     Saved,
+    /// The last write failed, or an existing state file could not be read at startup.
     Failed,
 }
 
+/// Persistence state and current live audio mappings reported in `EngineStatus`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMappingStatus {
+    /// Disk persistence status for the audio mapping file.
     pub storage: MappingStorage,
+    /// Current mapping of every destination in configuration order.
     pub destinations: Vec<DestinationMapping>,
 }
 
@@ -68,6 +87,7 @@ fn merge_repeated(side: &[ChannelContribution]) -> Vec<ChannelContribution> {
     for next in side {
         match merged.iter_mut().find(|c| c.channel == next.channel) {
             Some(first) => {
+                // Convert dB to linear amplitude to add gains, then convert back to dB.
                 let sum = 10f64.powf(first.gain_db / 20.0) + 10f64.powf(next.gain_db / 20.0);
                 first.gain_db = 20.0 * sum.log10();
             }
@@ -107,6 +127,8 @@ fn validate_side(side: &[ChannelContribution], channels: u16) -> Result<(), Core
 }
 
 impl AudioMapping {
+    /// Builds the initial live mapping from `cfg`. Sums duplicate channels via `merge_repeated`
+    /// (unlike API updates via `replace`, which reject duplicates).
     pub fn from_config(cfg: &ProgramConfig) -> Self {
         let destinations = cfg
             .destinations
@@ -175,6 +197,8 @@ impl AudioMapping {
     }
 
     /// The mapping after changing one gain. A muted channel leaves the mapping.
+    ///
+    /// `gain_db` is validated even when `muted` is `true`, and has no lower bound.
     pub fn with_gain(&self, update: &AudioGainMatrix) -> Result<Self, CoreError> {
         update.validate()?;
         if update.input_channel > self.channels {

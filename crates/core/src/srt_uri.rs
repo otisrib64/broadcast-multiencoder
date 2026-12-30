@@ -1,9 +1,16 @@
+//! SRT and RTMP/RTMPS URI validation and default SRT latency injection.
+//!
+//! Called by `bme-engine::settings` before passing URIs to `srtsrc`, `srtsink`, or `rtmp2sink`.
+//! SRT (Secure Reliable Transport) runs over UDP and retransmits lost packets within a fixed
+//! latency window (in ms), set via `latency`, `rcvlatency`, or `peerlatency`. Rejects query keys
+//! without `=` (which can crash `gst-plugins-bad`) and characters unsafe in pipeline strings.
+
 use crate::error::CoreError;
 
 /// At 120 ms, plain SRT lost packets on a network with 2% loss and short cuts; at 300 ms, none.
 pub const DEFAULT_SRT_LATENCY_MS: u32 = 300;
 
-/// Allowlisted SRT query parameter keys safe to mention in error messages.
+/// Allowlisted libsrt / GStreamer `srtsrc` query option keys safe to mention in error messages.
 /// Prevents leaking secrets when an operator mistypes a passphrase without `=`.
 const KNOWN_SRT_QUERY_KEYS: &[&str] = &[
     "conntimeo",
@@ -91,13 +98,16 @@ pub fn validate_srt_uri(uri: &str) -> Result<&str, CoreError> {
     Ok(uri)
 }
 
-/// Adds the default window to an address that does not choose one. GStreamer's own default is 125 ms.
+/// Adds `DEFAULT_SRT_LATENCY_MS` if no latency option (`latency`, `rcvlatency`, `peerlatency`)
+/// is present (even with an empty value like `?latency=`). GStreamer's default is 125 ms.
+/// Call `validate_srt_uri` first.
 pub fn with_default_srt_latency(uri: &str) -> String {
     let query = uri.split_once('?').map(|(_, query)| query);
     let chooses_window = query.is_some_and(|query| {
         query
             .split('&')
             .filter_map(|param| param.split_once('='))
+            // Case-sensitive check against standard lowercase SRT parameter names.
             .any(|(key, _)| matches!(key, "latency" | "rcvlatency" | "peerlatency"))
     });
     if chooses_window {

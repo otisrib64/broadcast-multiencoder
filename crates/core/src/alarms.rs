@@ -1,4 +1,10 @@
 //! What is wrong right now, derived from the engine status alone, and since when.
+//!
+//! `bme-engine` feeds `conditions` into `AlarmBook::update` every 250 ms to log
+//! alarm transitions; `bme-control` separately emits `EngineUnreachable` when an
+//! engine stops answering. Pass a monotonic clock to `update` so wall-clock jumps
+//! never raise or clear alarms. Note that `MappingStorage::Disabled` also triggers
+//! `StateNotSaved` (warning) because stops and audio changes will not survive restart.
 
 use serde::{Deserialize, Serialize};
 
@@ -8,17 +14,24 @@ use crate::contracts::{ContingencyMode, DestinationState, EngineStatus, IngestHe
 /// How long a condition is steady before its alarm ends: a signal that flickers is one alarm.
 const CLEAR_AFTER_MS: u64 = 3_000;
 
+/// Machine-readable alarm identifier emitted in API responses, logs, and Prometheus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlarmCode {
     /// Raised by `bme-control`, never by the engine.
     EngineUnreachable,
+    /// No decoded video frames are arriving from the input.
     InputLost,
+    /// Format or scan-type mismatch (DeckLink `format_error` takes precedence over `InputLost`),
+    /// missing audio track, or unsupported MPEG-TS PID (Packet Identifier).
     InputDegraded,
-    /// The audience sees the slate or a frozen picture.
+    /// The audience sees the slate (backup still/black) or a frozen picture instead of live input.
     NotLive,
+    /// Audio/video timing drift or arrival jitter exceeded the sync thresholds.
     InputSync,
+    /// One destination is connecting or reconnecting instead of streaming.
     DestinationDown,
+    /// Audio mapping or stopped-destination state is saving slowly, failed, or disabled.
     StateNotSaved,
 }
 
@@ -51,6 +64,7 @@ impl AlarmCode {
     }
 }
 
+/// Alarm urgency; variants are ordered from least severe to most severe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -70,6 +84,7 @@ impl Severity {
     }
 }
 
+/// One active or candidate alarm condition derived from engine status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alarm {
     pub code: AlarmCode,
@@ -77,8 +92,9 @@ pub struct Alarm {
     /// The destination it is about; absent when it is about the whole program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// Human-readable description (already redacted for destination errors).
     pub reason: String,
-    /// Unix time at which the condition began.
+    /// Unix time (ms) at which the condition began.
     pub since_ms: u64,
 }
 
@@ -88,6 +104,7 @@ impl Alarm {
     }
 }
 
+/// State transition emitted by `AlarmBook::update` when an alarm fires, worsens, or clears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlarmChange {
     Raised(Alarm),
@@ -160,6 +177,7 @@ impl AlarmBook {
         changes
     }
 
+    /// Alarms that have been raised and have not yet stayed clear for `CLEAR_AFTER_MS` (3 s).
     pub fn active(&self) -> Vec<Alarm> {
         let raised = self.tracked.iter().filter(|t| t.announced.is_some());
         raised.map(|t| t.alarm.clone()).collect()
@@ -169,6 +187,9 @@ impl AlarmBook {
 const STOPS: &str = "stopped destinations";
 
 /// Everything wrong in `status`. A destination that the operator stopped is not wrong.
+///
+/// `now_ms` must be Unix wall-clock milliseconds (stored into `Alarm.since_ms`); by contrast,
+/// `AlarmBook::update` takes monotonic milliseconds.
 pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
     let program = |code, severity, reason: String| Alarm {
         code,
@@ -249,7 +270,7 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
     // One alarm for both; the last one wins a tie, and the stops matter more.
     found.extend(unsaved.max_by_key(|alarm| alarm.severity));
     found.extend(status.destinations.iter().filter_map(|destination| {
-        // A listener that waits for its first receiver has not lost anybody.
+        // An SRT listener waits for receivers to pull; zero failures means none connected yet.
         let severity = if destination.failures_total == 0 {
             Severity::Warning
         } else {

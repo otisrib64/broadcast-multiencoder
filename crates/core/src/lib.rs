@@ -1,5 +1,8 @@
 //! Core domain contracts, typed configuration validation, delay planning,
-//! URI guards, and fail-closed secret redaction for `broadcast-multiencoder`.
+//! URI guards, and best-effort secret redaction for `broadcast-multiencoder`.
+//!
+//! Pure library shared by `bme-engine` (media process) and `bme-control` (control API).
+//! It performs no network or GStreamer I/O so both processes enforce the same rules.
 //!
 //! Licensed under `GPL-2.0-or-later`.
 

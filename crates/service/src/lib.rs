@@ -1,5 +1,11 @@
 //! Process boundary shared by `bme-engine` and `bme-control`: bearer-token auth,
 //! fail-closed bind policy, shutdown signals, and single-line JSON logs.
+//!
+//! Sits around the HTTP APIs and outside the media path. Stderr writes run on a
+//! dedicated thread and never block encoding or streaming; event recording locks
+//! the `EventHistory` mutex and serializes JSON on the caller thread.
+//! Without `BME_API_TOKEN`, servers bind only to loopback and still reject
+//! cross-site browser requests.
 
 pub mod events;
 
@@ -23,12 +29,14 @@ use serde_json::{json, Map, Value};
 
 use events::{unix_ms, Event};
 
+/// Env var holding the shared HTTP bearer token (at least 16 printable non-space ASCII chars).
 pub const TOKEN_ENV: &str = "BME_API_TOKEN";
 const MIN_TOKEN_LEN: usize = 16;
 /// Several times the largest audio mapping.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
+/// Log and event severity, serialized as `"INFO"`, `"WARN"`, or `"ERROR"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Level {
@@ -71,6 +79,7 @@ impl Logger {
 
     fn flush(&self, timeout: Duration) {
         let (done, flushed) = sync_channel(1);
+        // Drop the flush if the queue is already full, so shutdown never hangs on a stuck reader.
         if self.queue.try_send(LogMessage::Flush(done)).is_ok() {
             let _ = flushed.recv_timeout(timeout);
         }
@@ -90,6 +99,7 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
         }
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 {
+            // Written to stderr only, not recorded in EventHistory.
             let event = new_event(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
             let line = log_line(&event);
             let _ = writeln!(output, "{line}");
@@ -99,7 +109,10 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
 
 static STDERR: LazyLock<Logger> = LazyLock::new(|| Logger::start(std::io::stderr()));
 
-/// Queues one JSON log line for stderr and keeps it as an event. Never blocks.
+/// Queues one JSON log line for stderr and keeps it as an event.
+///
+/// Never blocks on stderr; briefly locks the event history mutex and serializes JSON
+/// (lazy init on first call).
 pub fn log_event(level: Level, operation: &str, fields: Value) {
     let event = new_event(level, operation, fields);
     STDERR.write(log_line(&event));
@@ -129,6 +142,7 @@ fn new_event(level: Level, operation: &str, fields: Value) -> Event {
     }
 }
 
+/// Formats the stderr JSON line, renaming `at_ms` -> `ts_ms` and `kind` -> `operation`.
 fn log_line(event: &Event) -> String {
     let mut line = Map::new();
     line.insert("ts_ms".into(), json!(event.at_ms));
@@ -143,6 +157,7 @@ fn log_line(event: &Event) -> String {
 pub struct ApiToken(Arc<str>);
 
 impl ApiToken {
+    /// Validates `raw` as at least 16 printable ASCII non-space characters.
     pub fn new(raw: &str) -> Result<Self, String> {
         if raw.len() < MIN_TOKEN_LEN || !raw.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(format!(
@@ -161,6 +176,7 @@ impl ApiToken {
         }
     }
 
+    /// Formats the token as an HTTP `Authorization` header value (`Bearer <token>`).
     pub fn header_value(&self) -> String {
         format!("Bearer {}", self.0)
     }
@@ -225,6 +241,7 @@ pub fn protect(router: Router, token: Option<ApiToken>) -> Router {
         Some(token) => router.layer(from_fn_with_state(token, require_token)),
         None => router.layer(from_fn(require_local_client)),
     };
+    // Outermost layer so non-JSON framework refusals (405/413/415/422) return JSON too.
     router.layer(from_fn(explain_errors_in_json))
 }
 
@@ -263,7 +280,7 @@ pub fn check_exposure(bind: SocketAddr, token: Option<&ApiToken>) -> Result<(), 
     ))
 }
 
-/// Resolves on SIGINT or SIGTERM.
+/// Resolves on SIGINT or SIGTERM. Logs and returns at once if SIGTERM cannot be registered.
 pub async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = match signal(SignalKind::terminate()) {

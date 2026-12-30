@@ -1,4 +1,10 @@
 //! Typed media formats parsed at the YAML boundary (`1080i5994`, `60000/1001`, `1920x1080`).
+//!
+//! Used by `ProgramConfig` during validation and by `bme-engine` when matching capture caps
+//! and configuring encoders. Broadcast names encode *field* rate for interlaced formats (two
+//! alternating half-height fields per full frame); `VideoFormat` always stores full-frame rate.
+//! Encoders use 4:2:0 chroma subsampling (half color resolution on both axes), so dimensions
+//! must be even.
 
 use std::fmt;
 use std::str::FromStr;
@@ -13,11 +19,14 @@ const MAX_FPS: u32 = 120;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct FrameRate {
+    /// Numerator (frames per `den` seconds).
     pub num: u32,
+    /// Denominator (must be non-zero).
     pub den: u32,
 }
 
 impl FrameRate {
+    /// Constructs a rational rate without normalizing or checking `den > 0`.
     pub const fn new(num: u32, den: u32) -> Self {
         Self { num, den }
     }
@@ -57,7 +66,9 @@ impl fmt::Display for FrameRate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Resolution {
+    /// Active pixels per line (even, `16..=7680`).
     pub width: u32,
+    /// Active lines per frame (even, `16..=4320`).
     pub height: u32,
 }
 
@@ -96,11 +107,15 @@ impl fmt::Display for Resolution {
 #[serde(try_from = "String", into = "String")]
 pub struct VideoFormat {
     name: String,
+    /// Full-frame pixel dimensions.
     pub resolution: Resolution,
+    /// `true` for interlaced formats (only `1080i50`, `1080i5994`, and `1080i60` are accepted).
     pub interlaced: bool,
+    /// Full frames per second (half the named field rate when `interlaced` is `true`).
     pub frame_rate: FrameRate,
 }
 
+/// Maps broadcast rate suffixes; `2398`, `2997`, and `5994` are NTSC `N*1000/1001` rates.
 fn nominal_rate(digits: &str) -> Option<FrameRate> {
     Some(match digits {
         "2398" => FrameRate::new(24_000, 1001),
