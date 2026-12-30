@@ -56,9 +56,16 @@ async fn command(
         )
             .into_response();
     }
+    // The others must not wait for the disk: the slate and a mute are for emergencies.
+    let changes_stops = matches!(
+        command,
+        EngineCommand::Start | EngineCommand::Stop | EngineCommand::Destination { .. }
+    );
     match engine.execute(command) {
         Ok(()) => {
-            wait_for_stops(&engine).await;
+            if changes_stops {
+                wait_for_stops(&engine).await;
+            }
             Json(engine.status()).into_response()
         }
         Err(err) => {

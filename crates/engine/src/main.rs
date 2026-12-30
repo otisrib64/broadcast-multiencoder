@@ -2,6 +2,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,11 +27,15 @@ const USAGE: &str = "Usage:
 const DEFAULT_API_BIND: &str = "127.0.0.1:9100";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Beyond the grace period, and within the 10 s that the container runtime waits before it kills.
-const RELEASE_LIMIT: Duration = Duration::from_secs(8);
+const RELEASE_LIMIT: Duration = Duration::from_secs(7);
 /// After a failure the program is off air until the restart, so there is nothing to wait for.
 const RELEASE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(2);
-/// Longer still for a stop on its way to a slow disk: lost, it would come back on air.
-const STOPS_LIMIT: Duration = Duration::from_secs(3);
+/// Longer still for a stop on its way to a slow disk: lost, it would come back on air. The last of
+/// the 10 s is for the logs.
+const SAVE_LIMIT: Duration = Duration::from_secs(9);
+const SAVE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(5);
+/// The main thread and the watchdog may both decide to end the process.
+static IS_LEAVING: AtomicBool = AtomicBool::new(false);
 
 fn summarize_plan(cfg: &ProgramConfig) -> serde_json::Value {
     let profiles: serde_json::Map<String, serde_json::Value> = cfg
@@ -186,7 +191,13 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
         }
     });
     engine.refuse_commands();
-    limit_release_time(&outcome, engine.clone());
+    let save_deadline = Instant::now()
+        + if outcome.is_ok() {
+            SAVE_LIMIT
+        } else {
+            SAVE_LIMIT_AFTER_FAILURE
+        };
+    limit_release_time(&outcome, engine.clone(), save_deadline);
     // Before the release, which may never end.
     record.end(outcome.as_ref().err().map(redacted));
     let is_complete = engine.stop(SHUTDOWN_GRACE);
@@ -204,14 +215,15 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
                 json!({ "error": redacted(err) }),
             );
         }
-        exit_without_destructors(&engine);
+        IS_LEAVING.store(true, Ordering::SeqCst);
+        exit_without_destructors(&engine, save_deadline);
     }
     outcome
 }
 
 /// Releasing a pipeline waits for its threads, and one held inside the GPU driver may never return.
 /// The process must still end, or nothing would restart it.
-fn limit_release_time(outcome: &Result<()>, engine: Arc<Engine>) {
+fn limit_release_time(outcome: &Result<()>, engine: Arc<Engine>, save_deadline: Instant) {
     let error = outcome.as_ref().err().map(redacted);
     let limit = if error.is_some() {
         RELEASE_LIMIT_AFTER_FAILURE
@@ -220,19 +232,21 @@ fn limit_release_time(outcome: &Result<()>, engine: Arc<Engine>) {
     };
     thread::spawn(move || {
         thread::sleep(limit);
+        if IS_LEAVING.load(Ordering::SeqCst) {
+            return;
+        }
         log_event(
             Level::Error,
             "release_stuck",
             json!({ "error": error, "limit_ms": limit.as_millis() as u64 }),
         );
-        exit_without_destructors(&engine);
+        exit_without_destructors(&engine, save_deadline);
     });
 }
 
-fn exit_without_destructors(engine: &Engine) -> ! {
-    // Whatever holds the release, a stop on its way to a slow disk must arrive.
-    let deadline = Instant::now() + STOPS_LIMIT;
-    while engine.is_saving_stops() && Instant::now() < deadline {
+fn exit_without_destructors(engine: &Engine, save_deadline: Instant) -> ! {
+    // Whatever holds the release, what is on its way to a slow disk must arrive.
+    while engine.is_saving() && Instant::now() < save_deadline {
         thread::sleep(Duration::from_millis(20));
     }
     flush_logs();

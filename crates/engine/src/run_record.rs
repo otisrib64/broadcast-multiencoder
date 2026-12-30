@@ -34,7 +34,9 @@ impl RunRecord {
             })
         });
         let record = Self { path, previous };
-        record.save(None);
+        if !record.save(None) {
+            record.forget();
+        }
         record
     }
 
@@ -49,15 +51,30 @@ impl RunRecord {
         })));
     }
 
-    fn save(&self, end: Option<PreviousRun>) {
+    /// The end of the run before must not pass for the end of this one. A full disk still deletes.
+    fn forget(&self) {
         let Some(path) = &self.path else {
             return;
         };
+        match fs::remove_file(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                warn("run_not_recorded", path, &err.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn save(&self, end: Option<PreviousRun>) -> bool {
+        let Some(path) = &self.path else {
+            return true;
+        };
         let version = FILE_VERSION;
         let content = json!(SavedRun { version, end }).to_string();
-        if let Err(err) = write_atomically(path, &content) {
+        let result = write_atomically(path, &content);
+        if let Err(err) = &result {
             warn("run_not_recorded", path, &err.to_string());
         }
+        result.is_ok()
     }
 }
 
@@ -100,5 +117,19 @@ mod tests {
             RunRecord::begin(None, "pgm1").previous(),
             &PreviousRun::Unknown
         );
+    }
+
+    #[test]
+    fn does_not_call_a_run_clean_when_its_begin_was_not_saved() {
+        let dir = std::env::temp_dir().join(format!("bme-run-full-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let begin = || RunRecord::begin(Some(&dir), "pgm1");
+        begin().end(None);
+        // Where the new content goes first: it cannot be written, like on a full disk.
+        let partial = dir.join("pgm1.run.json.partial");
+        fs::create_dir_all(&partial).unwrap();
+        assert_eq!(begin().previous(), &PreviousRun::Clean);
+        fs::remove_dir(&partial).unwrap();
+        assert_eq!(begin().previous(), &PreviousRun::Unknown);
     }
 }
