@@ -54,7 +54,7 @@ One container per engine, 14 CPU threads, 1080p59.94, `hq`, two B-frames, 60 s e
 
 Eight in H.264 `p5` are at the limit, and the average load does not show it. In 15 runs of 40 s or more, 11 lost pictures, with and without the changes of 0.3.0. The loss begins after some 25 s. An earlier version of this page said that eight and even ten fit: those runs took 20 s and ended before the loss began.
 
-Measured with `tests/e2e/capacity.py`.
+Measured with `tests/e2e/capacity.py`. For AV1 it reads the counters of the engine only; the other codecs also have their output recorded and checked.
 
 The card has two NVENC units, and the driver shares the work between them without any setting. Measured with FFmpeg at full speed and the same encoder settings: one encode reaches 379 frames per second, two reach 712 together, and three only 735. A single encode uses one unit.
 

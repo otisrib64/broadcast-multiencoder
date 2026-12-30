@@ -140,7 +140,10 @@ impl TrackMixer {
         {
             for frame in 0..frames {
                 let sample = bus[frame * bus_channels + cell.input];
-                stereo[frame * 2 + cell.output] += sample * cell.advance();
+                let gain = cell.advance();
+                if gain != 0.0 {
+                    stereo[frame * 2 + cell.output] += sample * gain;
+                }
             }
         }
         let mut clipped = 0;
@@ -270,6 +273,8 @@ mod tests {
     fn keeps_a_muted_channel_with_garbage_out_of_the_mix() {
         let mut m = mixer(&[(1, 0.0), (2, 0.0)], &[]);
         m.apply(&update(0.0, true, 0));
+        assert_eq!(m.mix(&[f32::NAN, 0.5], 2), (vec![0.5, 0.0], 0));
+        m.apply(&update(0.0, true, 500));
         assert_eq!(m.mix(&[f32::NAN, 0.5], 2), (vec![0.5, 0.0], 0));
     }
 }

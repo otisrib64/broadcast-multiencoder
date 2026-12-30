@@ -872,7 +872,8 @@ fn measure_peaks(samples: &[f32], peaks: &mut [f32]) {
     peaks.fill(0.0);
     for frame in samples.chunks_exact(peaks.len()) {
         for (peak, sample) in peaks.iter_mut().zip(frame) {
-            *peak = peak.max(sample.abs());
+            // JSON has no infinity, and `bme-control` would take the engine for dead.
+            *peak = peak.max(sample.abs().min(f32::MAX));
         }
     }
 }

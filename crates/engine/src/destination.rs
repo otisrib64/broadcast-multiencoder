@@ -376,7 +376,7 @@ pub fn spawn(
 }
 
 /// Pseudo-random unit value for backoff jitter; no cryptographic use.
-fn jitter_unit() -> f64 {
+pub(crate) fn jitter_unit() -> f64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());

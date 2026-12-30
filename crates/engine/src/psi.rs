@@ -53,18 +53,23 @@ struct SectionAssembler {
 }
 
 impl SectionAssembler {
-    fn push(&mut self, payload: &[u8], starts_section: bool) -> Option<Vec<u8>> {
+    /// The packet that starts a section may first carry the end of the one before, so up to two
+    /// sections end in it.
+    fn push(&mut self, payload: &[u8], starts_section: bool) -> [Option<Vec<u8>>; 2] {
         if !starts_section {
-            return self.append(payload);
+            return [self.append(payload), None];
         }
-        let (pointer, rest) = payload.split_first()?;
-        // The packet that starts a section may first carry the end of the one before.
-        let (tail, body) = rest.split_at_checked(usize::from(*pointer))?;
+        let parts = payload
+            .split_first()
+            .and_then(|(pointer, rest)| rest.split_at_checked(usize::from(*pointer)));
+        let Some((tail, body)) = parts else {
+            self.collecting = false;
+            return [None, None];
+        };
         let finished = self.append(tail);
         self.buffer.clear();
         self.collecting = true;
-        // With two in one packet, the second one waits for the next packet.
-        finished.or_else(|| self.append(body))
+        [finished, self.append(body)]
     }
 
     fn append(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
@@ -213,18 +218,19 @@ impl ProgramMapReader {
             _ => return None,
         };
         if pid == PAT_PID {
-            let section = self.pat.push(payload, starts_section)?;
-            if section[0] == PAT_TABLE_ID && is_current(&section) {
-                self.pmt_pid = first_pmt_pid(&section).or(self.pmt_pid);
+            let sections = self.pat.push(payload, starts_section);
+            for section in sections.iter().flatten() {
+                if section[0] == PAT_TABLE_ID && is_current(section) {
+                    self.pmt_pid = first_pmt_pid(section).or(self.pmt_pid);
+                }
             }
             return None;
         }
-        let section = self.pmt.push(payload, starts_section)?;
-        if section[0] != PMT_TABLE_ID || !is_current(&section) {
-            return None;
-        }
-        self.clock_pid = Some(be16(&section, 8) & 0x1FFF);
-        audio_pids(&section)
+        let sections = self.pmt.push(payload, starts_section);
+        let is_map = |s: &&Vec<u8>| s[0] == PMT_TABLE_ID && is_current(s);
+        let latest = sections.iter().flatten().rfind(is_map)?;
+        self.clock_pid = Some(be16(latest, 8) & 0x1FFF);
+        audio_pids(latest)
     }
 }
 
@@ -362,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn finishes_a_section_in_the_packet_that_starts_the_next() {
+    fn reads_both_sections_of_a_shared_packet() {
         let mut reader = ProgramMapReader::default();
         reader.push(&pat());
         let map = pmt(&[(0x0F, 0x101)], 180);
@@ -377,7 +383,7 @@ mod tests {
         shared.extend(section(PMT_TABLE_ID, &body));
         shared.resize(PACKET_LEN, 0xFF);
         assert_eq!(reader.push(first), Found::default());
-        assert_eq!(reader.push(&shared).audio_pids, Some(vec![0x101]));
+        assert_eq!(reader.push(&shared).audio_pids, Some(vec![0x102]));
         let last = reader.push(&pmt(&[(0x0F, 0x103)], 0));
         assert_eq!(last.audio_pids, Some(vec![0x103]));
     }

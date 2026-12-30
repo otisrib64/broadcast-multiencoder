@@ -33,6 +33,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - A program file that names a channel twice is refused when the two gains add up to more than +24 dB, as the API already did.
 - **A stream key with a query (`key?ds=1`) could appear in the state and the log** when the server quoted it without the query. It is now hidden, like tokens in the address.
 - An edited program file no longer makes the storage of the audio mapping report `failed`.
+- **A destination that connected right after another could stay dark until the next keyframe, up to 20 s.** Its request was dropped; now it is answered half a second later.
+- **A sample of infinite value in the input made `bme-control` report a healthy engine as unreachable.**
+- A stop that cannot be saved is now a `critical` alarm, and a disk that takes more than 1 s to save is a `warning`. Only stops and starts wait for the disk: the slate and a mute no longer do.
+- Setting the clock of the machine no longer raises or ends alarms.
+- With a full disk, a crash is no longer reported as a clean end of the previous run.
+- An audio command that arrives while the engine ends is refused before it changes anything.
+- The engine ends within the 10 s that container runtimes allow, also with a slow disk.
+- Quoted SRT secrets, and passwords with an `@`, are now hidden in messages too.
 - Leave fixed MPEG-TS muxrate disabled. See [integration evidence](docs/integration-audit.md) before deployment.
 
 ### Added
