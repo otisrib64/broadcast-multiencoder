@@ -121,7 +121,10 @@ fn new_event(level: Level, operation: &str, fields: Value) -> Event {
         at_ms: unix_ms(),
         level,
         kind: operation.to_owned(),
-        program: None,
+        program: details
+            .get("program")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         details,
     }
 }

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bme_core::{redact_secrets, AudioMappingStatus, EngineCommand, EngineStatus, ProgramConfig};
+use bme_core::{
+    redact_secrets, AlarmCode, AudioMappingStatus, EngineCommand, EngineStatus, ProgramConfig,
+};
 use bme_service::events::{history, unix_ms, Event};
 use bme_service::{log_event, Level};
 use serde_json::{json, Value};
@@ -18,6 +20,7 @@ use crate::{
     DestinationSummary, EngineClient, EngineError, EngineLink, ProgramAlarm, ProgramSummary,
 };
 
+const NOT_POLLED_YET: &str = "not polled yet";
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Together, everything that an engine keeps.
 const MAX_PAGES_PER_POLL: usize = 20;
@@ -116,7 +119,7 @@ impl ControlStore {
             let id = &cfg.program.id;
             let link = if engines.contains_key(id) {
                 EngineLink::Unreachable {
-                    error: "not polled yet".to_string(),
+                    error: NOT_POLLED_YET.to_string(),
                     since_ms: unix_ms(),
                 }
             } else {
@@ -230,6 +233,7 @@ impl ControlStore {
                 return false;
             }
             log_link_change(id, &program.engine, &link);
+            log_engine_alarm(program, link.clone());
             program.engine = link;
             true
         });
@@ -339,6 +343,31 @@ fn target_destinations(command: &EngineCommand) -> Vec<&str> {
         | EngineCommand::SetOutputBuffer { .. }
         | EngineCommand::ResetAudioMapping => vec![],
     }
+}
+
+/// An engine that does not answer cannot raise its own alarm.
+fn log_engine_alarm(program: &ProgramSummary, link: EngineLink) {
+    let before = match &program.engine {
+        EngineLink::Unreachable { error, .. } if error == NOT_POLLED_YET => None,
+        _ => program.alarms().pop().filter(is_engine_alarm),
+    };
+    let next = ProgramSummary {
+        engine: link,
+        ..program.clone()
+    };
+    match (before, next.alarms().pop().filter(is_engine_alarm)) {
+        (None, Some(raised)) => log_event(Level::Error, "alarm_raised", json!(raised)),
+        (Some(cleared), None) => {
+            let mut details = json!(cleared);
+            details["duration_ms"] = json!(unix_ms().saturating_sub(cleared.alarm.since_ms));
+            log_event(Level::Info, "alarm_cleared", details);
+        }
+        _ => {}
+    }
+}
+
+fn is_engine_alarm(alarm: &ProgramAlarm) -> bool {
+    alarm.alarm.code == AlarmCode::EngineUnreachable
 }
 
 fn log_link_change(id: &str, before: &EngineLink, after: &EngineLink) {

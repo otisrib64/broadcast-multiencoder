@@ -122,6 +122,16 @@ async fn fake_events(Query(query): Query<EventQuery>) -> Json<Value> {
 
 /// Starts a fake engine and returns it with its base URL and server task.
 async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (engine, server) = serve_engine(program_id, listener);
+    (engine, url, server)
+}
+
+fn serve_engine(
+    program_id: &str,
+    listener: TcpListener,
+) -> (FakeEngine, tokio::task::JoinHandle<()>) {
     let engine = FakeEngine {
         status: Arc::new(Mutex::new(engine_status(program_id))),
         commands: Arc::default(),
@@ -139,14 +149,12 @@ async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::Joi
         )
         .route("/v1/events", get(fake_events))
         .with_state(engine.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         axum::serve(listener, protect(router, Some(token())))
             .await
             .unwrap();
     });
-    (engine, url, server)
+    (engine, server)
 }
 
 fn store_for(engine_url: Option<&str>) -> ControlStore {
@@ -454,6 +462,31 @@ async fn keeps_the_time_at_which_an_engine_stopped_answering() {
 }
 
 #[tokio::test]
+async fn announces_once_that_an_engine_does_not_answer_and_when_it_does() {
+    let mut cfg = example_config();
+    cfg.program.id = "silent".into();
+    let id = cfg.program.id.clone();
+    let events = |kind: &str| {
+        let page = bme_service::events::history().page(0, None, 2_000);
+        let of_kind = |e: &&std::sync::Arc<bme_service::events::Event>| {
+            e.kind == kind && e.program.as_deref() == Some("silent")
+        };
+        page.events.iter().filter(of_kind).count()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let client = EngineClient::new(&id, &format!("http://{address}"), Some(token())).unwrap();
+    let store = ControlStore::new(&[cfg], vec![client]).unwrap();
+    store.poll(&id).await;
+    store.poll(&id).await;
+    assert_eq!((events("alarm_raised"), events("alarm_cleared")), (1, 0));
+    let _engine = serve_engine(&id, TcpListener::bind(address).await.unwrap());
+    store.poll(&id).await;
+    assert_eq!((events("alarm_raised"), events("alarm_cleared")), (1, 1));
+}
+
+#[tokio::test]
 async fn asks_the_engine_for_its_configuration() {
     let (_engine, url, _server) = spawn_engine("pgm1").await;
     let store = store_for(Some(&url));
@@ -513,7 +546,10 @@ async fn copies_the_events_of_the_engine_once_and_streams_them() {
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     let (_, body) = send(&store, Method::GET, "/api/v1/events/history", None).await;
     let page = parse(&body);
-    let is_alarm = |event: &&Value| event["type"] == "alarm_raised";
+    // The history is shared with the tests that run beside this one.
+    let is_alarm = |event: &&Value| {
+        event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
+    };
     let alarms: Vec<_> = page["events"]
         .as_array()
         .unwrap()
