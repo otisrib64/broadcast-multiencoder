@@ -1,4 +1,6 @@
-//! Atomic writes keep a partial snapshot from replacing the last good state on restart.
+//! Write complete JSON snapshots for use at the next engine start.
+//! Mapping and stop commands use background writers. The run record uses
+//! the same file replacement operation on the calling thread.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -14,6 +16,7 @@ use serde_json::json;
 
 use crate::program::pipeline::lock;
 
+/// Format version checked before restoring any of the three snapshot types.
 pub(crate) const FILE_VERSION: u32 = 1;
 
 /// Saves on its own thread: a slow disk delays the file, never a command or the program.
@@ -23,7 +26,8 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    /// `failure` names the log line for a file that cannot be written.
+    /// Start one worker per file. Thread creation errors reach the caller.
+    /// `failure` names the log event for a final write error.
     pub(crate) fn spawn(
         path: PathBuf,
         failure: &'static str,
@@ -37,12 +41,13 @@ impl Writer {
         Ok(Self { snapshots, thread })
     }
 
+    /// Queue a complete replacement without waiting for disk. Newer snapshots can supersede it.
     pub(crate) fn send(&self, snapshot: String) {
         // The receiver lives until this sender is dropped.
         let _ = self.snapshots.send(snapshot);
     }
 
-    /// Accepts nothing more; the returned thread ends after the last snapshot is on disk.
+    /// Disconnect the queue. The returned thread can finish with a write error.
     pub(crate) fn close(self) -> thread::JoinHandle<()> {
         self.thread
     }
@@ -63,9 +68,12 @@ fn write_snapshots(
 ) {
     while let Ok(mut latest) = snapshots.recv() {
         loop {
+            // Each message contains the whole state, so the newest covers every earlier command.
             latest = snapshots.try_iter().last().unwrap_or(latest);
             let result = write_atomically(path, &latest);
             let mut storage = lock(storage);
+            // Senders hold this same storage lock. Publishing Saved while another snapshot
+            // waits could let the shutdown watchdog leave before the final write.
             if let Ok(newer) = snapshots.try_recv() {
                 latest = newer;
                 continue;
@@ -82,7 +90,8 @@ fn write_snapshots(
     }
 }
 
-/// A power cut leaves the old file or the new one, never half of one.
+/// Sync a sibling file before replacing the target. Directory sync can fail after
+/// replacement. Unsupported directory sync produces a warning.
 pub(crate) fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     let partial: PathBuf = path.with_extension("json.partial");
     let mut file = File::create(&partial)?;
@@ -99,6 +108,7 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     }
 }
 
+/// Log the operation, file path and diagnostic at warning level.
 pub(crate) fn warn(operation: &str, path: &Path, error: &str) {
     log_event(
         Level::Warn,

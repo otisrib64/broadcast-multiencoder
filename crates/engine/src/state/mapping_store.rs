@@ -1,4 +1,5 @@
-//! Keeps the audio mapping across restarts, in a file that only the engine writes.
+//! Keep changes to the stereo mixes across restarts. Before the program starts,
+//! restore each destination only if its configured mix still matches the saved baseline.
 
 use std::fs;
 use std::io;
@@ -29,6 +30,7 @@ struct SavedDestination {
     tracks: Vec<TrackMapping>,
 }
 
+/// Configured reset target and optional writer for operator changes.
 pub struct MappingStore {
     configured: AudioMapping,
     storage: Arc<Mutex<MappingStorage>>,
@@ -36,7 +38,9 @@ pub struct MappingStore {
 }
 
 impl MappingStore {
-    /// Returns the store and the mapping to go on air with. A bad file never keeps the program off air.
+    /// Read synchronously at startup and return the initial mix. An unreadable file
+    /// leaves configured routes in use. None disables disk storage. Failure to
+    /// start the background writer aborts setup.
     pub fn open(
         state_dir: Option<&Path>,
         program_id: &str,
@@ -68,15 +72,18 @@ impl MappingStore {
         Ok((store, current))
     }
 
+    /// Original program mapping used by the reset command.
     pub fn configured(&self) -> &AudioMapping {
         &self.configured
     }
 
+    /// Latest writer state for status and shutdown polling.
     pub fn storage(&self) -> MappingStorage {
         *lock(&self.storage)
     }
 
-    /// Refuses after `close`: whoever asked must not believe that this one is on disk.
+    /// Queue the mix before applying it on air. Success can mean storage is disabled
+    /// or a write is pending. A closed writer refuses the change.
     pub fn save(&self, mapping: &AudioMapping) -> Result<(), CoreError> {
         let writer = lock(&self.writer);
         let Some(writer) = writer.as_ref() else {
@@ -92,7 +99,8 @@ impl MappingStore {
         Ok(())
     }
 
-    /// Accepts no more changes; the returned thread ends after the last one is on disk.
+    /// Close the writer and return its handle without waiting for disk I/O.
+    /// None means persistence is disabled or the writer was already closed.
     pub fn close(&self) -> Option<thread::JoinHandle<()>> {
         lock(&self.writer).take().map(Writer::close)
     }
