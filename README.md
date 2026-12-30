@@ -77,19 +77,24 @@ cd broadcast-multiencoder
 docker compose -f docker/compose.demo.yml up --build -d
 ```
 
-The first build takes several minutes. Then open both streams. They have the same picture, encoded once, and different sound:
+The first build takes several minutes. Open both streams and listen to one at a time. The engine encodes the video once for both streams. The [demo configuration](config/examples/demo.yaml) mixes a different pulse into each audio track.
 
-- http://localhost:8888/live/portuguese
-- http://localhost:8888/live/english
+- http://localhost:8888/live/portuguese — slow pulse
+- http://localhost:8888/live/english — fast pulse
 
-Now unplug the camera, and plug it back:
+Stop the simulated camera.
 
 ```bash
 docker compose -f docker/compose.demo.yml stop camera
+```
+
+Wait for the slate and silence. They take over after about a second. Both players stay connected. Restart the camera to bring back live video and sound.
+
+```bash
 docker compose -f docker/compose.demo.yml start camera
 ```
 
-The slate appears about a second later and the players never disconnect. To clean up: `docker compose -f docker/compose.demo.yml down`.
+When you finish, run `docker compose -f docker/compose.demo.yml down`.
 
 ## How it works
 
@@ -115,7 +120,7 @@ flowchart LR
 | One destination goes down | Nothing changes on the others. That one reconnects by itself, starting on a keyframe |
 | A destination is too slow | It skips to the next keyframe instead of showing a broken picture |
 | The sender's clock drifts | The audio is resampled and the picture slips one frame at a time |
-| The control service stops | Nothing. The programs do not depend on it |
+| The control service stops | The programs stay on air. They run independently of the control service |
 
 [Architecture](docs/architecture.md) · [Contingency](docs/contingency.md) · [Outputs](docs/outputs-srt-rtmp.md)
 
@@ -161,9 +166,10 @@ CI repeats the failure tests on every change, against the production image itsel
 ## Run your own program
 
 1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.2.0`, or [build it](#development).
-2. Write a program file. [`program-4x-8ch-cbr.yaml`](config/examples/program-4x-8ch-cbr.yaml) matches the Compose file below. [Every field](docs/configuration.md)
-3. Put addresses and keys in `.env`, from [`.env.example`](.env.example). They never go in the program file.
-4. Start from [`docker/compose.example.yml`](docker/compose.example.yml): four programs on one GPU and the [control API](docs/api.md).
+2. The [Compose example](docker/compose.example.yml) runs four programs on one GPU. Copy [the sample program](config/examples/program-4x-8ch-cbr.yaml) to `docker/programs/pgm1/config.yaml` through `docker/programs/pgm4/config.yaml`. In each copy, match `pgm1` and the `PGM1_` variable prefix to the program number. [Configuration reference](docs/configuration.md)
+3. Copy [`.env.example`](.env.example) to `.env` and fill in the addresses and keys there. Use a distinct SRT input passphrase for each program.
+
+With this example running, the [control API](docs/api.md) listens on `127.0.0.1:8080`. The four SRT inputs listen on UDP ports 9001 through 9004.
 
 To connect OBS, vMix, YouTube, or a hardware receiver: [what to type on each side](docs/connecting.md).
 
@@ -190,7 +196,7 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x26
 
 | Directory | Contents |
 |---|---|
-| `crates/engine` | The media engine, `bme-engine` |
+| `crates/engine` | [Follow a signal through `bme-engine`](docs/architecture.md#inside-the-engine) |
 | `crates/control` | The control API, `bme-control` |
 | `crates/core`, `crates/service` | Configuration and shared types; token and logs |
 | `tests/` | Media analyzers and end-to-end tests |

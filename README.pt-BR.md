@@ -77,19 +77,24 @@ cd broadcast-multiencoder
 docker compose -f docker/compose.demo.yml up --build -d
 ```
 
-A primeira compilação leva vários minutos. Depois, abra as duas transmissões. A imagem é a mesma, codificada uma vez só, e o som é diferente:
+A primeira compilação leva vários minutos. Abra as duas transmissões e ouça uma de cada vez. O encoder codifica o vídeo uma vez para as duas transmissões. A [configuração da demonstração](config/examples/demo.yaml) mistura um pulso diferente em cada faixa de áudio.
 
-- http://localhost:8888/live/portuguese
-- http://localhost:8888/live/english
+- http://localhost:8888/live/portuguese — pulso lento
+- http://localhost:8888/live/english — pulso rápido
 
-Agora desligue a câmera e ligue de novo:
+Desligue a câmera simulada.
 
 ```bash
 docker compose -f docker/compose.demo.yml stop camera
+```
+
+Aguarde cerca de um segundo até aparecer a cartela e o som ficar mudo. Os dois players continuam conectados. Ligue a câmera de novo para retomar a transmissão ao vivo com áudio.
+
+```bash
 docker compose -f docker/compose.demo.yml start camera
 ```
 
-A cartela entra cerca de um segundo depois, e os players não desconectam. Para encerrar: `docker compose -f docker/compose.demo.yml down`.
+Quando terminar, execute `docker compose -f docker/compose.demo.yml down`.
 
 ## Como funciona
 
@@ -161,9 +166,10 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 ## Rode o seu programa
 
 1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.2.0`, ou [compile a sua](#desenvolvimento).
-2. Escreva o arquivo do programa. O [`program-4x-8ch-cbr.yaml`](config/examples/program-4x-8ch-cbr.yaml) combina com o arquivo do Compose abaixo. [Todos os campos](docs/configuration.md)
-3. Coloque endereços e chaves no `.env`, a partir do [`.env.example`](.env.example). Eles nunca vão no arquivo do programa.
-4. Parta do [`docker/compose.example.yml`](docker/compose.example.yml): quatro programas em uma GPU e a [API de controle](docs/api.md).
+2. O [exemplo do Compose](docker/compose.example.yml) roda quatro programas em uma GPU. Copie o [arquivo de exemplo](config/examples/program-4x-8ch-cbr.yaml) para `docker/programs/pgm1/config.yaml` até `docker/programs/pgm4/config.yaml`. Em cada cópia, ajuste o número em `pgm1` e no prefixo `PGM1_` das variáveis. [Guia de configuração](docs/configuration.md)
+3. Copie [`.env.example`](.env.example) para `.env` e preencha os endereços e as chaves nesse arquivo. Use uma senha diferente para a entrada SRT de cada programa.
+
+Com o exemplo em execução, a [API de controle](docs/api.md) atende em `127.0.0.1:8080`. As quatro entradas SRT usam as portas UDP de 9001 a 9004.
 
 Para ligar OBS, vMix, YouTube ou um receptor de hardware: [o que preencher em cada lado](docs/connecting.md).
 
@@ -190,7 +196,7 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x26
 
 | Pasta | Conteúdo |
 |---|---|
-| `crates/engine` | O encoder de áudio e vídeo, `bme-engine` |
+| `crates/engine` | [Veja o caminho do sinal no `bme-engine`](docs/architecture.md#inside-the-engine) |
 | `crates/control` | A API de controle, `bme-control` |
 | `crates/core`, `crates/service` | Configuração e tipos comuns; token e logs |
 | `tests/` | Analisadores de mídia e testes de ponta a ponta |
