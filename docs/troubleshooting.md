@@ -136,7 +136,7 @@ Look for `unsafe_fixed_muxrate`. The stream clock can advance beyond a picture's
 
 ### Changes may be lost on restart
 
-For `state_not_saved`, check **both** `audio_mapping.storage` and `recovery.stops`. One alarm covers both. Failed stop storage is critical. A failed mix save, disabled storage or a save pending for a second can raise a warning.
+For `state_not_saved`, check `audio_mapping.storage`. For `stops_not_saved`, check `recovery.stops`. Both alarms can be active and clear independently. Failed stop storage is critical. A failed mix save, disabled storage or a save pending for a second can raise a warning.
 
 An empty or unset `BME_STATE_DIR` disables storage. Otherwise check that the directory exists, survives container replacement and is writable by the service account. Check free space and the log for `audio_mapping_not_saved` or `stopped_destinations_not_saved`.
 

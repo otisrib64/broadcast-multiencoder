@@ -178,7 +178,8 @@ This covers the changes of single gains too. Delays and the slate still go back 
 | `destination_down` | critical | Off for more than 3 s, although nobody stopped it. `warning` until the first failure, as for a listener that waits for its first receiver |
 | `input_degraded` | warning | Sound is missing under a live picture, or the format is wrong |
 | `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart, while the input is on air |
-| `state_not_saved` | warning, critical | A restart would lose the audio mapping or stopped destinations (`warning`, including when `BME_STATE_DIR` is unset and storage is `disabled`), or fail to keep stopped destinations off air (`critical`, when storage is `failed`). Also `warning` when the disk takes more than 1 s to save |
+| `state_not_saved` | warning | A restart would lose the audio mapping (including disabled storage), or the disk takes more than 1 s to save it |
+| `stops_not_saved` | warning, critical | Stopped destinations may lose their state after restart (`warning` for disabled storage, `critical` for failed storage). Also `warning` when the disk takes more than 1 s to save them |
 
 An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred (`input_sync` takes 8 s total: 5 s calm in `SyncAlarm` plus 3 s here).
 
@@ -265,7 +266,7 @@ curl --fail-with-body -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"mode":"force_live"}' "$API/programs/pgm1/contingency"
 ```
 
-The second command releases manual recovery when pictures are available. In automatic recovery it pins live until an explicit `auto`. Verify the returned mode and subsequent snapshot. For direct engine writes supply `X-BME-Program-Id: pgm1` on POST /v1/command. A mismatch returns 409 before any change. The controller retains its preliminary status check for older engines that ignore this optional header. Upgrade engines first.
+The second command releases manual recovery when pictures are available. In automatic recovery it pins live until an explicit `auto`. Verify the returned mode and subsequent snapshot. For direct engine writes supply `X-BME-Program-Id: pgm1` on POST /v1/command. A mismatch returns 409 before any change. The controller retains its preliminary status check for older engines that ignore this optional header. Upgrade engines before relying on this header. For 0.3.1, upgrade control first so it recognizes the new `stops_not_saved` alarm code.
 
 See [HTTP responses](#http-responses) for status codes and recovery steps.
 
