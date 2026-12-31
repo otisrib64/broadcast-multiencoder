@@ -11,7 +11,7 @@ curl -H "$AUTH" $API/programs
 
 When `BME_API_TOKEN` is unset on loopback, omit `-H "$AUTH"`.
 
-The encoder needs no screen: everything here works without one, and any dashboard, Bitfocus Companion (button/automation controller widely used in live production), or script is a separate program that uses these addresses. For broadcast and project terms, see the [glossary](glossary.md). The full description for tools is in OpenAPI format at `GET /api/v1/openapi.yaml` ([source](../crates/control/openapi.yaml)).
+The encoder needs no screen: everything here works without one, and any dashboard, Bitfocus Companion (button/automation controller widely used in live production), or script is a separate program that uses these addresses. To build one, follow the [dashboard guide](dashboard.md). For broadcast and project terms, see the [glossary](glossary.md). The full description for tools is in OpenAPI format at `GET /api/v1/openapi.yaml` ([source](../crates/control/openapi.yaml)).
 
 Paths below are relative to `/api/v1` unless shown in full. Prometheus uses `/metrics` at the server root.
 
@@ -33,7 +33,7 @@ Every command answers with the new state of the program.
 |---|---|---|
 | `GET /programs`, `GET /programs/{id}` | | State |
 | `POST /programs/{id}/start`, `/stop` | | All destinations on or off air. Input and encoder keep running. A stop [survives a restart](#after-a-restart) |
-| `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto` |
+| `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto`. With automatic recovery, `force_live` holds even without input and repeats the last picture |
 | `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | **Replaces both fields**: an omitted field resets to `0` |
 | `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 50}` | Turns the [output buffer](#output-buffer) on or off. **Replaces the setting**: an omitted `ms` resets to `50` |
 | `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination. `reconnect` does nothing to one that is stopped |
@@ -50,7 +50,9 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
        "gain_db": -6, "muted": false, "ramp_ms": 200}'
 ```
 
-`output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0.
+`output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0. Only `track` may be left out. A muted channel leaves the mapping, and its gain is not kept.
+
+The answer means that the engine accepted the command. A start answers `connecting`, a slate answers before the picture changes, and a saved mapping may still say `saving`: read the state again to see the result.
 
 ### HTTP responses
 
@@ -205,7 +207,7 @@ Others exist and may be added: ignore the ones you do not know.
 curl -N -H "$AUTH" $API/events/stream
 ```
 
-Each message carries `id: <run_id>.<id>`. After a disconnection, send that value in the header `Last-Event-ID` and you get what came in between. Browsers do that by themselves. If part of it is no longer kept, a message of type `missed` says how many events are gone.
+Each message carries `id: <run_id>.<id>`. After a disconnection, send that value in the header `Last-Event-ID` and you get what came in between. Browsers do that by themselves when the connection falls, but [not after an error status](dashboard.md#the-event-stream). If part of it is no longer kept, a message of type `missed` says how many events are gone.
 
 **This service warns nobody.** It says what is wrong; a separate program decides who hears about it. That program must also notice when this one stops answering.
 
