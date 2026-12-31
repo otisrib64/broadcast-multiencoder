@@ -1,4 +1,5 @@
-//! Local engine API: the engine is the only source of truth for its program.
+//! Local HTTP interface for one engine. Request handlers read the program’s
+//! current state and submit commands while streaming threads handle media.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +15,8 @@ use bme_service::{protect, ApiToken};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 
-use crate::encoder;
 use crate::engine::Engine;
+use crate::program::encoder;
 
 /// Within the time that `bme-control` waits for a command.
 const SAVE_WAIT: Duration = Duration::from_secs(1);
@@ -56,7 +57,7 @@ async fn command(
         )
             .into_response();
     }
-    // The others must not wait for the disk: the slate and a mute are for emergencies.
+    // Do not delay emergency changes such as showing the standby image or muting sound.
     let changes_stops = matches!(
         command,
         EngineCommand::Start | EngineCommand::Stop | EngineCommand::Destination { .. }
@@ -78,8 +79,8 @@ async fn command(
     }
 }
 
-/// The command already took effect. Whoever reads the answer to a stop may trust that a restart
-/// respects it, unless `recovery.stops` says otherwise.
+/// Commands have already been accepted. Poll briefly so the reply can include
+/// the save result. Check `recovery.stops` even on a successful HTTP response.
 async fn wait_for_stops(engine: &Engine) {
     let deadline = Instant::now() + SAVE_WAIT;
     while engine.is_saving_stops() && Instant::now() < deadline {
@@ -87,6 +88,11 @@ async fn wait_for_stops(engine: &Engine) {
     }
 }
 
+/// Mount program routes with optional token checks. When `token` is `None`,
+/// `protect` still enforces loopback and browser origin checks. The public
+/// health route reports HTTP availability even while the input is down.
+/// `/v1/command` returns 409 on `x-bme-program-id` mismatch, 503 during
+/// shutdown, and 422 on other command errors.
 pub fn router(engine: Arc<Engine>, token: Option<ApiToken>) -> Router {
     let api = Router::new()
         .route("/v1/info", get(info))

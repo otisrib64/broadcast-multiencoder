@@ -6,20 +6,22 @@
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--or--later-blue)](LICENSE)
 ![Status](https://img.shields.io/badge/status-pr%C3%A9--lan%C3%A7amento-orange)
 
-**Vários programas entrando. Cada canal de áudio tratado por si. Vários destinos saindo. Tudo controlado por API, em um servidor Linux que não precisa de tela.**
+**Receba vários programas, trate cada canal de áudio separadamente e distribua o sinal para vários destinos. Controle tudo por API em um servidor Linux sem monitor.**
 
-O engine é escrito em Rust, sobre o [GStreamer](https://gstreamer.freedesktop.org/), e cada programa roda no próprio container.
+O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/). Cada programa roda no próprio container.
 
-| Feito para ter | Em que ponto está hoje |
+| Objetivo | Resultados até agora |
 |---|---|
 | **Estabilidade** | Dois testes longos, de 27 h e de 6 h: 235 falhas provocadas, 235 recuperadas. Quando uma entrada ou um destino falha, o programa continua |
 | **Capilaridade** | Um programa alimenta vários destinos SRT e RTMP, cada um com a própria conexão e a própria mixagem de áudio |
-| **Escalabilidade** | Precisa de mais um programa? Suba mais um container. 8 programas em 1080p59.94 rodaram juntos em uma RTX 4070 Ti |
-| **Áudio** | Até 64 canais discretos por programa, 8 nos testes longos. A meta: 16, comprovados por dias em SDI de verdade |
+| **Escalabilidade** | Precisa de mais um programa? Inicie outro container. Com [o preset ou codec certo](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti), 8 programas em 1080p59.94 rodaram juntos em uma RTX 4070 Ti |
+| **Áudio** | Até 64 canais discretos por programa, 8 nos testes longos. A meta é testar 16 canais por vários dias com sinal SDI real |
 | **Controle** | Destinos, ganhos, delays e mapa de áudio mudam no ar, por uma [API HTTP e WebSocket](docs/api.md). Alarmes, eventos ao vivo e métricas para o Prometheus |
 
 > [!WARNING]
 > **Pré-lançamento.** Ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
+
+[Teste em casa](#teste-em-casa) · [Rode o seu programa](#rode-o-seu-programa) · [Documentação em inglês](docs/README.md) · [Desenvolvimento](#desenvolvimento)
 
 ## O que há de novo na 0.3.0
 
@@ -41,7 +43,7 @@ O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Qu
 
 <img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8. 1080p59,94 a 2 Mbps: H.264 56,2 e 56,7, H.265 65,1 e 65,8, AV1 66,2 e 66,9. 720p59,94 a 1 Mbps: H.264 42,5 e 43,6, H.265 48,0 e 52,1, AV1 49,1 e 52,3.">
 
-Notas medidas com o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix, contra o [OBS Studio](https://obsproject.com) 33.0.3, em uma RTX 4070 Ti. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
+A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs)
 
 ### Veja com os seus olhos
 
@@ -49,13 +51,13 @@ A mesma imagem em 1080p nos dois, em AV1. Essas taxas estão muito abaixo do que
 
 <a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-whole.pt-BR.webp" width="100%" alt="Torcida com uma bandeira: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
 
-Ampliado, sem suavizar:
+Detalhes ampliados sem suavização.
 
 <a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-zoom-shirt.pt-BR.webp" width="100%" alt="Desenho em uma camiseta, ampliado: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
 
 <a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-zoom-face.pt-BR.webp" width="100%" alt="Pelo e olho, ampliados: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
 
-[Imagens em tamanho real, mais áreas e a nota de cada cena](docs/picture-comparison.md) (em inglês). No desenho animado, o OBS está na frente.
+[Imagens em tamanho real, mais áreas e a nota de cada cena](docs/picture-comparison.md). No desenho animado, o OBS está na frente.
 
 <sub>Imagens: "World Cup", © James Leslie Skinner, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) · Big Buck Bunny, © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)</sub>
 
@@ -91,47 +93,52 @@ cd broadcast-multiencoder
 docker compose -f docker/compose.demo.yml up --build -d
 ```
 
-A primeira compilação leva vários minutos. Depois, abra as duas transmissões. A imagem é a mesma, codificada uma vez só, e o som é diferente:
+A primeira compilação leva vários minutos. O serviço `server` (MediaMTX) entrega as duas saídas RTMP por HTTP em `http://localhost:8888/live/...`. Abra as duas transmissões e ouça uma de cada vez. O encoder codifica o vídeo uma vez para as duas transmissões. A [configuração da demonstração](config/examples/demo.yaml) mistura um pulso diferente em cada faixa de áudio.
 
-- http://localhost:8888/live/portuguese
-- http://localhost:8888/live/english
+- http://localhost:8888/live/portuguese — pulso lento
+- http://localhost:8888/live/english — pulso rápido
 
-Agora desligue a câmera e ligue de novo:
+Desligue a câmera simulada.
 
 ```bash
 docker compose -f docker/compose.demo.yml stop camera
+```
+
+Aguarde cerca de um segundo até aparecer a cartela e o som ficar mudo. Os dois players continuam conectados. Ligue a câmera de novo para retomar a transmissão ao vivo com áudio.
+
+```bash
 docker compose -f docker/compose.demo.yml start camera
 ```
 
-A tela de espera entra cerca de um segundo depois, e os players não desconectam. Para encerrar: `docker compose -f docker/compose.demo.yml down`.
+Quando terminar, execute `docker compose -f docker/compose.demo.yml down`.
 
 ## Como funciona
 
 ```mermaid
 flowchart LR
-  CAM[SRT sender] --> IN
-  subgraph engine [One container per program]
-    IN[Input pipeline<br/>thrown away with each connection] --> PGM[Program<br/>live, freeze or slate, never stops]
-    PGM --> ENC[One video encode<br/>one audio mix per destination]
-    ENC --> A[RTMP pipeline]
-    ENC --> B[RTMP pipeline]
-    ENC --> C[SRT pipeline]
+  CAM[Fonte SRT] --> IN
+  subgraph engine [Um container por programa]
+    IN[Entrada<br/>recriada a cada conexão] --> PGM[Programa contínuo<br/>ao vivo, quadro congelado ou cartela]
+    PGM --> ENC[Vídeo codificado uma vez<br/>uma mixagem de áudio por destino]
+    ENC --> A[Saída RTMP]
+    ENC --> B[Saída RTMP]
+    ENC --> C[Saída SRT]
   end
-  A --> YT[Platform A]
-  B --> TW[Platform B]
-  C --> RX[SRT receiver]
-  CTL[Control API] <--> PGM
+  A --> YT[Plataforma A]
+  B --> TW[Plataforma B]
+  C --> RX[Receptor SRT]
+  CTL[API de controle] <--> PGM
 ```
 
 | Quando isto acontece | O público recebe |
 |---|---|
-| Quem envia o sinal cai ou congela | Por padrão o último quadro fica no ar e o áudio disponível continua. A demonstração usa cartela e silêncio |
+| Quem envia o sinal cai ou congela | Por padrão, o último quadro fica no ar e o áudio disponível continua. A demonstração usa cartela e silêncio |
 | Um destino cai | Nada muda nos outros. Ele reconecta sozinho, começando em um keyframe |
 | Um destino está lento demais | Um salto até o próximo keyframe, em vez de imagem quebrada |
-| O relógio de quem envia está desviando | O áudio é reamostrado e a imagem desliza um quadro por vez |
+| O relógio da fonte adianta ou atrasa | O encoder reamostra o áudio e pula ou repete um quadro por vez |
 | O serviço de controle para | Nada muda. Os programas não dependem dele |
 
-[Arquitetura](docs/architecture.md) · [Contingência](docs/contingency.md) · [Saídas](docs/outputs-srt-rtmp.md) (documentação em inglês)
+[Arquitetura](docs/architecture.md) · [Contingência](docs/contingency.md) · [Saídas](docs/outputs-srt-rtmp.md)
 
 ## Mesmo vídeo, áudio diferente
 
@@ -175,17 +182,18 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 ## Rode o seu programa
 
 1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, ou [compile a sua](#desenvolvimento).
-2. Escreva o arquivo do programa. O [`program-4x-8ch-cbr.yaml`](config/examples/program-4x-8ch-cbr.yaml) combina com o arquivo do Compose abaixo. [Todos os campos](docs/configuration.md)
-3. Coloque endereços e chaves no `.env`, a partir do [`.env.example`](.env.example). Eles nunca vão no arquivo do programa.
-4. Parta do [`docker/compose.example.yml`](docker/compose.example.yml): quatro programas em uma GPU e a [API de controle](docs/api.md).
+2. O [exemplo do Compose](docker/compose.example.yml) roda quatro programas em uma GPU. Copie o [arquivo de exemplo](config/examples/program-4x-8ch-cbr.yaml) para `docker/programs/pgm1/config.yaml` até `docker/programs/pgm4/config.yaml`. Em cada cópia, ajuste o número em `pgm1` e no prefixo `PGM1_` das variáveis. [Guia de configuração](docs/configuration.md)
+3. Copie [`.env.example`](.env.example) para `.env` e preencha os endereços e as chaves nesse arquivo. Use uma senha diferente para a entrada SRT de cada programa.
 
-Para ligar OBS, vMix, YouTube ou um receptor de hardware: [o que preencher em cada lado](docs/connecting.md) (em inglês).
+Com o exemplo em execução, a [API de controle](docs/api.md) atende em `127.0.0.1:8080`. As quatro entradas SRT usam as portas UDP de 9001 a 9004.
+
+Para ligar OBS, vMix, YouTube ou um receptor de hardware: [o que preencher em cada lado](docs/connecting.md).
 
 Se for usar um servidor com GPU, leia antes o [guia de hardware](docs/hardware.md). Ele explica por que uma entrada 1080i sai em 1080p.
 
 ## Desenvolvimento
 
-Você precisa do Rust estável e dos pacotes de desenvolvimento do GStreamer, versão 1.24 ou mais nova.
+Você precisa do Rust estável (o CI fixa a versão `1.100.1`) e dos pacotes de desenvolvimento do GStreamer, versão 1.24 ou mais nova. Veja o [guia de desenvolvimento em inglês](docs/development.md) para preparação, opções de linha de comando e como estender testes, configuração ou alarmes.
 
 ```bash
 cargo fmt --all -- --check
@@ -204,7 +212,7 @@ docker run --rm broadcast-multiencoder:qa python3 tests/e2e/run.py --encoder x26
 
 | Pasta | Conteúdo |
 |---|---|
-| `crates/engine` | O engine de mídia, `bme-engine` |
+| `crates/engine` | [Veja o caminho do sinal no `bme-engine`](docs/architecture.md#inside-the-engine) |
 | `crates/control` | A API de controle, `bme-control` |
 | `crates/core`, `crates/service` | Configuração e tipos comuns; token e logs |
 | `tests/` | Analisadores de mídia e testes de ponta a ponta |

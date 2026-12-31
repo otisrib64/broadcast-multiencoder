@@ -1,3 +1,6 @@
+"""Check the sender's timing correction without running the encoder.
+At 48 kHz, 1024 samples take 21,333,333 ns after rounding.
+"""
 from __future__ import annotations
 
 import pytest

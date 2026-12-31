@@ -1,9 +1,12 @@
-//! Reads the health of an SRT connection from the statistics of its element.
+//! Read SRT statistics for input and output status on their session workers.
+//! A caller connects to a remote address. A listener accepts incoming peers.
+//! SRT carries packets over UDP and retransmits losses inside a latency window.
 
 use bme_core::SrtLinkStatus;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
+/// Media direction selects the packet counters independently of who connected.
 #[derive(Clone, Copy)]
 pub enum Side {
     Sender,
@@ -27,7 +30,11 @@ impl Side {
     }
 }
 
-/// `None` while nothing is connected.
+/// Return `None` before a usable `stats` structure or `rtt-ms` is available
+/// (for example, before handshake completes). Packet counters are cumulative
+/// over the current connection. For listeners each field is the largest value
+/// across peers, so the fields may describe different peers. Called on the
+/// ingest and destination session threads; reads local element properties only.
 pub fn read(element: &gst::Element, side: Side) -> Option<SrtLinkStatus> {
     let stats = element.property::<Option<gst::Structure>>("stats")?;
     // A listener has one entry for each peer, and a caller has its own at the top.

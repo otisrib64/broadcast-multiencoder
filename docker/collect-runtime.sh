@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Copies the engine, allowlisted GStreamer plugins, and their exact library closure to $1.
+# Runs in the `runtime-collector` stage of docker/Dockerfile.engine, which builds the
+# production image without Ubuntu's GPL-enabled FFmpeg. Writes runtime-manifest.tsv and
+# package copyright notices under /usr/share/doc/broadcast-multiencoder.
 # Fails closed: a library whose package is not in runtime-licenses.tsv stops the build.
 set -euo pipefail
 
@@ -9,8 +12,10 @@ LICENSES="$HERE/runtime-licenses.tsv"
 LIB="$(dirname "$(find /usr/lib -name libgstreamer-1.0.so.0 | head -1)")"
 FFMPEG=/opt/ffmpeg
 DOC=/usr/share/doc/broadcast-multiencoder
+# Prefer the LGPL FFmpeg rebuilt in /opt/ffmpeg when resolving shared library dependencies with ldd.
 export LD_LIBRARY_PATH="$FFMPEG/lib"
 
+# Explicit allowlist of GStreamer plugin .so basenames copied into the production image.
 PLUGINS=(
   app audioconvert audiomixer audioparsers audioresample compositor coreelements decklink deinterlace
   flv libav mpegtsdemux mpegtsmux mpg123 nvcodec openh264 png rtmp2 srt videoconvertscale
@@ -26,6 +31,7 @@ done
 # usrmerge: ldd may answer /lib/..., dpkg and the image use /usr/lib/...
 canonical() { case "$1" in /lib/*|/lib64/*) echo "/usr$1" ;; *) echo "$1" ;; esac; }
 
+# Resolve the owning package name for a shared object (synthetic names for LGPL FFmpeg and this repo).
 owner_of() {
   local real package
   real="$(canonical "$(realpath "$1")")"
@@ -37,6 +43,7 @@ owner_of() {
   echo "${package%%:*}"
 }
 
+# Resolve the package version string written into runtime-manifest.tsv.
 version_of() {
   case "$1" in
     ffmpeg-lgpl) cat "$FFMPEG/share/version" ;;
@@ -45,6 +52,7 @@ version_of() {
   esac
 }
 
+# Collect the transitive ldd closure of every binary and allowlisted plugin; fail on unresolved libs.
 closure="$(mktemp)"
 printf '%s\n' "${roots[@]}" > "$closure"
 for file in "${roots[@]}"; do
@@ -64,6 +72,7 @@ rejected=0
 while read -r file; do
   package="$(owner_of "$file")"
   license="$(awk -F'\t' -v p="$package" '$1 == p { print $2 }' "$LICENSES")"
+  # Only GCC runtime libs are permitted under the GCC Runtime Library Exception; only our binaries under GPL-2.0+.
   case "$license" in
     BSD-2-Clause|BSD-3-Clause|LGPL-2.0-or-later|LGPL-2.1-only|LGPL-2.1-or-later|MIT|MPL-2.0|Zlib|libpng-2.0|LicenseRef-public-domain) ;;
     "LGPL-3.0-or-later OR GPL-2.0-or-later") ;;
@@ -77,6 +86,7 @@ while read -r file; do
     continue
   fi
   target="$(canonical "$file")"
+  # Place rebuilt LGPL libav* libraries in the standard lib dir so the dynamic linker finds them without LD_LIBRARY_PATH.
   [[ "$package" == ffmpeg-lgpl ]] && target="$LIB/$(basename "$file")"
   printf '%s\t%s\t%s\t%s\n' "$target" "$package" "$(version_of "$package")" "$license" >> "$manifest"
   grep -qx "$package" /base-packages.txt && continue

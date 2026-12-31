@@ -1,5 +1,6 @@
-//! Pure audio DSP: ingest channel routing and per-destination stereo mixing
-//! with click-free gain ramps. Interleaved f32 at 48 kHz throughout.
+//! Route decoded sound onto the bus, the shared set of program channels.
+//! Each destination track mixes those channels to stereo with gradual gain
+//! changes. Samples are interleaved f32 at 48 kHz throughout.
 
 use bme_core::{AudioGainMatrix, TrackMapping, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 
@@ -7,6 +8,7 @@ use bme_core::{AudioGainMatrix, TrackMapping, CANONICAL_AUDIO_SAMPLE_RATE_HZ};
 pub type Route = (usize, usize);
 
 /// Copies routed source channels into a silent interleaved bus block.
+/// Out-of-range routes are ignored; `input_channels` should be at least 1.
 pub fn route_to_bus(
     input: &[f32],
     input_channels: usize,
@@ -65,13 +67,14 @@ fn db_to_linear(gain_db: f64) -> f32 {
 }
 
 impl TrackMixer {
+    /// Apply a validated mapping immediately, before the first block.
     pub fn new(mapping: &TrackMapping) -> Self {
         let mut mixer = Self { cells: Vec::new() };
         mixer.remap(mapping, 0);
         mixer
     }
 
-    /// Crossfades to a whole new mapping. It must already be validated.
+    /// Crossfades to a whole new mapping. It must already be validated (1-based channels).
     pub fn remap(&mut self, mapping: &TrackMapping, ramp_ms: u32) {
         self.cells.retain(|c| c.gain != 0.0 || c.target != 0.0);
         for cell in &mut self.cells {
@@ -105,7 +108,8 @@ impl TrackMixer {
         &mut self.cells[index]
     }
 
-    /// Schedules a linear ramp to the new gain. The update must already be validated.
+    /// Schedules a linear ramp to the new gain. The update must already be validated
+    /// (1-based input channel, output channel 1 or 2).
     pub fn apply(&mut self, update: &AudioGainMatrix) {
         let target = if update.muted {
             0.0
@@ -119,7 +123,6 @@ impl TrackMixer {
         .ramp_to(target, update.ramp_ms);
     }
 
-    /// Mixes one bus block to stereo; returns it with the count of hard-clipped samples.
     #[cfg(test)]
     fn mix(&mut self, bus: &[f32], channels: usize) -> (Vec<f32>, u64) {
         let mut out = Vec::new();
@@ -127,6 +130,8 @@ impl TrackMixer {
         (out, clipped)
     }
 
+    /// Replace the stereo output and return the count of samples clamped to full scale
+    /// or replaced with silence because they were NaN.
     pub fn mix_into(&mut self, bus: &[f32], bus_channels: usize, stereo: &mut Vec<f32>) -> u64 {
         let frames = bus.len() / bus_channels.max(1);
         stereo.clear();

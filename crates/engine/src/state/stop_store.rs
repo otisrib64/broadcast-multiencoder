@@ -1,4 +1,5 @@
-//! Remembers which destinations the operator took off air, so that a restart does not put them back.
+//! Remember which destinations the operator took off air. The engine checks
+//! this set before starting output connections after a restart.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -13,8 +14,8 @@ use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::mapping_store::{file_name, Writer, FILE_VERSION};
-use crate::program::lock;
+use crate::program::pipeline::lock;
+use crate::state::state_file::{file_name, Writer, FILE_VERSION};
 
 #[derive(Serialize, Deserialize)]
 struct SavedStops {
@@ -22,6 +23,7 @@ struct SavedStops {
     stopped: BTreeSet<String>,
 }
 
+/// Serialize start and stop decisions with the set used for restart.
 pub struct StopStore {
     stopped: Mutex<BTreeSet<String>>,
     storage: Arc<Mutex<MappingStorage>>,
@@ -29,8 +31,11 @@ pub struct StopStore {
 }
 
 impl StopStore {
-    /// A file that cannot be read holds every destination off air: nobody knows which of them the
-    /// operator had stopped, and one of those must never come back by itself.
+    /// Read once at startup. None disables persistence. A missing file means no saved stops.
+    /// Failure to start the writer aborts setup.
+    /// A file that cannot be read holds every destination in `ids` off air: nobody
+    /// knows which of them the operator had stopped, and one of those must never
+    /// come back by itself.
     pub fn open(state_dir: Option<&Path>, program_id: &str, ids: &[String]) -> Result<Self> {
         let Some(dir) = state_dir else {
             return Ok(Self {
@@ -63,6 +68,7 @@ impl StopStore {
         Ok(store)
     }
 
+    /// Latest writer state for status and shutdown polling.
     pub fn storage(&self) -> MappingStorage {
         *lock(&self.storage)
     }
@@ -81,12 +87,15 @@ impl StopStore {
         writer.send(json!(snapshot).to_string());
     }
 
+    /// Whether automatic startup must skip this ID, independent of connection state.
     pub fn is_stopped(&self, id: &str) -> bool {
         lock(&self.stopped).contains(id)
     }
 
     /// Sends a command and remembers it as one step: of two at once, the last one sent counts.
-    /// Refuses one that it can no longer save, because the next run would undo it.
+    /// Runs `send` under the stopped-set lock, so it must not block or re-enter this store.
+    /// Closing an enabled writer prevents further actions. Success does not confirm disk or
+    /// network delivery.
     pub fn record<'a>(
         &self,
         ids: impl Iterator<Item = &'a str>,
@@ -114,7 +123,8 @@ impl StopStore {
         Ok(())
     }
 
-    /// Accepts no more changes; the returned thread ends after the last one is on disk.
+    /// Close the writer and return its handle without waiting for disk I/O.
+    /// None means persistence is disabled or the writer was already closed.
     pub fn close(&self) -> Option<thread::JoinHandle<()>> {
         // A command in progress is saved first; the ones after it are refused.
         let _in_progress = lock(&self.stopped);

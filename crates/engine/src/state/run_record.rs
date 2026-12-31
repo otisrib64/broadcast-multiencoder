@@ -1,4 +1,6 @@
-//! Remembers how each run ended, so that the next one can say why the program was off air.
+//! Record the engine outcome for the next startup and status response.
+//! An unfinished record indicates interruption. A clean outcome can be
+//! recorded before pipeline teardown finishes.
 
 use std::fs;
 use std::io;
@@ -9,7 +11,7 @@ use bme_core::PreviousRun;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::mapping_store::{file_name, warn, write_atomically, FILE_VERSION};
+use crate::state::state_file::{file_name, warn, write_atomically, FILE_VERSION};
 
 #[derive(Serialize, Deserialize)]
 struct SavedRun {
@@ -18,13 +20,15 @@ struct SavedRun {
     end: Option<PreviousRun>,
 }
 
+/// One program’s prior outcome and optional path for this run.
 pub struct RunRecord {
     path: Option<PathBuf>,
     previous: PreviousRun,
 }
 
 impl RunRecord {
-    /// Reads how the previous run ended and marks this one as begun.
+    /// Read the previous run and mark this one as begun. This can block on disk.
+    /// None disables recording. Missing or unreadable records yield Unknown.
     pub fn begin(state_dir: Option<&Path>, program_id: &str) -> Self {
         let path = state_dir.map(|dir| dir.join(file_name(program_id, "run")));
         let previous = path.as_deref().map_or(PreviousRun::Unknown, |path| {
@@ -40,11 +44,13 @@ impl RunRecord {
         record
     }
 
+    /// Startup snapshot retained even after writing the current outcome.
     pub fn previous(&self) -> &PreviousRun {
         &self.previous
     }
 
-    /// `error` is already free of secrets.
+    /// Record a clean outcome for None or a failure with an already redacted message.
+    /// The caller waits for the write. Errors are logged and do not replace the outcome.
     pub fn end(&self, error: Option<String>) {
         self.save(Some(error.map_or(PreviousRun::Clean, |error| {
             PreviousRun::Failed { error }

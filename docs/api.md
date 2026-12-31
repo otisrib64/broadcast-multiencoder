@@ -9,11 +9,16 @@ export AUTH="Authorization: Bearer $BME_API_TOKEN"
 curl -H "$AUTH" $API/programs
 ```
 
-The encoder needs no screen: everything here works without one, and any dashboard, Companion, or script is a separate program that uses these addresses. The full description for tools is in OpenAPI format at `GET /api/v1/openapi.yaml` ([source](../crates/control/openapi.yaml)).
+When `BME_API_TOKEN` is unset on loopback, omit `-H "$AUTH"`.
+
+The encoder needs no screen: everything here works without one, and any dashboard, Bitfocus Companion (button/automation controller widely used in live production), or script is a separate program that uses these addresses. For broadcast and project terms, see the [glossary](glossary.md). The full description for tools is in OpenAPI format at `GET /api/v1/openapi.yaml` ([source](../crates/control/openapi.yaml)).
+
+Paths below are relative to `/api/v1` unless shown in full. Prometheus uses `/metrics` at the server root.
 
 | To know | Ask |
 |---|---|
 | What is happening now | `GET /programs` |
+| [Live state snapshots](#live-state) | `GET /api/v1/events` (WebSocket) |
 | [What is wrong now](#alarms) | `GET /alarms` |
 | [What happened, and when](#events) | `GET /events/history`, or `GET /events/stream` to receive it live |
 | Numbers over time | [`GET /metrics`](#prometheus) |
@@ -29,12 +34,12 @@ Every command answers with the new state of the program.
 | `GET /programs`, `GET /programs/{id}` | | State |
 | `POST /programs/{id}/start`, `/stop` | | All destinations on or off air. Input and encoder keep running. A stop [survives a restart](#after-a-restart) |
 | `POST /programs/{id}/contingency` | `{"mode": "force_slate"}` | `force_slate`, `force_live`, or `auto` |
-| `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | A missing field becomes 0 |
-| `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 50}` | Turns the [output buffer](#output-buffer) on or off. Without `ms` it is 50 |
+| `PATCH /programs/{id}/delays` | `{"video_ms": 0, "audio_ms": 40}` | **Replaces both fields**: an omitted field resets to `0` |
+| `PATCH /programs/{id}/output-buffer` | `{"enabled": true, "ms": 50}` | Turns the [output buffer](#output-buffer) on or off. **Replaces the setting**: an omitted `ms` resets to `50` |
 | `POST /programs/{id}/destinations/{dest}/{action}` | | `start`, `stop`, or `reconnect` one destination. `reconnect` does nothing to one that is stopped |
 | `PATCH /programs/{id}/audio/matrix` | see below | Changes one gain on air |
 | `GET /programs/{id}/audio/mapping` | | The mapping on air ([below](#audio-mapping)) |
-| `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings at once |
+| `PUT /programs/{id}/audio/mapping` | see below | Replaces whole mappings of **listed** destinations; omitted ones keep theirs |
 | `DELETE /programs/{id}/audio/mapping` | | Goes back to the program file |
 
 Bring the commentary (channel 5) down 6 dB on the left side of one destination, over 200 ms:
@@ -47,13 +52,19 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 
 `output_channel` is 1 for left and 2 for right. `track` chooses the track, from 0.
 
-| Status | Meaning |
-|---|---|
-| 401 | Missing or wrong token |
-| 403 | No token is configured and the request came from a web page or by another host name |
-| 404 | No such program or destination |
-| 422 | The engine refused the command, and says why |
-| 502, 503 | The engine does not answer, or is not configured |
+### HTTP responses
+
+| Status | Meaning | Operator action |
+|---|---|---|
+| 401 | Missing or incorrect token | Verify the bearer token |
+| 403 | No token is configured and the web page origin or host name fails the loopback check | Use a local address or configure a token |
+| 404 | Unknown program or destination | Check both IDs |
+| 409 | `X-BME-Program-Id` header does not match the engine's program ID (direct engine `POST /v1/command` only; `bme-control` maps this mismatch to 502) | Verify the target engine URL and program ID |
+| 422 | The engine rejected the command | Read the error and check the setting |
+| 429 on upgrade or stream connection | The WebSocket or event stream has reached its reader limit | Back off and consolidate subscribers |
+| 502 / 503 | The engine is unreachable or returned an unexpected status such as 503 shutting down (502), or has no engine address configured (503) | Check its address, identity and availability. Read back the state before retrying |
+
+Malformed JSON, wrong HTTP methods, oversized bodies, and unsupported media types also return JSON error objects (`400`, `405`, `413`, `415`). See [Troubleshooting](troubleshooting.md#api-and-control).
 
 ## Sound and picture
 
@@ -65,7 +76,7 @@ The state of each program has `input_sync`, which says how well the input keeps 
 |---|---|
 | `av_offset_ms` | Distance between sound and picture that the engine adds right now. Positive: the sound is late. The delays you configured are not included |
 | `jitter_ms` | How uneven the arrivals of the last second were |
-| `level` | `attention` from 20 ms apart (or one frame, if longer) or with arrivals 50 ms uneven, `alert` from twice that distance. It returns to `steady` after 5 calm seconds, and every change is in the log |
+| `level` | `attention` from 20 ms apart (or one frame, if longer) or with arrivals 50 ms uneven; `alert` from twice that offset (never jitter alone). It returns to `steady` after 5 calm seconds, and every change is in the log |
 | `frames_skipped_total`, `frames_repeated_total` | Single frames skipped or shown twice to follow the clock of the sender |
 | `clock_jumps_total` | Corrections too large to spread over time: each one is a visible skip |
 
@@ -81,12 +92,12 @@ The state of each program has `output_buffer` ([what it does](configuration.md#o
 |---|---|
 | `enabled`, `ms` | The setting in use |
 | `holding_ms` | How long pictures wait in the buffer right now, without the configured delay |
-| `lowest_margin_ms` | Shortest wait since the buffer was set. Close to 0: make it longer. Negative: something left late |
+| `lowest_margin_ms` | Shortest wait since the buffer or delays were set (after the 5 s warm-up). Close to 0: make it longer. Negative: something left late. `null` until measured |
 | `late_units_total` | Frames and sound blocks that left late because the buffer was too short. The log has an `output_late` line, at most one every 10 s |
 | `swing_ms` | How uneven the encoder delivered in the last minute: slowest minus fastest unit of the worst stream, before the buffer. **Measured even while it is off**, to show whether you need it |
 | `highest_swing_ms` | The highest since the start or since the buffer or the delays were set. Losing the input counts too |
 
-Like the delays, it goes back to the program file after a restart.
+Arrivals during the first 5 s of engine uptime are skipped (warm-up window), so `swing_ms`, `highest_swing_ms`, `holding_ms`, `lowest_margin_ms`, and `late_units_total` start measuring after 5 s. Like the delays, the setting goes back to the program file after a restart.
 
 ## SRT connections
 
@@ -111,7 +122,7 @@ curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/au
         {"L": [{"channel": 8, "gain_db": 0}], "R": [{"channel": 3, "gain_db": 0}]}]}]}'
 ```
 
-- `tracks` has the format of the [program file](audio-matrix.md). Position 1 is `L` of the first track, 2 is its `R`, 3 is `L` of the second track, and so on.
+- Each track in `tracks` accepts **only** `L` and `R` (unknown fields are rejected with `422`, so omit `name`, `codec`, and `bitrate_kbps` from program YAML). Position 1 is `L` of the first track, 2 is its `R`, 3 is `L` of the second track, and so on.
 - Each destination in the list gets a **whole new mapping**. Send all of its tracks, with both sides; `[]` is silence. Destinations that are not in the list stay as they are.
 - Everything changes in the same instant, with a crossfade of `ramp_ms` (optional, 20 by default). If anything in the command is wrong, nothing changes.
 - The number of tracks is fixed by the program file.
@@ -127,7 +138,7 @@ curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/au
 
 This covers the changes of single gains too. Delays and the slate still go back to the program file.
 
-**If you edit the audio of a destination in the program file, the file wins** and the conflicting destination is ignored with a warning. Invalid or incompatible snapshots survive startup unchanged. Storage reports failed until an explicit edit saves the active mapping.
+**If you edit the audio of a destination in the program file, the file wins** and the conflicting destination is ignored with a warning. Unreadable or unknown-version mapping files survive startup unchanged and report `failed` until an explicit edit saves the active mapping. Incompatible entries inside a valid snapshot are ignored with a warning and dropped when the active mapping is saved.
 
 ## After a restart
 
@@ -159,9 +170,9 @@ This covers the changes of single gains too. Delays and the slate still go back 
 | `destination_down` | critical | Off for more than 3 s, although nobody stopped it. `warning` until the first failure, as for a listener that waits for its first receiver |
 | `input_degraded` | warning | Sound is missing under a live picture, or the format is wrong |
 | `input_sync` | warning, critical | [Sound and picture](#sound-and-picture) drift apart, while the input is on air |
-| `state_not_saved` | warning, critical | A restart would lose the audio mapping (`warning`), or put a stopped destination back on air (`critical`). Also when the disk takes more than 1 s to save |
+| `state_not_saved` | warning, critical | A restart would lose the audio mapping or stopped destinations (`warning`, including when `BME_STATE_DIR` is unset and storage is `disabled`), or fail to keep stopped destinations off air (`critical`, when storage is `failed`). Also `warning` when the disk takes more than 1 s to save |
 
-An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred.
+An alarm ends after 3 s without the problem, so a signal that comes and goes is one alarm and not a hundred (`input_sync` takes 8 s total: 5 s calm in `SyncAlarm` plus 3 s here).
 
 ## Events
 
@@ -186,7 +197,7 @@ Everything that the engines log is also an event: alarms that begin and end, cha
 
 Others exist and may be added: ignore the ones you do not know.
 
-**History.** `GET /events/history?after=0&limit=200` gives a page, oldest first. For the next one, send back its `next_after` as `after`, and its `run_id`. The last 2,000 events are kept in memory, up to 16 MB; `missed` says how many are gone. They outlive a crash of the engine, but not of this service. When it returns it reads again what the running engines still have.
+**History.** `GET /events/history?after=0&limit=200` gives a page, oldest first. For the next one, send back its `next_after` as `after`, and its `run_id`. The last 2,000 events are kept in memory, up to 16 MiB; `missed` says how many are gone. They outlive a crash of the engine, but not of this service. When it returns it reads again what the running engines still have.
 
 **Live.** `GET /events/stream` sends the same events as they happen, as server-sent events:
 
@@ -194,7 +205,7 @@ Others exist and may be added: ignore the ones you do not know.
 curl -N -H "$AUTH" $API/events/stream
 ```
 
-After a disconnection, send the last `id` in the header `Last-Event-ID` and you get what came in between. Browsers do that by themselves. If part of it is no longer kept, a message of type `missed` says how many events are gone.
+Each message carries `id: <run_id>.<id>`. After a disconnection, send that value in the header `Last-Event-ID` and you get what came in between. Browsers do that by themselves. If part of it is no longer kept, a message of type `missed` says how many events are gone.
 
 **This service warns nobody.** It says what is wrong; a separate program decides who hears about it. That program must also notice when this one stops answering.
 
@@ -216,25 +227,29 @@ There is no dedicated module yet. The *Generic HTTP Requests* connection sends t
 | `bme_program_ingest_locked` | 0: no healthy input |
 | `bme_alarm_active` | present, with `alarm`, `severity`, and `destination`: one rule covers all the [alarms](#alarms) |
 | `bme_contingency_freeze_active` | 1 during confirmed freeze |
-| `bme_audio_encoder_drops_total` | Audio blocks dropped in pre-AAC queues |
+| `bme_audio_encoder_drops_total` | Audio blocks dropped in pre-AAC queues ([troubleshooting](troubleshooting.md#audio-and-sync)) |
 | `bme_contingency_slate_active` | 1: viewers see the slate |
-| `bme_destination_state` | the `streaming` state is 0 |
+| `bme_destination_state` | `state="streaming"` is 0 (one series per state: `stopped`, `connecting`, `streaming`, `reconnecting`, `stopping`; `1` for current, `0` otherwise) |
 | `bme_ingest_frames_dropped_total`, `bme_ingest_audio_late_total`, `bme_destination_dropped_units_total` | increasing |
 | `bme_audio_clipped_samples_total` | increasing: the mix is too loud |
 | `bme_output_late_units_total` | increasing: the output buffer is too short |
-| `bme_input_sync_level` | 2: sound and picture are drifting apart |
+| `bme_input_sync_level` | `2` (`0` steady, `1` attention, `2` alert): sound and picture are drifting apart |
+| `bme_input_av_offset_ms` | Magnitude of engine-added A/V offset in ms (`abs().round()`; sign is dropped, unlike JSON `input_sync.av_offset_ms`) |
 
 `bme_input_srt_packets_dropped` and `bme_destination_srt_packets_dropped` count packets that the network lost for good since the connection began. If they grow, use a longer SRT `latency`: about four times `rtt_ms`.
 
-`bme_ingest_frames_dropped_total` counts frames that arrived too late or did not fit the queue. It does not count the single frames skipped to follow a sender whose clock runs fast.
+`bme_ingest_frames_dropped_total` counts frames rejected for excessive lead (`> 3 s`), frames that arrived past `input.reserve_ms` (which may still be accepted if their slot is free), and frames dropped from full raw queues. It does not count single frames skipped to follow a fast sender clock. `audio_peak_dbfs`, `recovery.*`, `srt.latency_ms`, and `srt.packets_retransmitted` are not exported to Prometheus.
 
 ## The engine's own API
 
-Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1/status`, `GET /v1/config`, `GET /v1/info`, `GET /v1/events`, `POST /v1/command`, and `GET /healthz`. Beyond the local machine, both services refuse to start without `BME_API_TOKEN`. Only `/healthz` is open.
+Each engine also answers on its own port (`127.0.0.1:9100` by default): `GET /v1/status`, `GET /v1/config`, `GET /v1/info`, `GET /v1/events`, `POST /v1/command`, and `GET /healthz`. Beyond the local machine, both services refuse to start without `BME_API_TOKEN`. Only `/healthz` is open on either service.
 
 ## Integration and failure contract
 
-Use the v1 paths and tolerate new JSON fields. Read program, ingest, contingency and destination states separately. A healthy HTTP endpoint only proves that the process answered. A missing peak array on an older engine means no measurement. Read `liveness.contingency_freeze_active` alongside `contingency_slate_active`. A false value on a legacy peer cannot establish live video.
+- Use the v1 paths and tolerate new JSON fields.
+- Read program, ingest, contingency, and destination states separately. A healthy HTTP endpoint only proves the process answered.
+- Treat a missing `audio_peak_dbfs` array on an older engine as no measurement.
+- Read `liveness.contingency_freeze_active` alongside `contingency_slate_active`; `false` on a legacy peer cannot establish live video.
 
 ```bash
 curl --fail-with-body -H "$AUTH" "$API/programs/pgm1"
@@ -244,12 +259,6 @@ curl --fail-with-body -H "$AUTH" -H 'Content-Type: application/json' \
 
 The second command releases manual recovery when pictures are available. In automatic recovery it pins live until an explicit `auto`. Verify the returned mode and subsequent snapshot. For direct engine writes supply `X-BME-Program-Id: pgm1` on POST /v1/command. A mismatch returns 409 before any change. The controller retains its preliminary status check for older engines that ignore this optional header. Upgrade engines first.
 
-| Response | Operator action |
-|---|---|
-| 401 | Verify bearer configuration |
-| 404 | Check program and destination IDs |
-| 422 | Inspect the rejected setting |
-| 502 / 503 | Check engine address, identity and availability. Read back actual state before retrying |
-| 429 on upgrade | Back off and consolidate subscribers |
+See [HTTP responses](#http-responses) for status codes and recovery steps.
 
 After a timeout, read the state before you try again: the command may have worked. Within v1, fields, event types, and alarm codes may be added, and are never renamed or removed. A test checks that every operation of the OpenAPI document exists.

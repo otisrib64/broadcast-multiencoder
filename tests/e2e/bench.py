@@ -26,11 +26,13 @@ from gi.repository import Gst, GstApp  # noqa: E402,F401
 
 from rig import PASSPHRASE, Rig  # noqa: E402
 
+# SRT allows this many milliseconds for lost packets to be sent again.
 SRT_INPUT_MS = 200
 SRT_OUTPUT_MS = 120
 INPUT_TRACKS = 8
+# Test brightness on the left edge of row 9 in the 32×18 gray picture.
 FLASH_LUMA = 200
-# Longer than any plausible latency, so a received flash pairs with only one sent flash.
+# Pairing assumes a flash arrives before the next one is sent.
 FLASH_PERIOD_FRAMES = 180
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
@@ -64,6 +66,8 @@ class LatencyProbe:
         self.was_bright = False
 
     def _on_sent(self, _pad: Gst.Pad, _info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+        # `tap` sits downstream of `flash`, so the timestamp is captured when the brightened
+        # frame (armed on the previous call) leaves `tap`, right before resetting brightness to 0.0.
         if self.frames % FLASH_PERIOD_FRAMES == 31:
             self.sent.append(time.monotonic())
         self.frames += 1
@@ -81,16 +85,15 @@ class LatencyProbe:
         return Gst.FlowReturn.OK
 
     def latencies_ms(self) -> list[float]:
+        """Time in ms from sending a flash to seeing it decoded.
+        Includes the source encoder and both SRT windows. Audio is not measured.
+        """
         pairs = ((max((s for s in self.sent if s < seen), default=None), seen) for seen in self.seen)
         return [(seen - sent) * 1000 for sent, seen in pairs if sent is not None]
 
 
 def record_feed(path: Path, seconds: float) -> None:
-    """Encodes an 8-track 1080p59.94 feed ahead of time.
-
-    A live test source would compete with the engines for CPU, fall behind real time, and make
-    healthy engines look like they drop frames.
-    """
+    """Record once so generating eight audio tracks and video cannot slow the engines."""
     tones = [f"sine=frequency={400 + 100 * n}:sample_rate=48000" for n in range(INPUT_TRACKS)]
     inputs = [arg for tone in tones for arg in ("-f", "lavfi", "-i", tone)]
     maps = [arg for n in range(INPUT_TRACKS + 1) for arg in ("-map", str(n))]
@@ -102,17 +105,22 @@ def record_feed(path: Path, seconds: float) -> None:
 
 
 def replay_feed(path: Path, rig: Rig) -> subprocess.Popen[bytes]:
+    """Replay at normal speed. The caller must stop and reap the process."""
     uri = f"srt://127.0.0.1:{rig.in_port}?mode=caller&passphrase={PASSPHRASE}&pkt_size=1316"
     return subprocess.Popen(["ffmpeg", "-v", "error", "-re", "-i", str(path), "-map", "0", "-c", "copy",
                              "-f", "mpegts", uri], stderr=subprocess.DEVNULL)
 
 
 def cpu_seconds(pid: int) -> float:
+    """User and system CPU seconds since the process started."""
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
 
 
 def measure_latency(encoder: str, seconds: float) -> dict[str, float]:
+    """Skip the first flash and report minimum, median and maximum delay in ms.
+    The command always measures latency for 20 s.
+    """
     with Rig("bench_latency", 25000, encoder) as rig:
         rig.start_rtmp_server()
         probe = LatencyProbe(rig)
@@ -131,6 +139,9 @@ def measure_latency(encoder: str, seconds: float) -> dict[str, float]:
 
 
 def measure_load(encoder: str, engines: int, seconds: float) -> list[dict[str, float]]:
+    """Measure load over the requested interval. Failures include startup.
+    CPU time belongs to the launcher, which may be a container client.
+    """
     rigs = [Rig(f"bench_load{n}", 25100 + n * 10, encoder) for n in range(engines)]
     feed = rigs[0].dir / "feed.ts"
     senders: list[subprocess.Popen[bytes]] = []

@@ -1,4 +1,5 @@
-//! Exercises the control API against a fake engine speaking the real wire contract over TCP.
+//! Exercise the control API against a local test engine.
+//! All tests in this process share one event history.
 
 use std::sync::{Arc, Mutex};
 
@@ -104,7 +105,7 @@ async fn fake_command(
     Json(status.clone()).into_response()
 }
 
-/// Two events, of a run that began at 7.
+/// Run 7 always has two events. A reader from another run gets both.
 async fn fake_events(Query(query): Query<EventQuery>) -> Json<Value> {
     let is_known = query.run_id == Some(7);
     let events: Vec<_> = [1, 2]
@@ -120,7 +121,6 @@ async fn fake_events(Query(query): Query<EventQuery>) -> Json<Value> {
     Json(json!({ "run_id": 7, "events": events, "missed": 0, "next_after": 2 }))
 }
 
-/// Starts a fake engine and returns it with its base URL and server task.
 async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -319,7 +319,7 @@ async fn never_reports_success_without_an_engine() {
 #[tokio::test]
 async fn drops_live_status_when_the_engine_disappears() {
     let (_engine, url, server) = spawn_engine("pgm1").await;
-    // One connection per poll: a pooled one would outlive the aborted listener.
+    // A second store avoids reusing the first client's pooled keep-alive socket.
     let store = store_for(Some(&url));
     store.poll("pgm1").await;
     let (_, metrics) = send(&store, Method::GET, "/metrics", None).await;
@@ -401,7 +401,7 @@ async fn serves_every_operation_of_the_openapi_document() {
     let document: Value =
         serde_yaml_ng::from_str(include_str!("../openapi.yaml")).expect("valid YAML");
     let paths = document["paths"].as_object().expect("paths");
-    // The program exists and has no engine, so nothing here is a 404 but an unknown path.
+    // A known program without an engine gives 503 on a valid command route.
     let store = store_for(None);
     for (path, operations) in paths {
         let uri = path
@@ -499,7 +499,12 @@ async fn asks_the_engine_for_its_configuration() {
     assert_eq!(parse(&body)["version"], "fake");
 }
 
-/// Reads the stream until the wanted number of messages about `program` came.
+/// Another test deliberately raises a connection alarm in the shared history.
+fn is_alarm_of_the_engine(event: &Value) -> bool {
+    event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
+}
+
+/// Wait up to ten seconds for the requested number of engine alarms for pgm1.
 async fn read_stream(store: &ControlStore, last_id: Option<&str>, wanted: usize) -> Vec<Value> {
     let mut request = Request::builder()
         .uri("/api/v1/events/stream")
@@ -524,7 +529,7 @@ async fn read_stream(store: &ControlStore, last_id: Option<&str>, wanted: usize)
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
                 .map(parse)
-                .filter(|event| event["program"] == "pgm1" && event["type"] == "alarm_raised")
+                .filter(|event| event["program"] == "pgm1" && is_alarm_of_the_engine(event))
                 .collect();
         }
     };
@@ -546,15 +551,11 @@ async fn copies_the_events_of_the_engine_once_and_streams_them() {
     tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     let (_, body) = send(&store, Method::GET, "/api/v1/events/history", None).await;
     let page = parse(&body);
-    // The history is shared with the tests that run beside this one.
-    let is_alarm = |event: &&Value| {
-        event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
-    };
     let alarms: Vec<_> = page["events"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(is_alarm)
+        .filter(|event| is_alarm_of_the_engine(event))
         .collect();
     assert_eq!(alarms.len(), 2, "copied once: {alarms:?}");
 

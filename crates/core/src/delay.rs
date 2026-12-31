@@ -1,42 +1,45 @@
+//! The engine holds compressed sound and picture before sending them to outputs.
+//! At 6 Mbit/s, ten seconds of video takes about 7.5 MB in this queue.
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-/// Upper bound on configurable per-stream delay (10 s) to keep the delay line bounded.
 pub const MAX_DELAY_MS: u32 = 10_000;
 
-/// Independent configurable audio and video delays for a program (milliseconds).
-///
-/// Applied by the engine to *encoded* access units, so 10 s of 1080p59.94 costs
-/// megabytes (6 Mbps x 10 s = 7.5 MB) instead of the 1.8 GB raw frames would need.
+/// Extra wait in milliseconds for sound and picture. Increasing the delay inserts
+/// silence for sound and leaves a gap in picture timestamps. Reducing it skips
+/// frames until decode time moves past the last frame sent. Video then needs
+/// a keyframe, a picture a receiver can decode on its own.
+/// PATCH replaces both values. An omitted delay becomes zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelayConfig {
+    /// Delay added to encoded video streams (ms, `0..=MAX_DELAY_MS`).
     #[serde(default)]
     pub video_ms: u32,
+    /// Delay added to encoded audio tracks (ms, `0..=MAX_DELAY_MS`).
     #[serde(default)]
     pub audio_ms: u32,
 }
 
 impl DelayConfig {
-    /// Relative A/V shift; positive delays audio relative to video.
+    /// Positive values mean sound plays later relative to the picture.
     pub fn net_av_offset_ms(self) -> i64 {
         i64::from(self.audio_ms) - i64::from(self.video_ms)
     }
 }
 
 const DEFAULT_OUTPUT_BUFFER_MS: u32 = 50;
-/// Less would not cover the usual encoding time; more is a delay, not a buffer.
 const OUTPUT_BUFFER_MS: std::ops::RangeInclusive<u32> = 20..=2_000;
 
-/// Holds encoded sound and picture until a fixed time after their timestamp, so that neither a
-/// late input nor a slow moment of the encoder changes the pace of the output.
+/// Schedule encoded frames by timestamp to smooth short variations in delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputBufferConfig {
     pub enabled: bool,
-    /// For the encoding time and for moments when the encoder hangs. The input reserve and the
-    /// frames that the encoder reorders are added to it.
+    /// Extra time in ms for uneven encoding. The engine also budgets for late
+    /// input and for pictures the encoder must put in a different order.
     #[serde(default = "default_output_buffer_ms")]
     pub ms: u32,
 }
@@ -55,6 +58,7 @@ impl Default for OutputBufferConfig {
 }
 
 impl OutputBufferConfig {
+    /// Checks that `ms` is within `20..=2_000`, even when `enabled` is `false`.
     pub fn validate(self) -> Result<(), CoreError> {
         if OUTPUT_BUFFER_MS.contains(&self.ms) {
             return Ok(());

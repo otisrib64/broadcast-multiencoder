@@ -1,4 +1,6 @@
-//! Typed media formats parsed at the YAML boundary (`1080i5994`, `60000/1001`, `1920x1080`).
+//! Parse sizes and rates for program files and capture checks. Interlaced video
+//! sends alternating lines in two fields. Its name gives fields per second,
+//! but the engine counts complete frames per second.
 
 use std::fmt;
 use std::str::FromStr;
@@ -18,6 +20,7 @@ pub struct FrameRate {
 }
 
 impl FrameRate {
+    /// Pass a nonzero denominator. Equality compares both numbers without reducing the fraction.
     pub const fn new(num: u32, den: u32) -> Self {
         Self { num, den }
     }
@@ -53,11 +56,13 @@ impl fmt::Display for FrameRate {
     }
 }
 
-/// Even-dimension raster size (4:2:0 chroma requires even width and height).
+/// Picture size in pixels. Even sides let each 2×2 block share color samples (4:2:0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Resolution {
+    /// Active pixels per line (even, `16..=7680`).
     pub width: u32,
+    /// Active lines per frame (even, `16..=4320`).
     pub height: u32,
 }
 
@@ -90,17 +95,19 @@ impl fmt::Display for Resolution {
     }
 }
 
-/// Broadcast raster name such as `1080i5994`. For interlaced names the trailing
-/// number is the field rate, so `frame_rate` is half of it (`1080i5994` = 30000/1001).
+/// In `1080i5994`, 59.94 fields per second give 30000/1001 full frames per second.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct VideoFormat {
     name: String,
     pub resolution: Resolution,
+    /// `true` for interlaced formats (only `1080i50`, `1080i5994`, and `1080i60` are accepted).
     pub interlaced: bool,
+    /// Full frames per second.
     pub frame_rate: FrameRate,
 }
 
+/// The suffixes 2398, 2997 and 5994 stand for 24, 30 and 60 times 1000/1001.
 fn nominal_rate(digits: &str) -> Option<FrameRate> {
     Some(match digits {
         "2398" => FrameRate::new(24_000, 1001),

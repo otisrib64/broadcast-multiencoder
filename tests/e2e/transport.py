@@ -1,4 +1,7 @@
-"""MPEG-TS transport checks on raw captures: continuity counters, PCR, and muxrate."""
+"""Inspect recordings of MPEG transport streams and change them for failure tests.
+A stream consists of 188-byte packets. Each packet has an identifier (PID)
+that tells the receiver which stream or table the packet belongs to.
+"""
 from __future__ import annotations
 
 import json
@@ -8,17 +11,23 @@ from pathlib import Path
 from typing import Final
 
 PACKET: Final[int] = 188
+# Empty packets with this ID fill unused space in a fixed-rate stream.
 NULL_PID: Final[int] = 0x1FFF
+# Frequency of the 27 MHz PCR (Program Clock Reference) embedded in adaptation fields.
 PCR_HZ: Final[int] = 27_000_000
+# Modulus of the full PCR counter (33-bit base at 90 kHz x 300 ticks per base tick).
 PCR_CYCLE: Final[int] = (2**33) * 300
+# Modulus of 33-bit 90 kHz PTS/DTS (Presentation/Decoding Timestamp); wraps every ~26.5 h.
 PTS_CYCLE: Final[int] = 2**33
 TICKS_PER_MS: Final[float] = 90.0
-# Cutting a window rounds every track on its own; one lost AAC frame would be 21 ms.
+# Tolerance (s) for per-track rounding when cutting a window; one lost AAC frame is 21.3 ms.
 REMUX_ROUNDING_S: Final[float] = 0.001
 
 
 @dataclass(frozen=True)
 class TransportReport:
+    """Summary of raw MPEG-TS packet-level checks returned by `analyze_transport`."""
+
     packets: int
     continuity_errors: int
     max_pcr_gap_ms: float
@@ -30,6 +39,7 @@ class TransportReport:
 
 
 def _pcr(packet: bytes) -> int | None:
+    """Extracts the 27 MHz PCR value from a 188-byte packet, or `None` if absent."""
     has_adaptation = packet[3] & 0x20
     if not has_adaptation or packet[4] < 7 or not packet[5] & 0x10:
         return None
@@ -38,10 +48,15 @@ def _pcr(packet: bytes) -> int | None:
 
 
 def decode_time(packet: bytes) -> int | None:
+    """Read the decode time (DTS) at the start of a media packet, in 90 kHz ticks.
+    Use the display time (PTS) if needed. Return None without a usable time.
+    """
+    # 0x40: PUSI (Payload Unit Start Indicator); 0x10: has_payload; 0x20: has_adaptation.
     if not packet[1] & 0x40 or not packet[3] & 0x10:
         return None
     start = 5 + packet[4] if packet[3] & 0x20 else 4
     pes = packet[start:]
+    # 0x80: has_pts; 0x40: has_dts (DTS follows the 5-byte PTS when set).
     if len(pes) < 14 or pes[:3] != b"\x00\x00\x01" or not pes[7] & 0x80:
         return None
     pos = 14 if pes[7] & 0x40 else 9
@@ -53,6 +68,10 @@ def decode_time(packet: bytes) -> int | None:
 
 
 def analyze_transport(path: Path) -> TransportReport:
+    """Check packet order and compare media times with the sender clock (PCR).
+    Two sync bytes establish packet boundaries. Timing checks start at the first
+    clock mark. The reported bit rate is an average across the measured interval.
+    """
     data = path.read_bytes()
     start = next(i for i in range(PACKET) if data[i] == 0x47 and data[i + PACKET] == 0x47)
     last_packets: dict[int, bytes] = {}
@@ -66,9 +85,10 @@ def analyze_transport(path: Path) -> TransportReport:
         if pid == NULL_PID:
             nulls += 1
             continue
+        # 0x10: has_payload.
         if packet[3] & 0x10:
             previous = last_packets.get(pid)
-            # ISO 13818-1 2.4.3.3 allows a packet to be sent twice with the same counter.
+            # Allow one repeat with the same packet counter.
             is_repeat = previous == packet
             if previous and not is_repeat and packet[3] & 0x0F != (previous[3] + 1) % 16:
                 errors += 1
@@ -114,6 +134,7 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
     for start in range(0, len(out) - 187, 188):
         control = out[start + 3]
         payload = start + 4
+        # 0x20: has_adaptation; 0x10 in byte 5: PCR flag.
         if control & 0x20:
             length = out[start + 4]
             if length and out[start + 5] & 0x10:
@@ -123,9 +144,11 @@ def shift_timestamps(data: bytes, ticks: int) -> bytes:
                 out[at:at + 4] = (base >> 1).to_bytes(4, "big")
                 out[at + 4] = (base & 1) << 7 | out[at + 4] & 0x7F
             payload += 1 + length
+        # 0x40: PUSI; 0x10: has_payload.
         starts_pes = out[start + 1] & 0x40 and control & 0x10 and out[payload:payload + 3] == b"\x00\x00\x01"
         if not starts_pes:
             continue
+        # Top 2 bits of PES byte 7: 2 = has_pts, 3 = has_pts + has_dts.
         flags = out[payload + 7] >> 6
         for index in range({2: 1, 3: 2}.get(flags, 0)):
             at = payload + 9 + 5 * index
@@ -156,6 +179,7 @@ def _pid(packet: bytes) -> int:
 
 
 def _is_sound(packet: bytes) -> bool:
+    """Recognize MPEG audio stream IDs, excluding private streams such as AC-3."""
     header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
     return bool(packet[1] & 0x40) and packet[header:header + 3] == b"\0\0\1" and 0xC0 <= packet[header + 3] < 0xE0
 
@@ -186,10 +210,9 @@ def stall_sound_track(data: bytes, index: int, every_s: float, stall_s: float) -
 
 
 def drop_sound(data: bytes, start_s: float, end_s: float, index: int | None = None, keep_every_s: float | None = None) -> bytes:
-    """Removes one sound track, or all of them, for a while. The program map goes on announcing them.
-
-    With `keep_every_s` one packet of sound still gets through at that interval. The packets that stay are
-    numbered without a gap, so that the receiver does not discard them.
+    """Hide selected sound without changing the list of tracks.
+    Renumber the remaining packets so the receiver sees no gap in the count.
+    Set keep_every_s to let occasional sound through.
     """
     out = bytearray(data)
     starts = range(0, len(out) - PACKET + 1, PACKET)
@@ -221,11 +244,14 @@ def drop_sound(data: bytes, start_s: float, end_s: float, index: int | None = No
     return bytes(out)
 
 
+# Maximum number of trailing reordered frames dropped when sorting PTS on recomputed-DTS captures.
 REORDERED_PICTURES: Final[int] = 4
 
 
 @dataclass(frozen=True)
 class TimelineReport:
+    """Per-stream timestamp continuity summary returned by `analyze_timeline`."""
+
     packets: int
     timestamps: tuple[float, ...]
     duration_s: float
@@ -234,24 +260,23 @@ class TimelineReport:
 
 
 def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> bool:
-    """One AAC packet may be missing at either end, never in the middle, and no track may be shifted.
-
-    A live capture can stop partway through multiplexing the last group of packets, and a destination
-    can open on a keyframe that arrives partway through the first one. Both can happen to one capture.
+    """Allow one missing packet at each end because a recording can cut through
+    a group of tracks. This also allows a one-packet shift throughout.
     """
     starts = ((reference, track), (reference[1:], track), (reference, track[1:]))
     return any(_same_until_the_last(a, b) for a, b in starts)
 
 
 def _same_until_the_last(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    """Returns True if `a` and `b` match within `REMUX_ROUNDING_S` with at most one trailing extra packet."""
     shared = min(len(a), len(b))
     return shared > 0 and abs(len(a) - len(b)) <= 1 and all(abs(x - y) <= REMUX_ROUNDING_S for x, y in zip(a, b))
 
 
 def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:
-    """DTS (not PTS) must increase strictly: PTS legitimately reorders with B-frames.
-
-    When the recorder made up the DTS, the pictures count in the order they are shown.
+    """Measure time between frames in decode order. If the recorder rebuilt those
+    times, sort by display time and omit the last four pictures to allow for
+    reordering. At least two timestamps must remain.
     """
     command = ["ffprobe", "-v", "error", "-select_streams", selector, "-show_entries",
                "packet=pts_time,dts_time", "-of", "json", str(path)]

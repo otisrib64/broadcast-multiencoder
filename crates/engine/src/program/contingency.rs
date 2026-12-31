@@ -1,7 +1,6 @@
-//! Pure failover/recovery state machine with confirmation hysteresis.
-//!
-//! Decides *what* is on air (live, freeze or slate). Applying the decision to the
-//! compositor and audio mixer pads is the program pipeline's job.
+//! Choose between live video, a frozen input frame and a slate.
+//! The slate is a standby picture, or black if no image was supplied.
+//! The program pipeline applies the decision to the compositor and audio mixer.
 
 use bme_core::config::{ContingencyConfig, FreezeConfig, RecoveryMode};
 use bme_core::ContingencyMode;
@@ -9,6 +8,7 @@ use bme_core::ContingencyMode;
 /// A gap longer than this restarts the recovery confirmation window.
 const CONTINUITY_GAP_MS: u64 = 250;
 
+/// Picture selection requested for the program mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnAir {
     Live,
@@ -16,6 +16,7 @@ pub enum OnAir {
     Slate,
 }
 
+/// Keep automatic recovery progress separate from the operator override.
 pub struct Contingency {
     failover_confirm_ms: u64,
     recovery_confirm_ms: u64,
@@ -29,7 +30,8 @@ pub struct Contingency {
 }
 
 impl Contingency {
-    /// Starts on the slate: live must first prove itself for the recovery window.
+    /// Starts on the slate: live must first prove itself for the recovery window
+    /// (and, with `recovery: manual`, wait for an operator `ForceLive`).
     pub fn new(cfg: &ContingencyConfig) -> Self {
         Self {
             failover_confirm_ms: cfg.failover_confirm_ms,
@@ -48,10 +50,15 @@ impl Contingency {
         self.mode
     }
 
+    /// Set the override without restarting automatic confirmation. With
+    /// `recovery: manual`, `ForceLive` releases slate/freeze once input is healthy
+    /// and resets `mode` to `Auto` once live is continuous; if input is absent,
+    /// output stays on `automatic`.
     pub fn set_mode(&mut self, mode: ContingencyMode) {
         self.mode = mode;
     }
 
+    /// Discard continuity evidence after a signal or format break.
     pub fn reset_recovery(&mut self) {
         self.last_return_ms = None;
         self.healthy_since_ms = None;
@@ -63,6 +70,7 @@ impl Contingency {
     }
 
     /// Count distinct input frames, never supervisor ticks or compositor repeats.
+    /// False holds the freeze while recovery is unconfirmed.
     pub fn accept_frame(&mut self, now_ms: u64) -> bool {
         let Some(freeze) = self.freeze else {
             return true;
@@ -89,7 +97,8 @@ impl Contingency {
         false
     }
 
-    /// Advances to `now_ms` given the arrival time of the last input frame.
+    /// Supervisor decision in program milliseconds. Pass `None` for `last_frame_ms`
+    /// before any picture has been accepted.
     pub fn tick(&mut self, now_ms: u64, last_frame_ms: Option<u64>) -> OnAir {
         let age = last_frame_ms.map(|at| now_ms.saturating_sub(at));
         let is_continuous = age.is_some_and(|age| age < self.continuity_gap_ms());
@@ -130,6 +139,7 @@ impl Contingency {
     }
 }
 
+/// Identifies which mixer is reporting its next output position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Medium {
     Video,
@@ -149,6 +159,7 @@ pub struct AirSwitch {
 }
 
 impl AirSwitch {
+    /// Start both mixers on the same selection at program time zero.
     pub fn new(on_air: OnAir) -> Self {
         Self {
             before: on_air,
@@ -202,7 +213,7 @@ mod tests {
         })
     }
 
-    /// Runs with frames arriving every tick inside `[from, to)`.
+    /// Runs over ticks in `[from, to)`; uses `last` when `Some(_)`, or simulates frames arriving at every tick when `None`.
     fn run(m: &mut Contingency, from: u64, to: u64, last: Option<u64>) -> OnAir {
         let mut state = OnAir::Slate;
         for now in (from..to).step_by(20) {

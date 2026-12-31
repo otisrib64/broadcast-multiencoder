@@ -1,5 +1,6 @@
 //! Resolves `*_env` references into live endpoints and rejects configurations
 //! the engine cannot honor, instead of silently degrading them.
+//! Called by `bme-engine validate` and `Engine::start` before opening any device or socket.
 
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ const SRT_PASSPHRASE_LEN: std::ops::RangeInclusive<usize> = 10..=79;
 pub struct Redactor(Vec<String>);
 
 impl Redactor {
+    /// Hide known values before logging. A matching secret shorter than six bytes
+    /// causes the entire message to be withheld.
     pub fn apply(&self, text: &str) -> String {
         // A one-letter key could destroy the surrounding diagnostic. Fail closed instead.
         if self.0.iter().any(|s| s.len() < 6 && text.contains(s)) {
@@ -37,8 +40,11 @@ impl Redactor {
 /// Resolved network endpoint. `Debug` is intentionally not implemented.
 #[derive(Clone)]
 pub struct Endpoint {
+    /// Resolved transport address. May contain credentials or a stream key.
     pub uri: String,
+    /// Separate SRT secret, if configured through an environment reference.
     pub passphrase: Option<String>,
+    /// Filter diagnostics using the secrets associated with this endpoint.
     pub redactor: Redactor,
 }
 
@@ -53,6 +59,7 @@ impl Endpoint {
         }
     }
 
+    /// Attempts start at one. For callers, 0.5 selects no jitter.
     /// Backing off is a courtesy to a server we dial. A listener has none, and while its port is
     /// closed the peer that could put it back on air is refused.
     pub fn retry_wait(&self, policy: ReconnectPolicy, attempt: u32, jitter_unit: f64) -> Duration {
@@ -114,6 +121,7 @@ fn embedded_secrets(uri: &str) -> Vec<String> {
         .collect()
 }
 
+/// Read a named variable at startup. Required references reject None and empty values.
 pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 fn require(lookup: EnvLookup, name: &str) -> Result<String, CoreError> {
@@ -134,11 +142,16 @@ fn passphrase(lookup: EnvLookup, name: Option<&String>) -> Result<Option<String>
     ))
 }
 
+/// Resolved network endpoint or DeckLink device number for the ingest worker.
 pub enum InputSource {
     Srt(Endpoint),
     Decklink(u16),
 }
 
+/// Resolve a supported input before starting ingest. Call `ensure_supported`
+/// first; non-DeckLink input types are treated as SRT. Does not inject a
+/// default latency because `srtsrc` takes `input.latency_ms` directly. Rejects
+/// missing settings, malformed SRT addresses and invalid passphrase lengths.
 pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSource, CoreError> {
     if cfg.input.input_type == InputType::Decklink {
         return cfg
@@ -165,6 +178,9 @@ pub fn input_endpoint(cfg: &ProgramConfig, lookup: EnvLookup) -> Result<InputSou
     Ok(InputSource::Srt(Endpoint::new(uri, None, passphrase)))
 }
 
+/// Resolve one output before spawning its worker. RTMP keys extend the URL,
+/// and SRT URLs without a latency parameter receive the 300 ms default.
+/// An invalid address or missing referenced variable aborts startup.
 pub fn destination_endpoint(
     dest: &DestinationConfig,
     lookup: EnvLookup,
@@ -204,6 +220,7 @@ fn ensure_encoder_settings(profile: &VideoProfile) -> Result<(), CoreError> {
         "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7"
     );
     let has_known_tune = matches!(profile.tune.as_str(), "hq" | "ll" | "ull");
+    // CPU encoders ignore the required `preset` and `tune` config fields.
     let checks = [
         (
             "rate_control",
@@ -240,7 +257,8 @@ fn ensure_encoder_settings(profile: &VideoProfile) -> Result<(), CoreError> {
     })
 }
 
-/// Fails closed on valid configuration that this engine version does not implement.
+/// Check engine restrictions on a parsed program without opening devices or resolving
+/// environment variables. Even validation logs a warning for fixed transport rates.
 pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
     let unsupported = |field: &str, what: &str| {
         Err(CoreError::invalid_field(
@@ -267,6 +285,9 @@ pub fn ensure_supported(cfg: &ProgramConfig) -> Result<(), CoreError> {
         }
     }
     for dest in &cfg.destinations {
+        // The program clock reference (PCR) tells receivers how far the sender clock
+        // has advanced. A fixed transport rate can put it ahead of decoding time on
+        // scene changes when null-packet padding outpaces coded pictures.
         if dest.transport_bitrate_kbps.is_some() {
             bme_service::log_event(
                 bme_service::Level::Warn,

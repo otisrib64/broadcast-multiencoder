@@ -1,21 +1,20 @@
-//! Keeps the audio mapping across restarts, in a file that only the engine writes.
+//! Keep changes to the stereo mixes across restarts. Before the program starts,
+//! restore each destination only if its configured mix still matches the saved baseline.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::fs;
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bme_core::{AudioMapping, CoreError, DestinationMapping, MappingStorage, TrackMapping};
 use bme_service::{log_event, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::program::lock;
-
-pub(crate) const FILE_VERSION: u32 = 1;
+use crate::program::pipeline::lock;
+use crate::state::state_file::{file_name, warn, Writer, FILE_VERSION};
 
 #[derive(Serialize, Deserialize)]
 struct SavedMapping {
@@ -31,38 +30,7 @@ struct SavedDestination {
     tracks: Vec<TrackMapping>,
 }
 
-/// Saves on its own thread: a slow disk delays the file, never a command or the program.
-pub(crate) struct Writer {
-    snapshots: Sender<String>,
-    thread: thread::JoinHandle<()>,
-}
-
-impl Writer {
-    /// `failure` names the log line for a file that cannot be written.
-    pub(crate) fn spawn(
-        path: PathBuf,
-        failure: &'static str,
-        storage: Arc<Mutex<MappingStorage>>,
-    ) -> Result<Self> {
-        let (snapshots, receiver) = channel();
-        let thread = thread::Builder::new()
-            .name("state-writer".into())
-            .spawn(move || write_snapshots(&path, failure, &receiver, &storage))
-            .context("start the state writer")?;
-        Ok(Self { snapshots, thread })
-    }
-
-    pub(crate) fn send(&self, snapshot: String) {
-        // The receiver lives until this sender is dropped.
-        let _ = self.snapshots.send(snapshot);
-    }
-
-    /// Accepts nothing more; the returned thread ends after the last snapshot is on disk.
-    pub(crate) fn close(self) -> thread::JoinHandle<()> {
-        self.thread
-    }
-}
-
+/// Configured reset target and optional writer for operator changes.
 pub struct MappingStore {
     configured: AudioMapping,
     storage: Arc<Mutex<MappingStorage>>,
@@ -70,7 +38,10 @@ pub struct MappingStore {
 }
 
 impl MappingStore {
-    /// Returns the store and the mapping to go on air with. A bad file never keeps the program off air.
+    /// Read synchronously at startup and return the initial mix. An unreadable file
+    /// leaves configured routes in use and skips the startup probe write (a later `save`
+    /// overwrites it). `None` disables disk storage. Failure to start the background
+    /// writer aborts setup.
     pub fn open(
         state_dir: Option<&Path>,
         program_id: &str,
@@ -102,15 +73,18 @@ impl MappingStore {
         Ok((store, current))
     }
 
+    /// Original program mapping used by the reset command.
     pub fn configured(&self) -> &AudioMapping {
         &self.configured
     }
 
+    /// Latest writer state for status and shutdown polling.
     pub fn storage(&self) -> MappingStorage {
         *lock(&self.storage)
     }
 
-    /// Refuses after `close`: whoever asked must not believe that this one is on disk.
+    /// Queue the mix before applying it on air. Success can mean storage is disabled
+    /// or a write is pending. A closed writer refuses the change.
     pub fn save(&self, mapping: &AudioMapping) -> Result<(), CoreError> {
         let writer = lock(&self.writer);
         let Some(writer) = writer.as_ref() else {
@@ -126,17 +100,11 @@ impl MappingStore {
         Ok(())
     }
 
-    /// Accepts no more changes; the returned thread ends after the last one is on disk.
+    /// Close the writer and return its handle without waiting for disk I/O.
+    /// None means persistence is disabled or the writer was already closed.
     pub fn close(&self) -> Option<thread::JoinHandle<()>> {
         lock(&self.writer).take().map(Writer::close)
     }
-}
-
-/// An id may hold any character, and a path must not leave the directory.
-pub(crate) fn file_name(program_id: &str, kind: &str) -> String {
-    let is_safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    let id = program_id.replace(|c| !is_safe(c), "_");
-    format!("{id}.{kind}.json")
 }
 
 fn snapshot(configured: &AudioMapping, mapping: &AudioMapping) -> SavedMapping {
@@ -151,50 +119,6 @@ fn snapshot(configured: &AudioMapping, mapping: &AudioMapping) -> SavedMapping {
                 tracks: now.tracks.clone(),
             })
             .collect(),
-    }
-}
-
-fn write_snapshots(
-    path: &Path,
-    failure: &str,
-    snapshots: &Receiver<String>,
-    storage: &Mutex<MappingStorage>,
-) {
-    while let Ok(mut latest) = snapshots.recv() {
-        loop {
-            latest = snapshots.try_iter().last().unwrap_or(latest);
-            let result = write_atomically(path, &latest);
-            let mut storage = lock(storage);
-            if let Ok(newer) = snapshots.try_recv() {
-                latest = newer;
-                continue;
-            }
-            *storage = match result {
-                Ok(()) => MappingStorage::Saved,
-                Err(err) => {
-                    warn(failure, path, &err.to_string());
-                    MappingStorage::Failed
-                }
-            };
-            break;
-        }
-    }
-}
-
-/// A power cut leaves the old file or the new one, never half of one.
-pub(crate) fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
-    let partial: PathBuf = path.with_extension("json.partial");
-    let mut file = File::create(&partial)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&partial, path)?;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    match File::open(parent)?.sync_all() {
-        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
-            warn("directory_sync_unsupported", path, &err.to_string());
-            Ok(())
-        }
-        result => result,
     }
 }
 
@@ -213,7 +137,8 @@ fn read(path: &Path) -> Result<Option<SavedMapping>> {
     Ok(Some(saved))
 }
 
-/// The mapping to start with, and whether the file may be replaced: not one that nobody could read.
+/// Returns the starting mapping and whether to write it back at once. An unreadable file is
+/// left alone here, but the next live change replaces it.
 fn restore(path: &Path, configured: &AudioMapping) -> (AudioMapping, bool) {
     let mut mapping = configured.clone();
     let saved = match read(path) {
@@ -251,20 +176,13 @@ fn restore_destination(mapping: &mut AudioMapping, saved: SavedDestination) -> R
     mapping.replace(&wanted).map_err(|err| err.to_string())
 }
 
-pub(crate) fn warn(operation: &str, path: &Path, error: &str) {
-    log_event(
-        Level::Warn,
-        operation,
-        json!({ "file": path.display().to_string(), "error": error }),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bme_core::{AudioMappingUpdate, ProgramConfig};
+    use std::path::PathBuf;
 
-    const YAML: &str = include_str!("../../../config/examples/program-4x-8ch-cbr.yaml");
+    const YAML: &str = include_str!("../../../../config/examples/program-4x-8ch-cbr.yaml");
 
     fn configured(yaml: &str) -> AudioMapping {
         AudioMapping::from_config(&ProgramConfig::from_yaml_str(yaml).expect("valid example"))

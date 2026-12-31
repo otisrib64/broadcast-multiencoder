@@ -1,4 +1,5 @@
 //! One smooth clock for everything that comes from a sender.
+//! A program clock reference (PCR) is a sample of that clock in the transport stream.
 //!
 //! The demuxer dates packets by when they arrive. An uneven sender (FFmpeg reading a file strays
 //! by up to 0.5 s) therefore shakes every timestamp, and picture and sound follow at different
@@ -7,16 +8,20 @@
 
 use std::collections::VecDeque;
 
+/// MPEG-TS PCR ticks at 27 MHz (33-bit 90 kHz base times 300 plus a 9-bit extension).
 const PCR_HZ: i128 = 27_000_000;
+/// 33-bit × 300 wrap period (~26.5 hours).
 const PCR_CYCLE: u64 = (1 << 33) * 300;
 /// Delays only ever add up on the way, so the smallest of the last second is the true one.
 const WINDOW_NS: i64 = 1_000_000_000;
 /// A shorter window right after a stall holds only packets that were stuck in it.
 const TRUSTED_WINDOW_NS: i64 = 800_000_000;
-/// A session this young is not on air yet, so a jump costs nothing.
+/// Allow abrupt corrections while the estimate is settling.
 const YOUNG_NS: i64 = 1_500_000_000;
 /// Five times faster than any real clock drifts; the audio servo follows within 1 ms.
+/// Dimensionless `s/s` ratio (500 ppm / 0.05%).
 const FINE_SPEED: f64 = 0.0005;
+/// Dimensionless `s/s` ratio (2,500 ppm / 0.25%).
 const COARSE_SPEED: f64 = 0.0025;
 const COARSE_ERROR_NS: f64 = 40e6;
 /// The sender restarted its timestamps, or the demuxer will assume so.
@@ -30,7 +35,7 @@ struct Stream {
     sent_ns: i64,
     started_ns: i64,
     arrived_ns: i64,
-    /// Arrival minus sending time, smoothed.
+    /// Arrival minus sending time, smoothed (e.g., sender=10 s, arrived=10.2 s -> delay=+0.2 s).
     delay_ns: f64,
     /// (arrival, delay) of the last second.
     window: VecDeque<(i64, i64)>,
@@ -47,6 +52,7 @@ pub struct InputClock {
 }
 
 impl InputClock {
+    /// Set the late arrival limit in nanoseconds after allowing time for decoding.
     pub fn new(late_limit_ns: i64) -> Self {
         Self {
             late_limit_ns: late_limit_ns as f64,
@@ -56,12 +62,12 @@ impl InputClock {
         }
     }
 
-    /// Corrections too large to spread over time. Each one is a visible and audible skip.
+    /// Count resets, restarts of an existing clock and abrupt timing corrections.
     pub fn jumps(&self) -> u64 {
         self.jumps
     }
 
-    /// How uneven the arrivals of the last second were.
+    /// Peak-to-peak delay in nanoseconds over the current window, zero when empty.
     pub fn jitter_ns(&self) -> i64 {
         let delays = self.stream.iter().flat_map(|s| &s.window).map(|&(_, d)| d);
         let (low, high) = delays.fold((i64::MAX, i64::MIN), |(low, high), d| {
@@ -75,11 +81,13 @@ impl InputClock {
         self.stream.as_ref().is_none_or(Stream::is_young)
     }
 
+    /// Forget the reference sequence but retain the offset for units still in flight.
     pub fn reset(&mut self) {
         self.stream = None;
         self.jumps += 1;
     }
 
+    /// Sender time in nanoseconds, or None without a nonnegative estimate.
     /// Packets between two references take the time of the last one: their own arrival is uneven,
     /// and would bring back the jitter that was taken out.
     ///
@@ -94,11 +102,14 @@ impl InputClock {
         self.delay_ns
     }
 
+    /// Corrected arrival time of the latest reference, or None before a reference or after reset.
     pub fn current_ns(&self) -> Option<i64> {
         let stream = self.stream.as_ref()?;
         Some(stream.sent_ns + stream.delay_ns.round() as i64)
     }
 
+    /// Pair a 27 MHz sender clock reading with its arrival in program nanoseconds.
+    /// Return the corrected arrival time in nanoseconds.
     pub fn observe(&mut self, pcr: u64, arrived_ns: i64) -> i64 {
         let late_limit_ns = self.late_limit_ns;
         let followed = self

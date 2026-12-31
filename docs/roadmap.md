@@ -1,5 +1,7 @@
 # Roadmap and limitations
 
+For broadcast and project terms, see the [glossary](glossary.md).
+
 ## Status
 
 **Pre-release.** Four SRT programs with eight audio channels ran for 27 hours on one GPU and recovered from 162 injected failures. Eight programs ran in a separate density test. The [16-channel CPU pilot](measurements.md#16-channel-srt-pilot-on-cpu-26-december-2026) failed all three content checks in 301 seconds at 1080p59.94. A short 720p replay passed. Physical SDI and the complete eight-program system await field evidence.
@@ -76,6 +78,19 @@ H.264 and HEVC are P0. Enhanced RTMP with HEVC and both AV1 paths are P1. Qualif
 
 **Patents, to check with a lawyer before selling or distributing a product.** All three have patent holders or pools that claim fees, AV1 included, although its creators offer it royalty-free. The license of this project covers its code, not those patents, and neither does using an NVIDIA card. Notes from December 2026, not legal advice.
 
+## Known limitations
+
+- SRT is the qualified input path in the lab. Experimental DeckLink capture requires hardware qualification.
+- The reference NVENC path converts 1080i59.94 to 1080p59.94 ([why](hardware.md#1080i)).
+- An RTMP destination carries one stereo mix. Use SRT for more channels.
+- There is no pass-through: the input is always decoded and encoded again.
+- A destination that reconnects starts with up to 0.4 s without audio.
+- If a sender adds an audio track with a *lower* PID in the middle of a session, the other tracks are renumbered on air. Announce all tracks from the start.
+- If a sender sends wrong timestamps for a moment while its clock stays right, sound can be missing for about 6 s. It recovers by itself.
+- The 1080p to 720p conversion is softer than the one in OBS, by about 3 VMAF points. At 1080p the two are level.
+- `rate_control: vbr` has no ceiling yet and can spend more than `bitrate_kbps`: 7.6 Mbps for 6 in one test. Use `cbr` on air.
+- OpenH264 comes from Ubuntu, so Cisco's patent license does not cover it. Check the H.264 patent terms before you distribute an image.
+
 ## Ideas under discussion
 
 The following options are subject to operational review. The priority table above defines the current scope.
@@ -120,9 +135,7 @@ Eight buses of 16 channels remain independent. Cross-program audio is P3. A glob
 
 ### Challenge: convert any format to any other
 
-This is the strategic direction for video processing.
-
-Ideally the program converts between all formats, in any direction: resolution, frame rate, interlaced or progressive, and SDR or HDR. Examples, all from a 1080i59.94 SDR input:
+The goal is to convert resolution, frame rate, scan type and dynamic range in either direction. The [video plan](video-roadmap.md) covers field handling, scaling, cadence and color. These examples start with 1080i59.94 SDR.
 
 | Output | What it takes |
 |---|---|
@@ -133,15 +146,9 @@ Ideally the program converts between all formats, in any direction: resolution, 
 | 4K 25 | Scaling and a rate that does not divide evenly |
 | 4K 24 HDR | All of the above |
 
-| Conversion | Today | Missing |
-|---|---|---|
-| **1080i to 1080p** | Works: 1080i59.94 becomes 1080p59.94 | |
-| **Progressive to 1080i** | | An encoder that supports it, and correct fields |
-| **Resolution** | Simple scaling, for each video profile | High-quality scaling to 4K |
-| **Frame rate** | Simple: frames are repeated or dropped | Smooth conversion between unrelated rates |
-| **SDR and HDR** | SDR only | HLG first, then PQ, then converting between HDR and SDR both ways |
+Today each profile can scale the picture and repeat or drop frames. Progressive to 1080i still needs correct field generation and a compatible encoder. High-quality 4K scaling and smooth conversion between unrelated rates remain open. Output is SDR only. The [HDR plan](video-roadmap.md#hdr-and-universal-conversion) starts with HLG, then PQ, then two-way conversion between SDR and HDR.
 
-Every broadcast rate and standard should be accepted on both sides:
+Target formats for both input and output include the following families.
 
 | Family | Formats |
 |---|---|
@@ -152,13 +159,9 @@ Every broadcast rate and standard should be accepted on both sides:
 
 Today the program file already accepts all these rates in 720p, 1080, and 2160p, but only 59.94 is tested from end to end. Standard definition is refused.
 
-Inside the NTSC or the PAL family the rates divide evenly, except 23.976. Between families, such as 59.94 to 50, they do not: that is the hard conversion.
+The [planned cadence tests](video-roadmap.md#cadence-and-fields) cover exact halves, 23.976 and cross-family conversions such as 59.94 to 50. At 59.94 to 25 or 24 fps, dropping frames makes motion uneven and interpolation can introduce artifacts.
 
-Some limits belong to the picture, not to the program:
-
-- 59.94 to 25 or 24 fps does not divide evenly. Dropping frames makes motion uneven, and creating new ones can leave artifacts.
-- 1080 to 4K and SDR to HDR do not create detail that was never captured.
-- HDR for television is progressive only (BT.2100), so 1080i HDR is not a target.
+Neither upscaling 1080 to 4K nor converting SDR to HDR restores missing detail. Television HDR is progressive only (BT.2100), so 1080i HDR is outside the target.
 
 ### Far future: a delay for each destination
 
@@ -168,19 +171,6 @@ Each SRT or RTMP destination of a program could have its own delay. Interesting,
 
 The current scope covers encoding and distribution. One day a separate project may receive the SRT outputs and decode them, with all their audio channels. This encoder does not depend on it: its outputs stay in open, standard formats, for any receiver.
 
-## Known limitations
-
-- SRT is the qualified input path in the lab. Experimental DeckLink capture requires hardware qualification.
-- The reference NVENC path converts 1080i59.94 to 1080p59.94 ([why](hardware.md#1080i)).
-- An RTMP destination carries one stereo mix. Use SRT for more channels.
-- There is no pass-through: the input is always decoded and encoded again.
-- A destination that reconnects starts with up to 0.4 s without audio.
-- If a sender adds an audio track with a *lower* PID in the middle of a session, the other tracks are renumbered on air. Announce all tracks from the start.
-- If a sender sends wrong timestamps for a moment while its clock stays right, sound can be missing for about 6 s. It recovers by itself.
-- The 1080p to 720p conversion is softer than the one in OBS, by about 3 VMAF points. At 1080p the two are level.
-- `rate_control: vbr` has no ceiling yet and can spend more than `bitrate_kbps`: 7.6 Mbps for 6 in one test. Use `cbr` on air.
-- OpenH264 comes from Ubuntu, so Cisco's patent license does not cover it. Check the H.264 patent terms before you distribute an image.
-
 ## Not planned
 
 Scenes, browser sources, text overlays, transitions, screen capture, and recording. OBS and vMix do that well. This project sits after them.
@@ -188,7 +178,7 @@ Scenes, browser sources, text overlays, transitions, screen capture, and recordi
 ## Qualification sequence for the multichannel encoder
 
 1. **Fast regression on every change.** Run workspace tests and real SRT/RTMP with source loss, track changes and a stalled peer. Verify the clock, every channel, status transitions and restart. Keep the default transport variable-rate. Review [integration risks](integration-audit.md) before any release.
-2. **Operational trials.** Repeat 30-minute steps after warm-up to expose queue saturation and compare thermal trends. Start with one SDI input and 16 discrete channels. Scale to 2, 4 and 8 programs. Sweep 8, 16, 24, 32 and higher destination counts, including 20+2. Alternate one shared recipe and incompatible profiles. Exercise slow, failed and restarted peers and one service restart. Compare H.264 and HEVC first. Qualify AV1 separately with each receiver. Treat the sweep as a proposed method. Recommend configurable operating limits only after repeatable results.
+2. **Operational trials.** Follow the [audio qualification priorities](audio-matrix.md#qualification-and-priorities). Repeat 30-minute steps after warm-up to expose queue saturation and compare thermal trends. Start with one SDI input and 16 discrete channels. Scale to 2, 4 and 8 programs. Sweep 8, 16, 24, 32 and higher destination counts, including 20+2. Alternate one shared recipe and incompatible profiles. Exercise slow, failed and restarted peers and one service restart. Compare H.264 and HEVC first. Qualify AV1 separately with each receiver. Treat the sweep as a proposed method. Recommend configurable operating limits only after repeatable results.
 3. **Endurance.** Run 27 hours to cross the 33-bit MPEG wrap, then 72 hours for multiple cycles and memory trends. Separate the source generator and receiver. Preserve raw captures around every fault. Repeat on new driver, firmware, codec and host combinations. Fail qualification on any unexplained missing or duplicated picture, channel swap, outage or unreported transition. Record expected test disturbances separately.
 4. **Reduce duplication.** Count actual encoder instances. Share compatible video and AAC by default once live gain and route changes can safely split a shared track. Benchmark before and after. Isolate failures per profile before increasing density. A shared source, fleet controller, universal converter and multi-GPU migration are separate projects.
 

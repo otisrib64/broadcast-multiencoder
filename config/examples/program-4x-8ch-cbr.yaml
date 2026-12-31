@@ -1,5 +1,8 @@
-# One of four equal programs that share a GPU (docker/compose.example.yml).
-# Every field: docs/configuration.md.
+# One of four equal 1080p59.94 programs sharing a GPU (docker/compose.example.yml).
+# Each `bme-engine` process runs one program file with no secrets inside: set
+# distinct PGM1..PGM4_SRT_IN_PASSPHRASE values (10-79 chars) matching each sender.
+# Field reference: docs/configuration.md. Terms: docs/glossary.md.
+# Schema version (must be 1).
 config_version: 1
 
 program:
@@ -9,10 +12,15 @@ program:
 input:
   type: srt
   mode: listener
+  # UDP port to listen on (publish with /udp in Docker).
   port_env: PGM1_SRT_IN_PORT
   passphrase_env: PGM1_SRT_IN_PASSPHRASE
+  # SRT retransmission window in ms (use >= 4x RTT; OBS/FFmpeg use microseconds).
   latency_ms: 300
+  # Progressive 59.94 fps in SDR BT.709 limited range (HDR values are refused).
   video: { format: 1080p5994, color: bt709-limited }
+  # `track` and `channel` are 0-based; `to` is 1-based (program bus channel).
+  # Undecodable audio PIDs still reserve a `track` index in ascending PID order.
   audio_map:
     - { track: 0, channel: 0, to: 1 }
     - { track: 0, channel: 1, to: 2 }
@@ -33,15 +41,22 @@ channels:
   7: "Ambience L"
   8: "Ambience R"
 
+# Applied to encoded access units (0-10000 ms each). audio_ms: 40 delays audio
+# by 40 ms relative to video; adjustable live via PATCH /api/v1/programs/{id}/delays.
 delays:
   video_ms: 0
   audio_ms: 40
 
 contingency:
+  # Omitting `freeze` defaults to holding frame 1 and resuming on the 5th consecutive frame.
+  # Set `freeze: null` to show the slate PNG (or black) on confirmed input loss.
   # slate: /app/config/slate.png   # optional PNG; black when omitted
   failover_confirm_ms: 1000
+  # Applies at startup and when recovering from slate (not from freeze).
   recovery_confirm_ms: 3000
+  # `manual` holds slate/freeze until an operator sends `force_live`.
   recovery: automatic
+  # `preserve` keeps audio live during freeze/slate; `silence` mutes it.
   audio: preserve
 
 video_profiles:
@@ -50,18 +65,27 @@ video_profiles:
     encoder: nvenc
     resolution: 1920x1080
     fps: 60000/1001
+    # Already progressive; skip deinterlacing and pass frames through.
     interlaced: preserve
+    # Only supported output chroma format (4:2:2 and 4:4:4 are refused).
     chroma: yuv420
+    # `cbr` recommended on air (`vbr` is uncapped on NVENC; `cqp` is refused).
     rate_control: cbr
+    # Video bitrate only (excludes audio and container overhead).
     bitrate_kbps: 6000
+    # VBV buffer (100-10000 ms) limits short-term bitrate bursts above target.
     vbv_buffer_ms: 1000
+    # Keyframe every 120 frames (2 s at 59.94 fps).
     gop_frames: 120
+    # NVENC only: preset p1 (fastest) to p7 (highest quality); tune hq | ll | ull.
     preset: p5
     tune: hq
+    # NVENC allows up to 7 B-frames and 32 lookahead frames; lookahead 0 avoids extra delay.
     bframes: 2
     lookahead: 0
 
 destinations:
+  # Classic RTMP carries H.264 and exactly one stereo AAC track.
   - id: rtmp-primary
     protocol: rtmp
     url_env: PGM1_RTMP_A_URL
@@ -71,10 +95,14 @@ destinations:
       - name: "Broadcast Stereo PT"
         codec: aac
         bitrate_kbps: 192
+        # No limiter/AGC: summed gains above 0 dBFS clip at the mixer.
         L: [ { channel: 1, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
         R: [ { channel: 2, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
+    # Exponential backoff with +/-20% jitter, reset after 20 s of healthy streaming.
     reconnect: { initial_backoff_ms: 1000, max_backoff_ms: 30000 }
 
+  # `transport_bitrate_kbps` is intentionally omitted: fixed MPEG-TS muxrate can make
+  # PCR run ahead of decode timestamps (see docs/outputs-srt-rtmp.md#transport).
   - id: srt-8ch-cbr
     protocol: srt
     url_env: PGM1_SRT_OUT_URL

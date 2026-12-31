@@ -1,3 +1,6 @@
+"""Check how the receiver reports missing, misplaced or mixed tones.
+Use generated samples so the tests need no recordings.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -32,6 +35,7 @@ class Scenario:
 
 
 def create_expected() -> Expected:
+    """Build a 2-channel expected spec at -20 dBFS using CHANNEL_1_FREQ and CHANNEL_2_FREQ."""
     channels = (
         ExpectedChannel("1", (ExpectedContribution(CHANNEL_1_FREQ, -20.0),)),
         ExpectedChannel("2", (ExpectedContribution(CHANNEL_2_FREQ, -20.0),)),
@@ -40,6 +44,7 @@ def create_expected() -> Expected:
 
 
 def synthesize_channel(tones: tuple[Tone, ...]) -> np.ndarray:
+    """Generate 1.5 s of 48 kHz float32 PCM summing the given `(freq_hz, level_dbfs)` sines."""
     timestamps = np.arange(round(SAMPLE_RATE * DURATION_SECONDS), dtype=np.float64) / SAMPLE_RATE
     signal = sum(
         np.power(10.0, level_dbfs / 20.0) * np.sin(2.0 * np.pi * frequency * timestamps)

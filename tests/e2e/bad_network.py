@@ -14,11 +14,16 @@ import select
 import socket
 import time
 
+# Per-socket UDP receive buffer size (4 MiB) so bursts do not drop at the OS socket layer.
 BUFFER_BYTES = 4 * 1024 * 1024
+# Loopback interface address; the relay binds and forwards strictly locally.
 LOCALHOST = "127.0.0.1"
 
 
 def main() -> None:
+    """Relay packets in both directions for one caller at a time.
+    A fixed random seed makes loss and extra delay easier to reproduce.
+    """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("listen_port", type=int)
     parser.add_argument("target_port", type=int)

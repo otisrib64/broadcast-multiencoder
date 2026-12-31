@@ -1,29 +1,46 @@
-//! Live program engine: SRT ingest, slate contingency, one encode per profile,
-//! and isolated SRT/RTMP destinations.
+//! Run a continuous program from SRT or DeckLink input. A frozen frame or
+//! a standby image (slate) can cover input loss. Each used video profile
+//! feeds one or more independent SRT or RTMP connections.
+//! Start with [`engine::Engine`] for the worker and pipeline lifetimes.
 
-mod absent_tracks;
 pub mod api;
-mod av_sync;
-mod clock;
-mod contingency;
-mod destination;
-mod encoder;
 pub mod engine;
-mod enhanced_flv;
-mod fanout;
-mod hevc_flv;
-mod ingest;
-mod input_clock;
-mod mapping_store;
-mod mixer;
-mod output_meter;
-mod program;
-mod psi;
-pub mod run_record;
-mod servo;
 mod settings;
 mod srt_link;
-mod stamp_guard;
-mod stop_store;
+
+mod input {
+    pub(crate) mod ingest;
+    pub(crate) mod input_clock;
+    pub(crate) mod psi;
+    pub(crate) mod servo;
+    pub(crate) mod stamp_guard;
+}
+
+mod program {
+    pub(crate) mod absent_tracks;
+    pub(crate) mod av_sync;
+    pub(crate) mod clock;
+    pub(crate) mod contingency;
+    pub(crate) mod encoder;
+    pub(crate) mod mixer;
+    pub(crate) mod pipeline;
+    pub(crate) mod timeline;
+}
+
+mod output {
+    pub(crate) mod destination;
+    pub(crate) mod enhanced_flv;
+    pub(crate) mod fanout;
+    pub(crate) mod hevc_flv;
+    pub(crate) mod output_meter;
+}
+
+mod state {
+    pub(crate) mod mapping_store;
+    pub mod run_record;
+    pub(crate) mod state_file;
+    pub(crate) mod stop_store;
+}
+
 pub use settings::ensure_supported;
-mod timeline;
+pub use state::run_record;

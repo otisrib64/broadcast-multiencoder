@@ -1,4 +1,6 @@
-//! Mirror of every engine's state, published as whole snapshots.
+//! Cache one snapshot per program and notify subscribers of changes.
+//! Each engine has its own poller and event cursor. Copied events join
+//! the control process's history under new local IDs.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,26 +21,32 @@ use crate::{
     DestinationSummary, EngineClient, EngineError, EngineLink, ProgramAlarm, ProgramSummary,
 };
 
+/// Suppress a recovery event if the first poll succeeds.
 const NOT_POLLED_YET: &str = "not polled yet";
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Together, everything that an engine keeps.
+/// At 100 events per full page, 20 pages cover the engine's 2,000-event history.
 const MAX_PAGES_PER_POLL: usize = 20;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ControlError {
+    /// Unknown program (HTTP 404).
     #[error("program '{0}' not found")]
     ProgramNotFound(String),
+    /// Destination missing from the local configuration (HTTP 404).
     #[error("destination '{destination}' not found in program '{program}'")]
     DestinationNotFound {
         program: String,
         destination: String,
     },
+    /// No engine address for this program (HTTP 503).
     #[error("program '{0}' has no engine address configured")]
     EngineNotConfigured(String),
+    /// Engine refusal (HTTP 422) or no usable reply (HTTP 502).
     #[error(transparent)]
     Engine(#[from] EngineError),
 }
 
+/// Keep programs in ID order in every snapshot.
 pub type Snapshot = BTreeMap<String, ProgramSummary>;
 
 fn summary_from_config(cfg: &ProgramConfig, engine: EngineLink) -> ProgramSummary {
@@ -78,11 +86,11 @@ fn link_from(result: Result<EngineStatus, EngineError>) -> EngineLink {
 
 struct Engine {
     client: EngineClient,
-    /// Counts commands, so that a status asked for before one never replaces its result.
+    /// Changes at both ends of a command attempt so polls can detect overlap.
     commands: AtomicU64,
 }
 
-/// How far the events of one engine were read.
+/// Last engine event copied into local history.
 #[derive(Default)]
 struct EventCursor {
     run_id: u64,
@@ -93,11 +101,13 @@ struct EventCursor {
 #[derive(Clone)]
 pub struct ControlStore {
     engines: Arc<BTreeMap<String, Engine>>,
-    /// A `watch` keeps only the latest snapshot: a slow subscriber skips ahead, never lags or dies.
+    /// Slow subscribers skip intermediate snapshots.
     programs: watch::Sender<Snapshot>,
 }
 
 impl ControlStore {
+    /// Reject duplicate IDs and engines without matching programs.
+    /// Programs without an engine start as `NotConfigured`.
     pub fn new(configs: &[ProgramConfig], clients: Vec<EngineClient>) -> Result<Self, String> {
         let mut engines = BTreeMap::new();
         for client in clients {
@@ -151,7 +161,9 @@ impl ControlStore {
             .ok_or_else(|| ControlError::ProgramNotFound(id.to_string()))
     }
 
-    /// Forwards a command; success means the engine confirmed it.
+    /// Check local destination IDs before forwarding. Only successful replies
+    /// update the cache and they can arrive out of order. Keep secrets out of
+    /// commands because the event history includes the full command.
     pub async fn execute(
         &self,
         id: &str,
@@ -187,7 +199,7 @@ impl ControlStore {
         self.get_program(id)
     }
 
-    /// Asked of the engine itself: a stale mapping, edited and sent back, would undo newer changes.
+    /// Read the current mix from the engine to reduce the risk of overwriting a newer edit.
     pub async fn audio_mapping(&self, id: &str) -> Result<AudioMappingStatus, ControlError> {
         self.get_program(id)?;
         Ok(self.engine(id)?.client.status().await?.audio_mapping)
@@ -203,6 +215,7 @@ impl ControlStore {
         Ok(self.engine(id)?.client.info().await?)
     }
 
+    /// Includes alarms raised here when an engine stops answering.
     pub fn alarms(&self) -> Vec<ProgramAlarm> {
         let programs = self.programs.borrow();
         programs.values().flat_map(ProgramSummary::alarms).collect()
@@ -219,6 +232,7 @@ impl ControlStore {
             let Some(program) = programs.get_mut(id) else {
                 return false;
             };
+            // Keep the start of the outage across retries, even if the error changes.
             if let (
                 EngineLink::Unreachable {
                     since_ms: first, ..
@@ -238,7 +252,7 @@ impl ControlStore {
         });
     }
 
-    /// Refreshes one program from its engine.
+    /// Discard the reply if a command started or finished between the two counter reads.
     pub async fn poll(&self, id: &str) {
         let Some(engine) = self.engines.get(id) else {
             return;
@@ -250,9 +264,8 @@ impl ControlStore {
         }
     }
 
-    /// Copies the new events of one engine into our own history, which outlives the engine.
+    /// Copy events here so readers can still see them after an engine restart.
     async fn collect_events(&self, id: &str, cursor: &mut EventCursor) {
-        // A cascade of failures fills several pages between two polls.
         for _ in 0..MAX_PAGES_PER_POLL {
             if !self.collect_page(id, cursor).await {
                 return;
@@ -260,7 +273,6 @@ impl ControlStore {
         }
     }
 
-    /// Returns whether there may be more.
     async fn collect_page(&self, id: &str, cursor: &mut EventCursor) -> bool {
         let Some(engine) = self.engines.get(id) else {
             return false;
@@ -287,9 +299,10 @@ impl ControlStore {
                 json!({ "program": id, "events": page.missed }),
             );
         }
-        // Large events fill a page by size, long before they fill it by number.
+        // A short page can still have a successor because pages have a byte limit.
         let may_have_more = !page.events.is_empty();
         for event in page.events {
+            // Keep the engine's timestamp even when collecting a backlog.
             history().record(Event {
                 program: Some(id.to_string()),
                 ..(*event).clone()
@@ -309,12 +322,13 @@ impl ControlStore {
         matches!(engine, Some(EngineLink::Online { .. }))
     }
 
-    /// Polls every engine independently, so one hung engine never delays the others.
+    /// Start one background task per engine on the current runtime.
     pub fn spawn_pollers(&self) {
         for id in self.engines.keys() {
             let (store, id) = (self.clone(), id.clone());
             tokio::spawn(async move {
                 let mut ticks = tokio::time::interval(POLL_INTERVAL);
+                // Avoid a burst of catch-up polls after a slow or timed-out engine request.
                 ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 let mut cursor = EventCursor::default();
                 loop {
@@ -345,7 +359,8 @@ fn target_destinations(command: &EngineCommand) -> Vec<&str> {
     }
 }
 
-/// An engine that does not answer cannot raise its own alarm.
+/// Control reports outages for the engine. Ignore the initial placeholder
+/// when deciding whether to announce recovery.
 fn log_engine_alarm(program: &ProgramSummary, link: EngineLink) {
     let before = match &program.engine {
         EngineLink::Unreachable { error, .. } if error == NOT_POLLED_YET => None,

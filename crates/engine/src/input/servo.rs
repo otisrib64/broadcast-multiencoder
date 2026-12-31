@@ -12,17 +12,18 @@ const RATE: f64 = CANONICAL_AUDIO_SAMPLE_RATE_HZ as f64;
 const NS_PER_SAMPLE: f64 = 1e9 / RATE;
 /// Beyond this the stream really was interrupted, and catching up would take too long.
 const RESTART_ERROR_NS: f64 = 100e6;
-/// A session this young is not on air yet, so a jump is inaudible and faster than a slew.
+/// Allow a restart for smaller errors while the timing estimate settles.
 const YOUNG_SAMPLES: usize = 2 * CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize;
 const YOUNG_ERROR_NS: f64 = 2e6;
 /// The error decays with this time constant, within the speed limits below.
 const TIME_CONSTANT_NS: f64 = 2e9;
-/// 1.7 cents of pitch: enough for any real clock, and inaudible.
+/// 1.7 cents (hundredths of a semitone — inaudible) of pitch: enough for any real clock.
 const FINE_SPEED: f64 = 0.001;
 /// 8.6 cents, only while the error is large enough to be a lip-sync problem.
 const COARSE_SPEED: f64 = 0.005;
 const COARSE_ERROR_NS: f64 = 5e6;
 
+// 32-tap Kaiser-windowed sinc filter: fractional-sample interpolation with low aliasing.
 const HALF_TAPS: usize = 16;
 const TAPS: usize = 2 * HALF_TAPS;
 const PHASES: usize = 512;
@@ -63,9 +64,11 @@ fn bessel_i0(x: f64) -> f64 {
     sum
 }
 
+/// A block of sound with a continuous playback position until the next restart.
 pub struct ServoBlock {
     /// Interleaved, same channels as the input.
     pub samples: Vec<f32>,
+    /// Program running time of the first output frame, in nanoseconds.
     pub at_ns: i64,
     /// Presentation minus timestamp: positive when this audio plays late.
     pub shift_ns: i64,
@@ -85,6 +88,7 @@ pub struct ClockServo {
 }
 
 impl ClockServo {
+    /// Start without a timestamp anchor. A zero channel count is treated as mono.
     pub fn new(channels: usize) -> Self {
         Self {
             channels: channels.max(1),
@@ -96,6 +100,9 @@ impl ClockServo {
         }
     }
 
+    /// Feed complete interleaved 48 kHz frames on the decoder thread. The first frame
+    /// is due at `at_ns` on the program clock. Resampling can change the frame count.
+    /// Callers must pass a length divisible by `channels` (trailing samples stay in history and shift channel alignment on later calls).
     /// `is_settling`: the clock behind `at_ns` still jumps. Age alone does not tell after a stall,
     /// because the sound held back meanwhile arrives all at once.
     pub fn push(&mut self, samples: &[f32], at_ns: i64, is_settling: bool) -> ServoBlock {
@@ -169,7 +176,7 @@ impl ClockServo {
     }
 }
 
-/// Fraction by which to change speed; positive when the stream is later than our output.
+/// Fractional slowdown of the read step; positive when the stream is later than our output.
 fn correction(error_ns: f64) -> f64 {
     let limit = if error_ns.abs() > COARSE_ERROR_NS {
         COARSE_SPEED

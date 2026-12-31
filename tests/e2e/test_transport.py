@@ -1,21 +1,27 @@
-"""The transport analyzer must catch what it claims to catch."""
+"""Build small transport streams in memory to test the packet checks.
+Known clock values and gaps let us test errors without a live sender.
+"""
 from pathlib import Path
 
 from transport import _shift_stamp, aligned_audio, analyze_transport, drop_sound, shift_timestamps
 
+# Default MPEG-TS video PID used when building synthetic test packets.
 PID = 0x100
 
 
 def ts_packet(counter: int, pcr_ms: int | None = None, fill: int = 0) -> bytes:
+    """Builds one 188-byte TS packet on `PID`, optionally carrying a PCR base at `pcr_ms` ms."""
     if pcr_ms is None:
         return bytes([0x47, PID >> 8, PID & 0xFF, 0x10 | counter % 16]) + bytes([fill]) * 184
     base = pcr_ms * 90
+    # `| 0x7E` sets the 6 reserved bits in the PCR field (ISO 13818-1).
     pcr = bytes([base >> 25 & 0xFF, base >> 17 & 0xFF, base >> 9 & 0xFF, base >> 1 & 0xFF, (base & 1) << 7 | 0x7E, 0])
     header = bytes([0x47, PID >> 8, PID & 0xFF, 0x30 | counter % 16, 7, 0x10])
     return header + pcr + bytes([fill]) * 176
 
 
 def write(tmp_path: Path, packets: list[bytes]) -> Path:
+    """Concatenates raw TS byte chunks into `tmp_path/capture.ts` and returns its path."""
     path = tmp_path / "capture.ts"
     path.write_bytes(b"".join(packets))
     return path

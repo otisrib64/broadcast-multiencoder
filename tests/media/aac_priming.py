@@ -1,3 +1,7 @@
+"""Keep the test sender's sound in time with the picture.
+The AAC encoder adds samples at the start. Shift playback times back
+by that delay and drop packets that would start before zero.
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,22 +13,25 @@ if TYPE_CHECKING:
 
 AUDIO_SAMPLE_RATE_HZ: Final[int] = 48_000
 NANOSECONDS_PER_SECOND: Final[int] = 1_000_000_000
-# Priming of avenc_aac. Shifting the video pad instead (Pad.set_offset) makes the muxer unstable.
+# Assume one AAC frame of padding (21.333 ms at 48 kHz).
 DEFAULT_AAC_DELAY_SAMPLES: Final[int] = 1_024
 
 
 @dataclass(frozen=True)
 class AacCompensation:
+    """Initial samples per channel and the time they take at this sample rate."""
     samples: int
     audio_sample_rate_hz: int
     delay_ns: int
 
     @property
     def enabled(self) -> bool:
+        """True when a positive priming delay is configured to be removed."""
         return self.samples > 0
 
 
 def non_negative_samples(value: str) -> int:
+    """Parse a sample count for the command line. Zero disables the adjustment."""
     try:
         samples = int(value)
     except ValueError as error:
@@ -35,6 +42,7 @@ def non_negative_samples(value: str) -> int:
 
 
 def calculate_delay_ns(samples: int, audio_sample_rate_hz: int = AUDIO_SAMPLE_RATE_HZ) -> int:
+    """Round the duration of a nonnegative sample count to the nearest nanosecond."""
     if samples < 0:
         raise ValueError("samples must be greater than or equal to zero")
     if audio_sample_rate_hz <= 0:
@@ -44,18 +52,16 @@ def calculate_delay_ns(samples: int, audio_sample_rate_hz: int = AUDIO_SAMPLE_RA
 
 
 def compensated_pts(pts_ns: int, delay_ns: int) -> int | None:
-    """AAC packet PTS without priming; None when the packet contains only priming."""
+    """Return the adjusted playback time (PTS) in ns, or None to drop the packet."""
     if pts_ns < delay_ns:
         return None
     return pts_ns - delay_ns
 
 
 def install_aac_compensation(identity: "Gst.Element", samples: int) -> AacCompensation:
-    """Advance AAC packet PTS by the encoder priming delay.
-
-    `identity` is an `identity signal-handoffs=true` element right after avenc_aac.
-    In gst-python 1.26 the buffer is immutable in pad probes, but writable in handoff;
-    the read-only probe drops priming-only packets before the identity element.
+    """Attach to the identity element just after the AAC encoder.
+    The probe drops early packets. The handoff sets both decode and playback
+    times on the remaining packets. Each packet needs a valid timestamp.
     """
     from gi.repository import Gst
 

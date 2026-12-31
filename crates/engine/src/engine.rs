@@ -1,4 +1,6 @@
-//! Wires ingest, program, fan-out, and destinations into one supervised program.
+//! Wire ingest, composition, encoding and delivery into one supervised program.
+//! The fan-out thread schedules encoded media for all destinations.
+//! Each destination can reconnect while the program keeps encoding.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,32 +22,28 @@ use bme_service::{log_event, Level};
 use gstreamer as gst;
 use serde_json::json;
 
-use crate::av_sync::SyncAlarm;
-use crate::clock::ProgramClock;
-use crate::contingency::OnAir;
-use crate::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
-use crate::fanout::{Fanout, FanoutInput, UnitConsumer};
-use crate::ingest::{Ingest, IngestMonitor};
-use crate::mapping_store::MappingStore;
-use crate::output_meter::OutputMeter;
-use crate::program::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
+use crate::input::ingest::{Ingest, IngestMonitor};
+use crate::output::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
+use crate::output::fanout::{Fanout, FanoutInput, UnitConsumer};
+use crate::output::output_meter::OutputMeter;
+use crate::program::av_sync::SyncAlarm;
+use crate::program::clock::ProgramClock;
+use crate::program::contingency::OnAir;
+use crate::program::pipeline::{self, lock, ProgramPipeline, StreamKey, TrackSpec};
 use crate::settings::{self, EnvLookup};
-use crate::stop_store::StopStore;
+use crate::state::mapping_store::MappingStore;
+use crate::state::stop_store::StopStore;
 
 const SUPERVISOR_TICK: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 const ALARM_INTERVAL_MS: u64 = 250;
 /// The encoder is clock-driven: silence this long means it is wedged.
 const ENCODER_STALL_MS: u64 = 5_000;
+/// Warm-up grace before the first encoded unit is due from each stream.
 const ENCODER_START_GRACE_MS: u64 = 15_000;
 /// Encoded units waiting for the fan-out: about 10 s of four outputs with 16 channels each.
 const DISTRIBUTION_UNITS: usize = 16_384;
 
-fn stalled(now: u64, last: i64) -> bool {
-    u64::try_from(last).map_or(now > ENCODER_START_GRACE_MS, |at| {
-        now.saturating_sub(at) > ENCODER_STALL_MS
-    })
-}
-
+/// Shared control and supervision state for one running program.
 pub struct Engine {
     config: ProgramConfig,
     previous_run: PreviousRun,
@@ -57,16 +55,18 @@ pub struct Engine {
     missing_tracks: Mutex<Vec<usize>>,
     delays: Mutex<DelayConfig>,
     output_meter: Arc<OutputMeter>,
-    /// Held while a change is applied and saved, so both always see the same order.
+    /// Keep the order of queued snapshots and mixer updates identical.
     audio_mapping: Mutex<AudioMapping>,
     mapping_store: MappingStore,
     stop_store: StopStore,
     alarms: Mutex<AlarmBook>,
     alarms_checked_ms: AtomicU64,
+    /// Locked around send and status update so concurrent delay/buffer changes stay ordered.
     fanout: Mutex<SyncSender<FanoutInput>>,
     ingest: Arc<IngestMonitor>,
     ingest_thread: thread::JoinHandle<()>,
     destinations: Vec<DestinationHandle>,
+    /// Last received unit time per stream in program ms, or -1 before the first unit.
     progress: Arc<HashMap<StreamKey, AtomicI64>>,
     fanout_thread: Mutex<Option<thread::JoinHandle<()>>>,
     overflow: Arc<AtomicBool>,
@@ -74,52 +74,10 @@ pub struct Engine {
     shutdown: Arc<AtomicBool>,
 }
 
-fn log_alarm(change: AlarmChange) {
-    match change {
-        AlarmChange::Raised(alarm) => {
-            let level = match alarm.severity {
-                Severity::Warning => Level::Warn,
-                Severity::Critical => Level::Error,
-            };
-            log_event(level, "alarm_raised", json!(alarm));
-        }
-        AlarmChange::Cleared { alarm, duration_ms } => {
-            let mut details = json!(alarm);
-            details["duration_ms"] = json!(duration_ms);
-            log_event(Level::Info, "alarm_cleared", details);
-        }
-    }
-}
-
-fn frame_ns(rate: FrameRate) -> i64 {
-    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
-}
-
-/// Longest time from the DTS of a unit until it leaves an encoder that does not hang.
-fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
-    /// One block to mix, one that the encoder keeps, and the priming that the retimer takes off.
-    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
-    let video_ms = |profile: &&VideoProfile| {
-        // A frame waits for its B-frames to end, and its DTS precedes the PTS by as many.
-        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
-        // One to compose, and those that videorate waits for before it lets a frame go.
-        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
-        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
-        held_ns.div_euclid(1_000_000) as u32 + 1
-    };
-    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
-}
-
-/// Profiles actually referenced by a destination, in stable order.
-fn used_profiles(cfg: &ProgramConfig) -> Vec<(&str, &VideoProfile)> {
-    cfg.video_profiles
-        .iter()
-        .filter(|(name, _)| cfg.destinations.iter().any(|d| &d.video_profile == *name))
-        .map(|(name, profile)| (name.as_str(), profile))
-        .collect()
-}
-
 impl Engine {
+    /// Resolve endpoints, read restart state and start the media workers. Setup can
+    /// block on files and pipeline construction. An error aborts startup. Output
+    /// workers wait for a separate start command.
     pub fn start(
         cfg: &ProgramConfig,
         lookup: EnvLookup,
@@ -128,7 +86,7 @@ impl Engine {
     ) -> Result<Arc<Self>> {
         settings::ensure_supported(cfg)?;
         gst::init().context("initialize GStreamer")?;
-        program::check_elements(cfg)?;
+        pipeline::check_elements(cfg)?;
         let input = settings::input_endpoint(cfg, lookup)?;
         let clock = ProgramClock::start();
         let profiles = used_profiles(cfg);
@@ -138,6 +96,8 @@ impl Engine {
         let ids: Vec<String> = cfg.destinations.iter().map(|d| d.id.clone()).collect();
         let stop_store = StopStore::open(state_dir, &cfg.program.id, &ids)?;
 
+        // Encoder callbacks must never wait for a destination. A refused unit marks the
+        // whole distribution path unhealthy for the supervisor.
         let (sender, receiver) = sync_channel(DISTRIBUTION_UNITS);
         let overflow = Arc::new(AtomicBool::new(false));
         let failed = overflow.clone();
@@ -233,7 +193,9 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Supervises until shutdown. An error is fatal: the container must restart.
+    /// Run on a blocking worker until shutdown. Pipeline errors, distribution failure
+    /// or a stalled encoder end supervision with an error. Ingest reconnects on its
+    /// own thread and does not end supervision.
     pub fn supervise(&self) -> Result<()> {
         while !self.shutdown.load(Ordering::Relaxed) {
             if let Some(error) = self.program.poll_error(SUPERVISOR_TICK) {
@@ -330,6 +292,7 @@ impl Engine {
         }
     }
 
+    /// Age of the least recent video profile in program ms, or `None` if any profile has not emitted yet (`-1`).
     fn encoded_age_ms(&self) -> Option<u64> {
         let last = u64::try_from(
             self.progress
@@ -355,6 +318,7 @@ impl Engine {
         Ok(())
     }
 
+    /// Configured ID used to check that an API command targets this program.
     pub fn program_id(&self) -> &str {
         &self.config.program.id
     }
@@ -364,6 +328,7 @@ impl Engine {
         &self.config
     }
 
+    /// True while the stop list is being saved. Check storage status for the outcome.
     pub fn is_saving_stops(&self) -> bool {
         self.stop_store.storage() == MappingStorage::Saving
     }
@@ -373,6 +338,8 @@ impl Engine {
         self.is_saving_stops() || self.mapping_store.storage() == MappingStorage::Saving
     }
 
+    /// Sample live state for HTTP or alarms. Reads take separate locks, so streaming
+    /// can advance between fields. Video age follows the least recent used profile.
     pub fn status(&self) -> EngineStatus {
         let now = self.clock.now_ms();
         let air = *lock(&self.on_air);
@@ -421,7 +388,8 @@ impl Engine {
         }
     }
 
-    /// Starts every destination, except those that the operator had stopped before the restart.
+    /// Queue startup for destinations allowed by restart policy and saved stops.
+    /// Success includes waiting for an operator and does not confirm connections.
     pub fn go_on_air(&self) -> Result<(), CoreError> {
         if self.config.on_restart == RestartPolicy::StayOffAir {
             log_event(Level::Warn, "waiting_for_operator", json!({}));
@@ -443,7 +411,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Applies one operator command, or explains why it cannot.
+    /// Accept a command on the API worker or return a validation, queue or shutdown error.
+    /// Destination actions and disk writes can still be pending on success.
     pub fn execute(&self, command: EngineCommand) -> Result<(), CoreError> {
         log_event(Level::Info, "command", json!({ "request": command }));
         // Accepted now, a stop could miss the disk, and the next run would undo it.
@@ -476,7 +445,7 @@ impl Engine {
             }
             EngineCommand::SetGain { update } => {
                 let mut mapping = lock(&self.audio_mapping);
-                // Saved first: a refused command must change nothing on air.
+                // Queue persistence first so a refused change cannot reach the mixer.
                 let next = mapping.with_gain(&update)?;
                 self.mapping_store.save(&next)?;
                 *mapping = next;
@@ -550,8 +519,9 @@ impl Engine {
         self.shutdown.store(true, Ordering::Relaxed);
     }
 
-    /// Ends every destination cleanly, then releases the pipelines. Returns whether every thread
-    /// ended: with one left behind, a normal exit would race the destructors of its libraries.
+    /// Request shutdown and report whether the workers finished within the grace check.
+    /// Stopping the program pipeline afterwards can still block. The main thread
+    /// uses a watchdog because a normal exit could race a stuck library thread.
     pub fn stop(&self, grace: Duration) -> bool {
         self.refuse_commands();
         for destination in &self.destinations {
@@ -578,6 +548,7 @@ impl Engine {
                 json!({ "grace_ms": grace_ms }),
             );
         }
+        // Only join a finished worker; a stuck C library thread must not block stop() before the watchdog exits.
         if let Some(worker) = worker.filter(|w| w.is_finished()) {
             if worker.join().is_err() {
                 log_event(Level::Error, "fanout_panic", json!({}));
@@ -592,11 +563,64 @@ impl Engine {
     }
 }
 
+fn stalled(now: u64, last: i64) -> bool {
+    u64::try_from(last).map_or(now > ENCODER_START_GRACE_MS, |at| {
+        now.saturating_sub(at) > ENCODER_STALL_MS
+    })
+}
+
+fn log_alarm(change: AlarmChange) {
+    match change {
+        AlarmChange::Raised(alarm) => {
+            let level = match alarm.severity {
+                Severity::Warning => Level::Warn,
+                Severity::Critical => Level::Error,
+            };
+            log_event(level, "alarm_raised", json!(alarm));
+        }
+        AlarmChange::Cleared { alarm, duration_ms } => {
+            let mut details = json!(alarm);
+            details["duration_ms"] = json!(duration_ms);
+            log_event(Level::Info, "alarm_cleared", details);
+        }
+    }
+}
+
+fn frame_ns(rate: FrameRate) -> i64 {
+    i64::from(rate.den) * 1_000_000_000 / i64::from(rate.num).max(1)
+}
+
+/// Budget from decoding time (DTS) to encoder output. Reordered pictures can
+/// need decoding before their presentation time (PTS).
+fn readiness_ms(reserve_ms: u32, program_rate: FrameRate, profiles: &[&VideoProfile]) -> u32 {
+    // One block to mix, one held by the encoder, and one for priming (64 ms + 1 ms = 65 ms at 48 kHz).
+    const AUDIO_MS: u32 = 3 * 1_000 * AAC_FRAME_SAMPLES / CANONICAL_AUDIO_SAMPLE_RATE_HZ + 1;
+    let video_ms = |profile: &&VideoProfile| {
+        // One B-frame span for reordering, one for DTS-to-PTS offset, plus lookahead.
+        let held_frames = 2 * i64::from(profile.bframes) + i64::from(profile.lookahead);
+        // One frame to compose, plus videorate holdback. Example (59.94p, bframes=2, lookahead=0): (2 + 4) frames = 101 ms.
+        let program_frames = if profile.fps == program_rate { 2 } else { 3 };
+        let held_ns = program_frames * frame_ns(program_rate) + held_frames * frame_ns(profile.fps);
+        held_ns.div_euclid(1_000_000) as u32 + 1
+    };
+    reserve_ms + profiles.iter().map(video_ms).fold(AUDIO_MS, u32::max)
+}
+
+/// Profiles actually referenced by a destination, in stable order.
+fn used_profiles(cfg: &ProgramConfig) -> Vec<(&str, &VideoProfile)> {
+    cfg.video_profiles
+        .iter()
+        .filter(|(name, _)| cfg.destinations.iter().any(|d| &d.video_profile == *name))
+        .map(|(name, profile)| (name.as_str(), profile))
+        .collect()
+}
+
 /// `None` asks the encoders of every video stream.
 fn keyframe_requester(
     program: &Arc<ProgramPipeline>,
     video: Option<StreamKey>,
 ) -> Box<dyn Fn() + Send> {
+    // Weak reference so destination and fan-out threads do not keep the program pipeline alive.
     let program = Arc::downgrade(program);
     let profile = video.and_then(|stream| match stream {
         StreamKey::Video(index) => Some(index),
@@ -623,6 +647,8 @@ fn plan_destinations(
             .iter()
             .position(|(name, _)| *name == dest.video_profile)
             .context("validated profile reference")?;
+        // Each destination numbers its own tracks from zero. Fan-out needs one unique
+        // key per encoder across all destinations.
         let mut audio = Vec::new();
         for (track_index, mix) in cfg.destination_tracks(dest).into_iter().enumerate() {
             audio.push(StreamKey::Audio(tracks.len()));

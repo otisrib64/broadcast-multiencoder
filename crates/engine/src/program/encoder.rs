@@ -1,4 +1,6 @@
-//! Video encoder construction per backend, always CBR-first with an explicit VBV.
+//! Turn each used profile into a video encoder after scaling and rate conversion.
+//! A group of pictures (GOP) starts with a picture that can be decoded independently.
+//! The video buffering verifier (VBV) models how much coded data a decoder can hold.
 
 use anyhow::{anyhow, bail, Context, Result};
 use bme_core::{RateControlMode, VideoCodec, VideoEncoder, VideoProfile};
@@ -27,6 +29,7 @@ fn candidates(encoder: VideoEncoder, codec: VideoCodec) -> &'static [&'static st
     }
 }
 
+/// None leaves the codec profile unconstrained.
 /// Left to choose, NVENC settles for constrained baseline or main, which look worse at the same rate.
 pub fn required_profile(profile: &VideoProfile) -> Option<&'static str> {
     match (profile.encoder, profile.codec) {
@@ -35,6 +38,7 @@ pub fn required_profile(profile: &VideoProfile) -> Option<&'static str> {
     }
 }
 
+/// Return the first registered factory for this pair, or an error listing the candidates.
 pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static str> {
     let names = candidates(encoder, codec);
     names
@@ -44,7 +48,7 @@ pub fn find_factory(encoder: VideoEncoder, codec: VideoCodec) -> Result<&'static
         .ok_or_else(|| anyhow!("no {encoder:?} {codec:?} encoder available (tried {names:?})"))
 }
 
-/// What this machine can encode with, as pairs of `encoder` and `codec`.
+/// List registered encoder and codec pairs without opening an encoding session.
 pub fn available() -> Vec<serde_json::Value> {
     let encoders = [
         VideoEncoder::Nvenc,
@@ -85,6 +89,9 @@ fn set_any(element: &gst::Element, names: &[&str], value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Create and configure one encoder before playback. `interlaced` applies only to
+/// x264; NVENC and OpenH264 take progressive input. Unsupported settings can fail
+/// here or during format negotiation when the pipeline starts.
 pub fn build(profile: &VideoProfile, interlaced: bool) -> Result<gst::Element> {
     let factory = find_factory(profile.encoder, profile.codec)?;
     let element = gst::ElementFactory::make(factory)
@@ -100,6 +107,7 @@ pub fn build(profile: &VideoProfile, interlaced: bool) -> Result<gst::Element> {
 
 fn configure_nvenc(element: &gst::Element, profile: &VideoProfile) -> Result<()> {
     let vbv_ms = u64::from(profile.vbv_buffer_ms.unwrap_or(DEFAULT_VBV_MS));
+    // NVENC takes bitrate in kbps and VBV size in kilobits, unlike x264's millisecond capacity.
     let vbv_kbits = u64::from(profile.bitrate_kbps) * vbv_ms / 1000;
     let tune = match profile.tune.as_str() {
         "hq" => "high-quality",
@@ -133,6 +141,7 @@ fn configure_x264(element: &gst::Element, profile: &VideoProfile, interlaced: bo
     if profile.rate_control != RateControlMode::Cbr {
         bail!("x264 is supported in CBR only");
     }
+    // x264enc takes bitrate in kbps and VBV capacity in ms.
     element.set_property("bitrate", profile.bitrate_kbps);
     element.set_property(
         "vbv-buf-capacity",
@@ -145,7 +154,9 @@ fn configure_x264(element: &gst::Element, profile: &VideoProfile, interlaced: bo
     // Threads that work on whole frames hold several of them back, which no other encoder here does.
     element.set_property("sliced-threads", true);
     element.set_property_from_str("speed-preset", "superfast");
+    // Disable scene-cut keyframes to keep GOP cadence steady; force-cfr holds frame timing.
     element.set_property_from_str("option-string", "scenecut=0:force-cfr=1");
+    // Signal CBR buffering parameters (HRD, Hypothetical Reference Decoder) and pad to constant rate.
     element.set_property_from_str("nal-hrd", "cbr");
     Ok(())
 }
@@ -154,6 +165,7 @@ fn configure_openh264(element: &gst::Element, profile: &VideoProfile) -> Result<
     if profile.bframes > 0 {
         bail!("openh264 cannot encode B-frames: set bframes: 0");
     }
+    // openh264enc takes bitrate in bits per second and ignores vbv_buffer_ms.
     element.set_property("bitrate", profile.bitrate_kbps * 1000);
     element.set_property("gop-size", profile.gop_frames);
     element.set_property("multi-thread", 0u32);

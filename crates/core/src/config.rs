@@ -1,92 +1,108 @@
-use std::collections::{BTreeMap, HashSet};
+//! One program file describes the input, encoders and destinations.
+//! Fields ending in `_env` name environment variables. Use uppercase ASCII
+//! letters, digits and underscores, with no leading digit.
+//! The engine checks which parsed settings it supports before starting.
+
+mod validation;
+
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio_mapping::TrackMapping;
-use crate::contracts::{validate_gain_db, MAX_DISCRETE_CHANNELS};
-use crate::delay::{validate_delays, DelayConfig, OutputBufferConfig};
+use crate::delay::{DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 use crate::media::{FrameRate, Resolution, VideoFormat};
 
-const SUPPORTED_CONFIG_VERSION: u32 = 1;
-const MIN_VBV_BUFFER_MS: u32 = 100;
-const MAX_VBV_BUFFER_MS: u32 = 10_000;
 const DEFAULT_STEREO_AUDIO_KBPS: u32 = 192;
 const BACKOFF_JITTER: f64 = 0.2;
-const MIN_CONFIRM_MS: u64 = 100;
-const MAX_CONFIRM_MS: u64 = 60_000;
-const MAX_GOP_FRAMES: u32 = 600;
-const MAX_INPUT_LATENCY_MS: u32 = 10_000;
-/// Decoding 1080i takes up to 66 ms; decoded frames beyond a second would not fit the queue.
-const INPUT_RESERVE_MS: std::ops::RangeInclusive<u32> = 100..=1_000;
-const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
+/// One input, its shared audio channels and the outputs that use them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgramConfig {
+    /// Schema version. Only version 1 is accepted.
     pub config_version: u32,
     pub program: ProgramMeta,
     pub input: InputConfig,
+    /// Optional labels by program channel number, 1 to 64. A label can extend the
+    /// audio bus, the shared set of channels available to every destination.
     #[serde(default)]
     pub channels: BTreeMap<u16, String>,
+    /// Independent holds on encoded sound and picture, each 0 to 10,000 ms.
     #[serde(default)]
     pub delays: DelayConfig,
+    /// Optional fixed pacing of encoded media. Disabled by default.
     #[serde(default)]
     pub output_buffer: OutputBufferConfig,
     pub contingency: ContingencyConfig,
+    /// Defaults to resuming eligible destinations at startup.
     #[serde(default)]
     pub on_restart: RestartPolicy,
+    /// Destinations using the same profile name share a video encoder.
     pub video_profiles: BTreeMap<String, VideoProfile>,
+    /// At least one output. Each ID must be unique within the program.
     pub destinations: Vec<DestinationConfig>,
 }
 
+/// Identity used by control and by the engine’s restart files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProgramMeta {
+    /// Nonempty ASCII letters, digits, hyphens or underscores.
     pub id: String,
     pub name: String,
 }
 
+/// The engine accepts only SRT and DeckLink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputType {
     Srt,
     Decklink,
+    /// Reserved for future inputs.
     Ndi,
+    /// Reserved for future inputs.
     St2110,
 }
 
+/// Capture device or SRT connection and the expected layout of decoded media.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputConfig {
     #[serde(rename = "type")]
     pub input_type: InputType,
+    /// DeckLink device index, required for card input and forbidden otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_number: Option<u16>,
+    /// SRT connection role. Defaults to listener.
     #[serde(default)]
     pub mode: SrtMode,
-    /// UDP port for `mode: listener`.
+    /// Variable holding the UDP port, required for an SRT listener.
     #[serde(default)]
     pub port_env: Option<String>,
-    /// Remote `srt://` URL for `mode: caller`.
+    /// Variable holding the remote `srt://` URL, required for an SRT caller.
     #[serde(default)]
     pub url_env: Option<String>,
-    /// SRT AES passphrase. Without it, anyone reaching the port can feed the program.
+    /// Optional variable holding an SRT passphrase of 10 to 79 bytes.
     #[serde(default)]
     pub passphrase_env: Option<String>,
+    /// Time for SRT to recover lost packets, 0 to 10,000 ms. Defaults to 300.
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
-    /// How late a frame may arrive and still go on air. It adds latency only while something is
-    /// missing, or with the output buffer on.
+    /// Mixer allowance for late input, 100 to 1,000 ms. Defaults to 150.
+    /// A late picture can still use a free slot. The output buffer adds this
+    /// allowance to its wait when enabled.
     #[serde(default = "default_reserve_ms")]
     pub reserve_ms: u32,
     pub video: InputVideoConfig,
+    /// Only mapped input tracks feed the mixer. Each program channel has at most one source.
     #[serde(default)]
     pub audio_map: Vec<AudioMapEntry>,
 }
 
+/// A listener accepts incoming senders. A caller connects to a remote sender.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SrtMode {
@@ -103,6 +119,8 @@ fn default_reserve_ms() -> u32 {
     150
 }
 
+/// The engine accepts limited-range BT.709, the HD color standard.
+/// Black is 16 and white is 235 on an 8-bit brightness scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorSpace {
     #[serde(rename = "bt709-limited", alias = "sdr-bt709")]
@@ -114,10 +132,12 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
+    /// True for either high dynamic range transfer function.
     pub fn is_hdr(self) -> bool {
         matches!(self, Self::HdrHlg | Self::HdrPq)
     }
 
+    /// Canonical configuration spelling, including when parsed from an alias.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bt709Limited => "bt709-limited",
@@ -127,16 +147,19 @@ impl ColorSpace {
     }
 }
 
+/// Picture size, frame rate, scan and color expected at the input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputVideoConfig {
     pub format: VideoFormat,
+    /// Order of the two fields when keeping interlaced video.
     #[serde(default)]
     pub field_order: FieldOrder,
     pub color: ColorSpace,
 }
 
-/// Field dominance of interlaced input; 1080-line broadcast is top field first.
+/// An interlaced frame has two fields of alternating lines. Tff displays the top
+/// field first (default) and Bff the bottom field first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldOrder {
@@ -146,22 +169,28 @@ pub enum FieldOrder {
 }
 
 impl InputVideoConfig {
+    /// Whether the declared format carries two fields per frame.
     pub fn is_interlaced(&self) -> bool {
         self.format.interlaced
     }
 }
 
+/// Route one input channel to a program channel. Source indices start at zero
+/// and program channel numbers start at one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioMapEntry {
-    /// Zero-based position among the program's audio PIDs in ascending PID order.
+    /// Input track, starting at zero. SRT sorts audio streams by packet ID
+    /// (PID) and accepts positions 0 to 63. DeckLink uses track zero.
     pub track: u16,
-    /// Zero-based channel inside the track.
+    /// Zero-based channel inside the track, 0 to 63 for SRT or 0 to 15 for DeckLink.
     pub channel: u16,
-    /// One-based discrete program channel.
+    /// Program channel, numbered from one.
     pub to: u16,
 }
 
+/// Automatic recovery waits for stable pictures. Manual recovery needs an
+/// operator request to go live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryMode {
@@ -169,8 +198,7 @@ pub enum RecoveryMode {
     Manual,
 }
 
-/// What the engine does with the destinations when it starts. One that the operator stopped stays
-/// off air under both.
+/// Startup policy for destinations. Both choices respect restored operator stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartPolicy {
@@ -180,17 +208,23 @@ pub enum RestartPolicy {
     StayOffAir,
 }
 
+/// Decide what viewers see and hear when live pictures stop or return.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyConfig {
+    /// Omission enables the default freeze. Explicit null selects the slate on loss.
     #[serde(default = "default_freeze")]
     pub freeze: Option<FreezeConfig>,
-    /// PNG shown while the input is lost; black when absent.
+    /// Path to the standby picture (slate). The engine uses black without a PNG.
     #[serde(default)]
     pub slate: Option<String>,
+    /// Gap before leaving live video, 100 to 60,000 ms.
     pub failover_confirm_ms: u64,
+    /// Continuous input needed at startup and for automatic return from the slate,
+    /// 100 to 60,000 ms. Return from freeze uses `freeze.recovery_frames`.
     pub recovery_confirm_ms: u64,
     pub recovery: RecoveryMode,
+    /// Treatment of incoming sound during freeze or slate. Defaults to Preserve.
     #[serde(default)]
     pub audio: ContingencyAudio,
 }
@@ -199,12 +233,18 @@ fn default_freeze() -> Option<FreezeConfig> {
     Some(FreezeConfig::default())
 }
 
+/// Upper bound for both the retained frame position and the recovery count.
 pub const FREEZE_HISTORY: usize = 10;
 
+/// Hold a recent input picture until enough new frames arrive or the operator intervenes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FreezeConfig {
+    /// Count back from the newest frame, 1 to 10. Defaults to 1. With less history
+    /// the oldest available picture is used.
     pub frame: usize,
+    /// Consecutive input pictures needed for automatic return from freeze, 1 to 10.
+    /// Defaults to 5. Repeats generated by the mixer do not count.
     pub recovery_frames: usize,
 }
 
@@ -217,6 +257,7 @@ impl Default for FreezeConfig {
     }
 }
 
+/// Preserve keeps the live sound path open. Silence mutes it outside live video.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContingencyAudio {
@@ -225,6 +266,7 @@ pub enum ContingencyAudio {
     Silence,
 }
 
+/// Compressed video format sent to every destination using this profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
@@ -233,16 +275,19 @@ pub enum VideoCodec {
     Av1,
 }
 
+/// Implementation that turns raw pictures into the selected codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
     Nvenc,
-    /// GPL; present only in the QA image.
+    /// CPU encoder included in the QA image.
     X264,
-    /// BSD CPU encoder: progressive, constrained baseline. Zero-GPL fallback without a GPU.
+    /// CPU encoder for progressive video in the production image.
     Openh264,
 }
 
+/// Preserve keeps both fields at the input size and rate. Deinterlace
+/// builds one complete picture per field before changing the output rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterlacePolicy {
@@ -250,6 +295,8 @@ pub enum InterlacePolicy {
     Deinterlace,
 }
 
+/// CBR targets a constant bitrate. VBR allows a variable rate on NVENC.
+/// The engine rejects constant quantizer mode (CQP) because it ignores the bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateControlMode {
@@ -258,6 +305,8 @@ pub enum RateControlMode {
     Cqp,
 }
 
+/// Chroma sampling sets the resolution of color relative to brightness.
+/// The engine encodes only 4:2:0, with half the color resolution on each axis.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChromaSubsampling {
@@ -267,32 +316,49 @@ pub enum ChromaSubsampling {
     Yuv444,
 }
 
+/// The engine checks all video profiles but builds only those used by a destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoProfile {
     pub codec: VideoCodec,
     pub encoder: VideoEncoder,
     pub resolution: Resolution,
-    /// Output *frame* rate: 1080i59.94 is `30000/1001`.
+    /// Full frames per second. `1080i5994` has two fields per frame, so use `30000/1001`.
     pub fps: FrameRate,
     pub interlaced: InterlacePolicy,
     #[serde(default)]
     pub chroma: ChromaSubsampling,
     pub rate_control: RateControlMode,
+    /// Target video rate in kilobits per second, 1 to 1,000,000, excluding audio.
     pub bitrate_kbps: u32,
+    /// Decoder buffer model (VBV) expressed as 100 to 10,000 ms of video.
+    /// NVENC and x264 use 1,000 ms if omitted.
     #[serde(default)]
     pub vbv_buffer_ms: Option<u32>,
+    /// Frames per group of pictures (GOP), 1 to 600. A keyframe lets a receiver
+    /// start decoding and can start the next group early.
     pub gop_frames: u32,
+    /// NVENC speed and quality setting, `p1` (fastest) through `p7` (highest quality).
+    /// Required even for CPU encoders, which ignore it.
     pub preset: String,
+    /// NVENC tuning for quality (hq), low latency (ll) or ultra-low latency (ull).
+    /// Required even for CPU encoders, which ignore it.
     pub tune: String,
+    /// Pictures that can depend on later pictures in display order. Defaults to zero.
+    /// Maximum 7 for NVENC, 16 for x264 and zero for OpenH264.
     #[serde(default)]
     pub bframes: u8,
+    /// Frames inspected ahead to control bitrate. This adds delay. Defaults to zero.
+    /// Maximum 32 for NVENC, 250 for x264 and zero for OpenH264.
     #[serde(default)]
     pub lookahead: u8,
+    /// None inherits the input color for destination checks.
     #[serde(default)]
     pub output_color: Option<ColorSpace>,
 }
 
+/// Classic RTMP uses H.264. Enhanced RTMP also carries H.265 or AV1.
+/// SRT outputs use a transport stream with H.264 or H.265.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationProtocol {
@@ -302,6 +368,7 @@ pub enum DestinationProtocol {
 }
 
 impl DestinationProtocol {
+    /// Lowercase protocol name used in configuration and errors.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rtmp => "rtmp",
@@ -311,28 +378,41 @@ impl DestinationProtocol {
     }
 }
 
+/// One independently controlled connection with a video profile and stereo mixes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DestinationConfig {
+    /// Stable destination ID for commands and saved state. Same character rules as the program ID.
     pub id: String,
     pub protocol: DestinationProtocol,
+    /// Variable holding the destination URL, including any transport options.
     pub url_env: String,
+    /// Optional variable holding the stream key appended to an RTMP URL.
     #[serde(default)]
     pub key_env: Option<String>,
+    /// Optional variable holding an SRT passphrase of 10 to 79 bytes.
     #[serde(default)]
     pub passphrase_env: Option<String>,
+    /// Name of an entry in the program’s video profiles.
     pub video_profile: String,
+    /// Shorthand for consecutive stereo pairs. Mutually exclusive with nonempty tracks.
     #[serde(default)]
     pub audio_format: Option<AudioLayout>,
+    /// Optional fixed SRT transport rate in kbit/s. Allow at least 5% above the
+    /// combined video and audio rate. The engine warns that a fixed rate can put
+    /// the stream clock (PCR) ahead of the time to decode a frame.
     #[serde(default)]
     pub transport_bitrate_kbps: Option<u32>,
+    /// Explicit stereo mixes in delivery order. RTMP and Enhanced RTMP permit one track.
     #[serde(default)]
     pub tracks: Vec<AudioTrackMix>,
+    /// None uses a 1,000 ms initial retry and a 30,000 ms base cap for callers.
     #[serde(default)]
     pub reconnect: Option<ReconnectPolicy>,
 }
 
-/// Discrete multichannel layout: stereo AAC PID `k` carries channels `2k-1, 2k`.
+/// Pack consecutive channels into four or eight stereo pairs. The first pair
+/// plays channels 1 and 2 at their original levels. Each pair uses AAC audio at 48 kHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioLayout {
     #[serde(rename = "aac-4x2")]
@@ -350,17 +430,20 @@ impl AudioLayout {
     }
 }
 
+/// Compression used for a destination audio track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
     Aac,
 }
 
+/// One stereo output. Contributions on each side add together. An empty side is silent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioTrackMix {
     pub name: String,
     pub codec: AudioCodec,
+    /// Combined rate for the stereo pair, 32 to 512 kbps.
     pub bitrate_kbps: u32,
     #[serde(rename = "L", default)]
     pub left: Vec<ChannelContribution>,
@@ -368,17 +451,24 @@ pub struct AudioTrackMix {
     pub right: Vec<ChannelContribution>,
 }
 
+/// One source in the sum for the left or right output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelContribution {
+    /// One-based program channel up to the declared channel count.
     pub channel: u16,
+    /// Gain in decibels. Zero keeps the original level. Each gain must be finite.
+    /// The +24 dB limit also applies after combining repeated channels.
     pub gain_db: f64,
 }
 
+/// Exponential retry settings for outgoing connections. SRT listeners use separate waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectPolicy {
+    /// Positive first retry base in milliseconds, at most the maximum base.
     pub initial_backoff_ms: u64,
+    /// Maximum base wait. Random variation can make the actual wait longer.
     pub max_backoff_ms: u64,
 }
 
@@ -391,8 +481,9 @@ impl Default for ReconnectPolicy {
     }
 }
 
-/// Computes exponential reconnect backoff with cap and ±20% jitter.
-/// `jitter_unit` is in `[0.0, 1.0]` (`0.5` yields zero jitter).
+/// Wait in ms. Attempts zero and one use the initial value. Double at most
+/// 20 times, then cap the result. A `jitter_unit` from 0 to 1 adjusts this by
+/// −20% to +20% so callers need not all retry at once.
 pub fn next_backoff_ms(policy: ReconnectPolicy, attempt: u32, jitter_unit: f64) -> u64 {
     let shift = attempt.saturating_sub(1).min(20);
     let factor = 1u64 << shift;
@@ -403,41 +494,6 @@ pub fn next_backoff_ms(policy: ReconnectPolicy, attempt: u32, jitter_unit: f64) 
     let clamped = jitter_unit.clamp(0.0, 1.0);
     let multiplier = 1.0 - BACKOFF_JITTER + 2.0 * BACKOFF_JITTER * clamped;
     (base as f64 * multiplier).round() as u64
-}
-
-fn is_valid_env_var_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_uppercase() || first == '_')
-        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
-
-fn validate_env_var(field: &str, value: &str) -> Result<(), CoreError> {
-    if is_valid_env_var_name(value) {
-        return Ok(());
-    }
-    Err(CoreError::InvalidEnvVarRef {
-        field: field.to_string(),
-    })
-}
-
-fn validate_channel(channel: u16) -> Result<(), CoreError> {
-    if (1..=MAX_DISCRETE_CHANNELS).contains(&channel) {
-        return Ok(());
-    }
-    Err(CoreError::InvalidChannelNumber {
-        channel,
-        max: MAX_DISCRETE_CHANNELS,
-    })
-}
-
-fn min_transport_bitrate_kbps(video_kbps: u32, audio_kbps: u32) -> u32 {
-    let elementary = u64::from(video_kbps) + u64::from(audio_kbps);
-    // Reserve at least 5% MPEG-TS packetization, PAT/PMT/PCR, and null-packet CBR headroom.
-    let required = (elementary.saturating_mul(105)).div_ceil(100);
-    u32::try_from(required).unwrap_or(u32::MAX)
 }
 
 fn discrete_pair(index: u16) -> AudioTrackMix {
@@ -457,7 +513,8 @@ fn discrete_pair(index: u16) -> AudioTrackMix {
 }
 
 impl ProgramConfig {
-    /// Parses and validates a program YAML string at the boundary (parse, don't validate).
+    /// Parse and validate a program, trying JSON first and then YAML. If neither
+    /// parses, report the YAML error. Environment values are resolved later.
     pub fn from_yaml_str(raw: &str) -> Result<Self, CoreError> {
         // JSON object keys are strings, including numeric channel IDs.
         let cfg: Self = serde_json::from_str(raw)
@@ -467,7 +524,7 @@ impl ProgramConfig {
         Ok(cfg)
     }
 
-    /// Reads, parses, and validates a program YAML file from disk.
+    /// Read and validate a UTF-8 file synchronously. Read errors include the path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path_ref = path.as_ref();
         let raw = fs::read_to_string(path_ref).map_err(|e| CoreError::Io {
@@ -477,7 +534,7 @@ impl ProgramConfig {
         Self::from_yaml_str(&raw)
     }
 
-    /// Highest declared discrete audio channel index (minimum 2; expands up to 64).
+    /// Highest named or mapped channel, with a minimum of two and a validated maximum of 64.
     pub fn declared_channel_count(&self) -> u16 {
         let max_named = self.channels.keys().copied().max().unwrap_or(0);
         let max_mapped = self
@@ -490,8 +547,8 @@ impl ProgramConfig {
         max_named.max(max_mapped).max(2)
     }
 
-    /// Resolves a destination's audio into concrete stereo tracks:
-    /// explicit `tracks`, else the discrete `audio_format` pairs, else channels 1-2.
+    /// Use explicit tracks first, then the requested channel pairs. With neither,
+    /// send channels 1 and 2. Generated pairs use 192 kbps each.
     pub fn destination_tracks(&self, dest: &DestinationConfig) -> Vec<AudioTrackMix> {
         if !dest.tracks.is_empty() {
             return dest.tracks.clone();
@@ -500,14 +557,14 @@ impl ProgramConfig {
         (0..pairs).map(discrete_pair).collect()
     }
 
-    /// Total elementary audio bitrate (kbps) carried by a destination.
+    /// Combined audio rate in kbit/s before packaging.
     pub fn destination_audio_bitrate_kbps(&self, dest: &DestinationConfig) -> u32 {
         self.destination_tracks(dest)
             .iter()
             .fold(0, |total, track| total.saturating_add(track.bitrate_kbps))
     }
 
-    /// Whether interlaced fields survive to the encoders. Mixed policies are rejected.
+    /// Keep interlaced video only if every profile requests it.
     pub fn output_interlaced(&self) -> bool {
         self.input.video.is_interlaced()
             && self
@@ -523,342 +580,6 @@ impl ProgramConfig {
             return FrameRate::new(input.num * 2, input.den);
         }
         input
-    }
-
-    fn validate(&self) -> Result<(), CoreError> {
-        for id in std::iter::once(&self.program.id).chain(self.destinations.iter().map(|d| &d.id)) {
-            if id.is_empty()
-                || !id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-            {
-                return Err(CoreError::invalid_field(
-                    "id",
-                    "expected letters, digits, hyphens or underscores",
-                ));
-            }
-        }
-        if self.config_version != SUPPORTED_CONFIG_VERSION {
-            return Err(CoreError::UnsupportedConfigVersion(self.config_version));
-        }
-        if self.input.video.is_interlaced() && self.input.video.color.is_hdr() {
-            return Err(CoreError::ProhibitedInterlacedHdr {
-                format: self.input.video.format.to_string(),
-                color: self.input.video.color.as_str().to_string(),
-            });
-        }
-        validate_delays(self.delays)?;
-        self.output_buffer.validate()?;
-        self.validate_input()?;
-        self.validate_contingency()?;
-        for &ch in self.channels.keys() {
-            validate_channel(ch)?;
-        }
-        self.validate_video_profiles()?;
-        if self.destinations.is_empty() {
-            return Err(CoreError::EmptyDestinations);
-        }
-        self.validate_destinations()
-    }
-
-    fn validate_input(&self) -> Result<(), CoreError> {
-        let input = &self.input;
-        if input.input_type == InputType::Decklink {
-            if input.device_number.is_none() {
-                return Err(CoreError::invalid_field(
-                    "input.device_number",
-                    "required for DeckLink",
-                ));
-            }
-            if input
-                .audio_map
-                .iter()
-                .any(|entry| entry.track != 0 || entry.channel >= 16)
-            {
-                return Err(CoreError::invalid_field(
-                    "input.audio_map",
-                    "DeckLink uses track 0 and channels 0..=15",
-                ));
-            }
-        } else if input.device_number.is_some() {
-            return Err(CoreError::invalid_field(
-                "input.device_number",
-                "requires DeckLink",
-            ));
-        }
-        let env_refs = [
-            ("input.port_env", &input.port_env),
-            ("input.url_env", &input.url_env),
-            ("input.passphrase_env", &input.passphrase_env),
-        ];
-        for (field, value) in env_refs {
-            if let Some(name) = value {
-                validate_env_var(field, name)?;
-            }
-        }
-        let (required, present) = match input.mode {
-            SrtMode::Listener => ("input.port_env", input.port_env.is_some()),
-            SrtMode::Caller => ("input.url_env", input.url_env.is_some()),
-        };
-        if input.input_type == InputType::Srt && !present {
-            return Err(CoreError::invalid_field(
-                required,
-                format!("required for SRT mode {:?}", input.mode),
-            ));
-        }
-        if input.latency_ms > MAX_INPUT_LATENCY_MS {
-            return Err(CoreError::invalid_field(
-                "input.latency_ms",
-                format!("must be in 0..={MAX_INPUT_LATENCY_MS}"),
-            ));
-        }
-        if !INPUT_RESERVE_MS.contains(&input.reserve_ms) {
-            return Err(CoreError::invalid_field(
-                "input.reserve_ms",
-                format!("must be in {INPUT_RESERVE_MS:?}"),
-            ));
-        }
-        let mut routed = HashSet::with_capacity(input.audio_map.len());
-        for entry in &input.audio_map {
-            validate_channel(entry.to)?;
-            if entry.track.max(entry.channel) >= MAX_DISCRETE_CHANNELS {
-                return Err(CoreError::invalid_field(
-                    "input.audio_map",
-                    format!("track and channel must be below {MAX_DISCRETE_CHANNELS}"),
-                ));
-            }
-            if !routed.insert(entry.to) {
-                return Err(CoreError::invalid_field(
-                    "input.audio_map",
-                    format!("program channel {} is mapped twice", entry.to),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_contingency(&self) -> Result<(), CoreError> {
-        let contingency = &self.contingency;
-        if let Some(freeze) = contingency.freeze {
-            for (field, value) in [
-                ("contingency.freeze.frame", freeze.frame),
-                ("contingency.freeze.recovery_frames", freeze.recovery_frames),
-            ] {
-                if !(1..=FREEZE_HISTORY).contains(&value) {
-                    return Err(CoreError::invalid_field(
-                        field,
-                        format!("must be in 1..={FREEZE_HISTORY}"),
-                    ));
-                }
-            }
-        }
-        let confirmations = [
-            (
-                "contingency.failover_confirm_ms",
-                contingency.failover_confirm_ms,
-            ),
-            (
-                "contingency.recovery_confirm_ms",
-                contingency.recovery_confirm_ms,
-            ),
-        ];
-        for (field, value) in confirmations {
-            if !(MIN_CONFIRM_MS..=MAX_CONFIRM_MS).contains(&value) {
-                return Err(CoreError::invalid_field(
-                    field,
-                    format!("{value} must be in {MIN_CONFIRM_MS}..={MAX_CONFIRM_MS} ms"),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_profile_raster(&self, name: &str, profile: &VideoProfile) -> Result<(), CoreError> {
-        let reject = |field: &str, reason: String| {
-            Err(CoreError::invalid_field(
-                format!("video_profiles.{name}.{field}"),
-                reason,
-            ))
-        };
-        if !(1..=MAX_GOP_FRAMES).contains(&profile.gop_frames) {
-            return reject("gop_frames", format!("must be in 1..={MAX_GOP_FRAMES}"));
-        }
-        if !self.input.video.is_interlaced() {
-            return Ok(());
-        }
-        let first_policy = self.video_profiles.values().next().map(|p| p.interlaced);
-        if first_policy != Some(profile.interlaced) {
-            return reject("interlaced", "all profiles must share one policy".into());
-        }
-        if profile.interlaced == InterlacePolicy::Deinterlace {
-            return Ok(());
-        }
-        // Measured on an RTX 4070 Ti: the GPU has no field encoding, and GStreamer then weaves both
-        // fields into progressive frames without any error.
-        if profile.encoder != VideoEncoder::X264 {
-            return reject(
-                "interlaced",
-                format!(
-                    "{:?} cannot encode interlaced video: use `deinterlace`",
-                    profile.encoder
-                ),
-            );
-        }
-        let format = &self.input.video.format;
-        if profile.fps != format.frame_rate || profile.resolution != format.resolution {
-            return reject(
-                "fps/resolution",
-                format!(
-                    "preserving {format} requires {} at {} frames/s (fields cannot be scaled)",
-                    format.resolution, format.frame_rate
-                ),
-            );
-        }
-        Ok(())
-    }
-
-    fn validate_video_profiles(&self) -> Result<(), CoreError> {
-        for (name, profile) in &self.video_profiles {
-            if !(1..=MAX_VIDEO_BITRATE_KBPS).contains(&profile.bitrate_kbps) {
-                return Err(CoreError::InvalidBitrate {
-                    profile: name.clone(),
-                    bitrate_kbps: profile.bitrate_kbps,
-                });
-            }
-            self.validate_profile_raster(name, profile)?;
-            if let Some(vbv_ms) = profile.vbv_buffer_ms {
-                if !(MIN_VBV_BUFFER_MS..=MAX_VBV_BUFFER_MS).contains(&vbv_ms) {
-                    return Err(CoreError::InvalidVbvBufferMs {
-                        profile: name.clone(),
-                        vbv_buffer_ms: vbv_ms,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_destinations(&self) -> Result<(), CoreError> {
-        let mut seen_ids = HashSet::with_capacity(self.destinations.len());
-        for dest in &self.destinations {
-            if !seen_ids.insert(dest.id.as_str()) {
-                return Err(CoreError::DuplicateDestinationId(dest.id.clone()));
-            }
-            let Some(profile) = self.video_profiles.get(&dest.video_profile) else {
-                return Err(CoreError::UnknownVideoProfile {
-                    destination: dest.id.clone(),
-                    profile: dest.video_profile.clone(),
-                });
-            };
-            let effective_color = profile.output_color.unwrap_or(self.input.video.color);
-            if dest.protocol == DestinationProtocol::Rtmp && effective_color.is_hdr() {
-                return Err(CoreError::ProhibitedClassicRtmpHdr {
-                    destination: dest.id.clone(),
-                    color: effective_color.as_str().to_string(),
-                });
-            }
-            if dest.protocol == DestinationProtocol::Rtmp && profile.codec != VideoCodec::H264 {
-                return Err(CoreError::invalid_field(
-                    format!("destinations.{}.video_profile", dest.id),
-                    "classic RTMP carries H.264 only; use the ertmp protocol",
-                ));
-            }
-            self.validate_transport_bitrate(dest, profile)?;
-            self.validate_destination_fields(dest)?;
-        }
-        Ok(())
-    }
-
-    fn validate_transport_bitrate(
-        &self,
-        dest: &DestinationConfig,
-        profile: &VideoProfile,
-    ) -> Result<(), CoreError> {
-        let Some(transport_kbps) = dest.transport_bitrate_kbps else {
-            return Ok(());
-        };
-        if dest.protocol != DestinationProtocol::Srt {
-            return Err(CoreError::UnsupportedTransportBitrate {
-                destination: dest.id.clone(),
-                protocol: dest.protocol.as_str().to_string(),
-            });
-        }
-        let audio_kbps = self.destination_audio_bitrate_kbps(dest);
-        let min_required = min_transport_bitrate_kbps(profile.bitrate_kbps, audio_kbps);
-        if transport_kbps < min_required {
-            return Err(CoreError::TransportBitrateTooLow {
-                destination: dest.id.clone(),
-                transport_kbps,
-                min_required_kbps: min_required,
-            });
-        }
-        Ok(())
-    }
-
-    fn validate_destination_fields(&self, dest: &DestinationConfig) -> Result<(), CoreError> {
-        validate_env_var(&format!("destinations.{}.url_env", dest.id), &dest.url_env)?;
-        if let Some(key_env) = &dest.key_env {
-            validate_env_var(&format!("destinations.{}.key_env", dest.id), key_env)?;
-        }
-        if let Some(pass_env) = &dest.passphrase_env {
-            validate_env_var(
-                &format!("destinations.{}.passphrase_env", dest.id),
-                pass_env,
-            )?;
-        }
-        if let Some(reconnect) = dest.reconnect {
-            if reconnect.initial_backoff_ms == 0
-                || reconnect.initial_backoff_ms > reconnect.max_backoff_ms
-            {
-                return Err(CoreError::InvalidBackoffRange {
-                    destination: dest.id.clone(),
-                    initial_ms: reconnect.initial_backoff_ms,
-                    max_ms: reconnect.max_backoff_ms,
-                });
-            }
-        }
-        self.validate_destination_audio(dest)
-    }
-
-    fn validate_destination_audio(&self, dest: &DestinationConfig) -> Result<(), CoreError> {
-        let field = format!("destinations.{}.tracks", dest.id);
-        if dest.audio_format.is_some() && !dest.tracks.is_empty() {
-            return Err(CoreError::invalid_field(
-                field,
-                "choose either tracks or audio_format",
-            ));
-        }
-        let tracks = self.destination_tracks(dest);
-        if dest.protocol != DestinationProtocol::Srt && tracks.len() > 1 {
-            return Err(CoreError::invalid_field(
-                field,
-                "FLV/RTMP carries exactly one audio track",
-            ));
-        }
-        let channel_count = self.declared_channel_count();
-        for track in &tracks {
-            if !(32..=512).contains(&track.bitrate_kbps) {
-                return Err(CoreError::invalid_field(
-                    field,
-                    format!("'{}' bitrate must be in 32..=512 kbps", track.name),
-                ));
-            }
-            for contrib in track.left.iter().chain(&track.right) {
-                if !(1..=channel_count).contains(&contrib.channel) {
-                    return Err(CoreError::InvalidChannelNumber {
-                        channel: contrib.channel,
-                        max: channel_count,
-                    });
-                }
-                validate_gain_db(&field, contrib.gain_db)?;
-            }
-            // A channel named twice adds up, and the API refuses the sum it would then show.
-            let summed = TrackMapping::from(track);
-            for contrib in summed.left.iter().chain(&summed.right) {
-                validate_gain_db(&field, contrib.gain_db)?;
-            }
-        }
-        Ok(())
     }
 }
 

@@ -1,14 +1,20 @@
+//! Filter recognizable secrets in diagnostic text from either service.
+//! The engine can also hide configured values with `settings::Redactor`.
+//! Keep bearer tokens out of this text. These patterns do not cover them.
+
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 fn userinfo_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // Greedy match handles literal '@' characters inside passwords.
     RE.get_or_init(|| Regex::new(r"(://)([^/\s\x22']+)@").expect("valid userinfo regex"))
 }
 
 fn srt_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // Matches bare and prefixed names (e.g. `srt_passphrase=`) and quoted values with spaces.
     RE.get_or_init(|| {
         Regex::new(r#"(?i)(passphrase|streamid)=("[^"]*"|'[^']*'|[^&\s"']+)"#)
             .expect("valid srt secret regex")
@@ -17,14 +23,15 @@ fn srt_secret_regex() -> &'static Regex {
 
 fn rtmp_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
+    // Redacts after the RTMP app name or query marker, or single-segment `rtmp://host/secret`.
     RE.get_or_init(|| {
         Regex::new(r"(?i)(rtmps?://[^/\s\x22']+/(?:[^/?\s\x22']+[/?])?)([^\s\x22']+)")
             .expect("valid rtmp key regex")
     })
 }
 
-/// Fail-closed redaction of RTMP/RTMPS stream keys, SRT passphrases/streamids,
-/// and embedded URL credentials before logging or returning errors.
+/// Hide URL credentials, SRT passphrases and stream IDs, and RTMP or RTMPS keys.
+/// Unrecognized text passes through unchanged.
 pub fn redact_secrets(input: &str) -> String {
     let step1 = userinfo_regex().replace_all(input, "${1}[REDACTED]@");
     let step2 = srt_secret_regex().replace_all(&step1, "${1}=[REDACTED]");

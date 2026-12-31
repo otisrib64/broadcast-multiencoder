@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Connects to an SRT listener and never sends a byte, like an encoder left on standby.
-
+"""Open an SRT connection and send no data.
+The waiting_peers test checks that a real sender can take over.
 Usage: silent_client.py URI
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ from gi.repository import Gst  # noqa: E402
 
 
 def main() -> None:
+    """Holds an idle SRT caller connection open for up to 60 s or until an error arrives."""
     Gst.init(None)
     pipeline = Gst.parse_launch("appsrc is-live=true ! srtsink name=srt wait-for-connection=false")
     pipeline.get_by_name("srt").set_property("uri", sys.argv[1])

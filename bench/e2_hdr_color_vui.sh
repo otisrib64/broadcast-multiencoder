@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # Experiment E2: pure headless CUDA + VUI signaling verification (SDR BT.709 and HDR BT.2100).
+# VUI (Video Usability Information) carries color primaries, transfer curve, and matrix inside
+# the bitstream; HLG (Hybrid Log-Gamma, ARIB STD-B67) is the broadcast HDR transfer curve.
+# Proves: raw GStreamer CUDA upload + nvh264enc/nvh265enc inside the engine image emit
+# color_primaries=bt709 (SDR), color_primaries=bt2020 and color_transfer=arib-std-b67 (HDR).
+# Blind spots: runs gst-launch-1.0 directly (bme-engine itself refuses HDR inputs); does not
+# assert color_range, color_space (matrix), pix_fmt, or SDR color_transfer even though printed.
 set -euo pipefail
 
 ENGINE_IMAGE="broadcast-multiencoder:engine"
@@ -21,6 +27,7 @@ done
 
 mkdir -p "$OUT_DIR"
 ABS_OUT="$(cd "$OUT_DIR" && pwd)"
+# Nominal 60 fps buffer count (~0.1% longer than 59.94 fps = 60000/1001).
 BUFFERS=$(( SECONDS_RUN * 60 ))
 
 command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found" >&2; exit 1; }
@@ -58,6 +65,7 @@ for f in e2_sdr.ts e2_hdr_hlg.ts; do
       -of default=noprint_wrappers=1 "/out/${f}" | tee "${ABS_OUT}/${f}.probe.txt"
 done
 
+# Pass criteria: only primaries (SDR/HDR) and HLG transfer (HDR) are asserted below.
 grep -q "color_primaries=bt709" "${ABS_OUT}/e2_sdr.ts.probe.txt" || { echo "E2 FAIL: SDR missing bt709" >&2; exit 1; }
 grep -q "color_primaries=bt2020" "${ABS_OUT}/e2_hdr_hlg.ts.probe.txt" || { echo "E2 FAIL: HDR missing bt2020" >&2; exit 1; }
 grep -q "color_transfer=arib-std-b67" "${ABS_OUT}/e2_hdr_hlg.ts.probe.txt" || { echo "E2 FAIL: HDR HLG missing arib-std-b67" >&2; exit 1; }

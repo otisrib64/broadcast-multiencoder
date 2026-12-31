@@ -1,10 +1,93 @@
-//! Prometheus text exposition: one contiguous block per metric family, as the format requires.
+//! Build the Prometheus text returned by `/metrics` from cached program state.
+//! Keep samples of the same metric together, including across programs.
 
 use std::fmt::Write;
 
 use bme_core::{DestinationState, DestinationStatus, EngineStatus, IngestHealth, SrtLinkStatus};
 
 use crate::{EngineLink, ProgramAlarm, ProgramSummary};
+
+/// Offline programs keep only engine availability, alarms and configured rates.
+/// Times round to whole milliseconds. The sound and picture offset loses its sign.
+/// Read status for peak audio levels, restart details, SRT latency and resend counts.
+pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
+    let mut out = String::with_capacity(8192);
+    let up = programs
+        .iter()
+        .map(|p| Sample {
+            labels: program_label(p),
+            value: u64::from(online(p).is_some()),
+        })
+        .collect();
+    family(
+        &mut out,
+        "bme_engine_up",
+        "gauge",
+        "1 when the program's engine answers.",
+        up,
+    );
+    for (name, kind, help, value) in PROGRAM_METRICS {
+        let samples = programs
+            .iter()
+            .filter_map(|p| {
+                online(p).and_then(value).map(|value| Sample {
+                    labels: program_label(p),
+                    value,
+                })
+            })
+            .collect();
+        family(&mut out, name, kind, help, samples);
+    }
+    family(
+        &mut out,
+        "bme_alarm_active",
+        "gauge",
+        "1 for each alarm that is active now.",
+        active_alarms(programs),
+    );
+    render_configured_bitrates(&mut out, programs);
+
+    let destinations = live_destinations(programs);
+    let states = destinations
+        .iter()
+        .flat_map(|(labels, d)| {
+            DESTINATION_STATES.map(|state| Sample {
+                labels: format!("{labels},state=\"{state}\""),
+                value: u64::from(state == state_name(&d.state)),
+            })
+        })
+        .collect();
+    family(
+        &mut out,
+        "bme_destination_state",
+        "gauge",
+        "1 for the current destination state, 0 otherwise.",
+        states,
+    );
+    for (name, help, value) in DESTINATION_COUNTERS {
+        let samples = destinations
+            .iter()
+            .map(|(labels, d)| Sample {
+                labels: labels.clone(),
+                value: value(d),
+            })
+            .collect();
+        family(&mut out, name, "counter", help, samples);
+    }
+    for (name, help, value) in DESTINATION_LINKS {
+        let samples = destinations
+            .iter()
+            .filter_map(|(labels, d)| {
+                d.srt.as_ref().map(|link| Sample {
+                    labels: labels.clone(),
+                    value: value(link),
+                })
+            })
+            .collect();
+        family(&mut out, name, "gauge", help, samples);
+    }
+    out
+}
 
 const DESTINATION_STATES: [&str; 5] = [
     "stopped",
@@ -61,6 +144,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
+/// Live measurements require an online engine. See `docs/glossary.md` for signal terms.
 const PROGRAM_METRICS: [ProgramMetric; 28] = [
     (
         "bme_engine_uptime_ms",
@@ -237,6 +321,9 @@ const PROGRAM_METRICS: [ProgramMetric; 28] = [
 
 type DestinationMetric = (&'static str, &'static str, fn(&DestinationStatus) -> u64);
 
+/// Totals survive reconnects. Drops include waiting for a keyframe (a picture
+/// that can start playback), congestion, negative times after an RTMP restart
+/// and frames the stream packager refuses.
 const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
     (
         "bme_destination_bytes_sent_total",
@@ -257,6 +344,7 @@ const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
 
 type LinkMetric = (&'static str, &'static str, fn(&SrtLinkStatus) -> u64);
 
+/// Each SRT connection starts its own counts. Omit them when no statistics are available.
 const DESTINATION_LINKS: [LinkMetric; 3] = [
     (
         "bme_destination_srt_rtt_ms",
@@ -331,85 +419,4 @@ fn render_configured_bitrates(out: &mut String, programs: &[ProgramSummary]) {
         "Configured MPEG-TS CBR muxrate; absent when unset.",
         configured(|d| d.transport_bitrate_kbps),
     );
-}
-
-/// Renders every program. Live series disappear while an engine is unreachable instead of
-/// freezing at their last value; alert on `bme_engine_up == 0`.
-pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
-    let mut out = String::with_capacity(8192);
-    let up = programs
-        .iter()
-        .map(|p| Sample {
-            labels: program_label(p),
-            value: u64::from(online(p).is_some()),
-        })
-        .collect();
-    family(
-        &mut out,
-        "bme_engine_up",
-        "gauge",
-        "1 when the program's engine answers.",
-        up,
-    );
-    for (name, kind, help, value) in PROGRAM_METRICS {
-        let samples = programs
-            .iter()
-            .filter_map(|p| {
-                online(p).and_then(value).map(|value| Sample {
-                    labels: program_label(p),
-                    value,
-                })
-            })
-            .collect();
-        family(&mut out, name, kind, help, samples);
-    }
-    family(
-        &mut out,
-        "bme_alarm_active",
-        "gauge",
-        "1 for each alarm that is active now.",
-        active_alarms(programs),
-    );
-    render_configured_bitrates(&mut out, programs);
-
-    let destinations = live_destinations(programs);
-    let states = destinations
-        .iter()
-        .flat_map(|(labels, d)| {
-            DESTINATION_STATES.map(|state| Sample {
-                labels: format!("{labels},state=\"{state}\""),
-                value: u64::from(state == state_name(&d.state)),
-            })
-        })
-        .collect();
-    family(
-        &mut out,
-        "bme_destination_state",
-        "gauge",
-        "1 for the current destination state, 0 otherwise.",
-        states,
-    );
-    for (name, help, value) in DESTINATION_COUNTERS {
-        let samples = destinations
-            .iter()
-            .map(|(labels, d)| Sample {
-                labels: labels.clone(),
-                value: value(d),
-            })
-            .collect();
-        family(&mut out, name, "counter", help, samples);
-    }
-    for (name, help, value) in DESTINATION_LINKS {
-        let samples = destinations
-            .iter()
-            .filter_map(|(labels, d)| {
-                d.srt.as_ref().map(|link| Sample {
-                    labels: labels.clone(),
-                    value: value(link),
-                })
-            })
-            .collect();
-        family(&mut out, name, "gauge", help, samples);
-    }
-    out
 }

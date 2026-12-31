@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""Check which test tones reached each recorded audio channel and at what level.
+The expected mix lists the tones that belong together. A missing tone
+on one channel may turn up on another.
+"""
 from __future__ import annotations
 
 import argparse
@@ -18,9 +22,11 @@ from channels import CHANNEL_FREQUENCIES_HZ
 
 FFPROBE_TIMEOUT_SECONDS: Final[float] = 30.0
 FFMPEG_TIMEOUT_SECONDS: Final[float] = 120.0
+# Skip the start while the encoder fills its buffers.
 INITIAL_SKIP_SECONDS: Final[float] = 0.5
 ANALYSIS_DURATION_SECONDS: Final[float] = 4.0
 MIN_ANALYSIS_SECONDS: Final[float] = 0.25
+# Padding helps estimate the level of a tone between frequency bins.
 FFT_ZERO_PADDING: Final[int] = 4
 FLOOR_DBFS: Final[float] = -200.0
 
@@ -28,38 +34,45 @@ Issue = Literal["swap", "unwanted sum", "loss", "gain out of range"]
 
 
 class InputError(Exception):
+    """Raised on invalid `expected.json` content or report write errors (and JSON shape checks)."""
     pass
 
 
 class MediaError(Exception):
+    """Raised on ffprobe/ffmpeg failure, invalid track metadata, or too-short audio."""
     pass
 
 
 @dataclass(frozen=True)
 class ExpectedContribution:
+    """One expected sine tone (`freq_hz` in Hz) and its target level (`gain_db` in dBFS)."""
     freq_hz: int
     gain_db: float
 
 
 @dataclass(frozen=True)
 class ExpectedChannel:
+    """Expected label and non-empty list of tone contributions for one channel position."""
     name: str
     contributions: tuple[ExpectedContribution, ...]
 
 
 @dataclass(frozen=True)
 class ExpectedTrack:
+    """Expected channels for a zero-based audio track index."""
     index: int
     channels: tuple[ExpectedChannel, ...]
 
 
 @dataclass(frozen=True)
 class Expected:
+    """Top-level parsed `expected.json` topology and tone specification."""
     tracks: tuple[ExpectedTrack, ...]
 
 
 @dataclass(frozen=True)
 class MediaTrack:
+    """Audio stream metadata returned by ffprobe (`audio_index` is 0-based among audio streams)."""
     audio_index: int
     stream_index: int
     codec: str
@@ -69,6 +82,7 @@ class MediaTrack:
 
 @dataclass(frozen=True)
 class TrackSamples:
+    """Decoded interleaved float32 PCM array shaped `(samples, channels)` for one track."""
     index: int
     codec: str
     sample_rate: int
@@ -77,12 +91,14 @@ class TrackSamples:
 
 @dataclass(frozen=True)
 class FrequencyLevel:
+    """Measured peak level (`level_dbfs` in dBFS) around one frequency bin (`freq_hz` in Hz)."""
     freq_hz: int
     level_dbfs: float
 
 
 @dataclass(frozen=True)
 class ChannelMeasurement:
+    """Raw spectral measurements and gain tolerance (dB) for one channel before classification."""
     track_index: int
     channel_index: int
     name: str
@@ -93,6 +109,7 @@ class ChannelMeasurement:
 
 @dataclass(frozen=True)
 class ChannelResult:
+    """Final pass/fail verdict and detected issues for one channel."""
     track_index: int
     channel_index: int
     name: str
@@ -192,6 +209,7 @@ def parse_expected(value: object) -> Expected:
 
 
 def load_expected(path: Path) -> Expected:
+    """Read and validate an `expected.json` file; raises InputError on IO or schema errors."""
     try:
         content = path.read_text(encoding="utf-8")
         value: object = json.loads(content)
@@ -203,6 +221,7 @@ def load_expected(path: Path) -> Expected:
 
 
 def run_ffprobe(path: Path) -> object:
+    """Run ffprobe `-show_streams -of json` on `path` and return the decoded JSON object."""
     command = ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)]
     try:
         process = subprocess.run(
@@ -269,6 +288,7 @@ def validate_topology(
     media_tracks: Sequence[MediaTrack],
     expected: Expected,
 ) -> tuple[str, ...]:
+    """List differences in track and channel counts."""
     issues: list[str] = []
     if len(media_tracks) != len(expected.tracks):
         issues.append(
@@ -287,6 +307,7 @@ def validate_topology(
 
 
 def decode_track(path: Path, track: MediaTrack) -> TrackSamples:
+    """Decode one track as floats, with channels alternating in each sample frame."""
     command = [
         "ffmpeg",
         "-nostdin",
@@ -348,6 +369,7 @@ def select_steady_segment(
     values: NDArray[np.float32],
     sample_rate: int,
 ) -> NDArray[np.float32]:
+    """Skip startup and raise MediaError if too little audio remains to measure."""
     start = round(INITIAL_SKIP_SECONDS * sample_rate)
     count = round(ANALYSIS_DURATION_SECONDS * sample_rate)
     end = min(values.shape[0], start + count)
@@ -364,6 +386,10 @@ def measure_frequency_levels(
     sample_rate: int,
     frequencies_hz: Sequence[int],
 ) -> tuple[FrequencyLevel, ...]:
+    """Find each tone's peak in dB relative to full scale (dBFS).
+    For four seconds of audio we search within 0.5 Hz of the target.
+    A pitch change can move the tone outside that range.
+    """
     window = np.hanning(signal.size)
     fft_size = signal.size * FFT_ZERO_PADDING
     spectrum = np.fft.rfft(signal * window, n=fft_size)
@@ -390,6 +416,7 @@ def measure_bin(
 
 
 def track_tolerance(codec: str, configured_tolerance: float | None) -> float:
+    """Return allowed gain error (dB): explicit override, else 1.0 dB (AAC) or 0.5 dB."""
     if configured_tolerance is not None:
         return configured_tolerance
     return 1.0 if codec.casefold() == "aac" else 0.5
@@ -438,6 +465,9 @@ def classify_measurement(
     present: Mapping[int, set[tuple[int, int]]],
     leakage_db: float,
 ) -> ChannelResult:
+    """A missing tone found elsewhere counts as a swap.
+    In that case, ignore extra tones here and report loss only if none are heard.
+    """
     levels = level_map(measurement)
     expected = {item.freq_hz: item.gain_db for item in measurement.contributions}
     detected = {freq for freq, level in levels.items() if level >= leakage_db}
@@ -481,6 +511,9 @@ def analyze_samples(
     tolerance_db: float | None = None,
     leakage_db: float = -60.0,
 ) -> tuple[ChannelResult, ...]:
+    """Check a single stretch of each channel for the known tones.
+    This misses phase reversals, other frequencies and faults outside that stretch.
+    """
     by_index = {track.index: track for track in tracks}
     frequencies = identification_frequencies(expected)
     measurements = tuple(

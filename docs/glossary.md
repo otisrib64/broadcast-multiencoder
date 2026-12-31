@@ -1,0 +1,92 @@
+# Glossary
+
+A **program** takes one input, prepares the picture and sound, then sends them to one or more **destinations**. Follow a frame through the [engine](architecture.md#inside-the-engine) or look up a term below.
+
+## Broadcast and media terms
+
+- **3G-SDI** carries uncompressed HD video and embedded sound over coaxial cable. It can carry 1080p60.
+- **60000/1001** means about 59.94 frames per second (fps). Treating that as exactly 60 changes the running time by about 3.6 seconds per hour. See [cadence and fields](video-roadmap.md#cadence-and-fields).
+- **AAC** compresses sound. Each output track here carries two channels at 48,000 samples per second. One frame holds 1,024 samples per channel, about 21 ms. The engine [adjusts timestamps](../crates/engine/src/program/timeline.rs) for one frame of encoder warm-up (priming).
+- **AC-3, E-AC-3, Opus and SMPTE 302M** are audio formats the engine can [recognize in a stream map](../crates/engine/src/input/psi.rs) without decoding them. Counting these tracks keeps later languages in place.
+- **ADTS and LATM/LOAS** are ways to package AAC sound. The [SRT input](../crates/engine/src/input/ingest/srt.rs) selects a separate decoder for LOAS.
+- **Annex B** separates chunks of H.264 or H.265 video with start codes. For [H.265 over Enhanced RTMP](../crates/engine/src/output/hevc_flv.rs), the engine writes the length of each chunk instead.
+- **AV1** is a video compression format. An **OBU** (Open Bitstream Unit) is one piece of that stream. AV1 output here requires NVENC and Enhanced RTMP.
+- **B-frame** means a picture that can depend on pictures shown before and after it. Waiting for later pictures adds delay.
+- **Bitfocus Companion** lets an operator assign [API commands](api.md) to buttons.
+- **BT.601, BT.709, BT.2020 and BT.2100** are video standards. You may see 601 on standard-definition sources, 709 on HD, 2020 for a wider range of colors and 2100 for HDR. The engine requires `bt709-limited`. See [SRT color conversion](../crates/engine/src/input/ingest/color.rs).
+- **Bus error** means a GStreamer component has reported a failure on the pipeline's message channel. The affected pipeline may be just one input or output.
+- **Caps** describe a media format, such as picture size, frame rate and color. GStreamer components agree on a format where they connect. This is called **negotiation**.
+- **CBR, VBR and CQP** control video compression. CBR targets a steady bit rate. VBR lets the rate vary and is available here on NVENC. CQP fixes the amount of rounding during compression. The [engine rejects CQP](../crates/engine/src/settings.rs).
+- **Chroma subsampling** saves space by storing fewer color samples than brightness samples. In **4:2:0**, each 2×2 block shares color samples. **4:2:2** shares them horizontally only. **4:4:4** keeps them at every pixel. The engine sends 8-bit 4:2:0.
+- **Crosspoints** route signals between a capture card's physical connectors and its logical inputs or outputs.
+- **dB** measures a change in level. At 0 dB the amplitude stays the same. At −6 dB it roughly halves. **dBFS** measures level relative to digital full scale. The [input meter](../crates/engine/src/program/pipeline.rs) reports silence as −120 dBFS.
+- **DeckLink** is a family of capture cards. **SDI** (Serial Digital Interface) carries picture and sound together. The [experimental DeckLink input](../crates/engine/src/input/ingest/decklink.rs) requests 16 audio channels. See [hardware tests](hardware.md#decklink-qualification).
+- **Deinterlacing** makes a complete picture from each field here. For example, 1080i59.94 becomes 1080p59.94. Combining lines from different moments can leave teeth along moving edges, called **combing**. See [scan settings](../crates/core/src/config/validation.rs).
+- **Delta frame** needs other pictures to decode. A receiver joining midstream usually waits for a keyframe.
+- **Desktop Video** is Blackmagic's driver and setup software for DeckLink cards.
+- **DTS and PTS** are timestamps. DTS says when to decode a frame. PTS says when to show or play it. The two orders can differ with B-frames.
+- **Duplex profile** controls how DeckLink ports share capture and playback resources. Changing it can affect other programs using the card.
+- **Enhanced RTMP** adds support for more codecs. Use `ertmp` for [H.265 or AV1 over RTMP](outputs-srt-rtmp.md#which-codec-goes-where).
+- **EOS** means end of stream. A GStreamer component signals that no more media will follow.
+- **Field, interlaced and progressive** describe how a picture arrives. Progressive video carries complete frames. Interlaced video sends alternating lines in two fields. **TFF** sends the top field first and **BFF** the bottom. In [`1080i5994`](../crates/core/src/media.rs), 59.94 fields make about 29.97 frames per second.
+- **Flash/beep test** sends a flash and a tone together. Their separation at the receiver measures the timing difference between picture and sound (A/V offset).
+- **FLV** packages pictures and sound for RTMP. A **FourCC** is a four-character identifier such as `av01` for AV1 or `hvc1` for H.265 in [Enhanced RTMP headers](../crates/engine/src/output/enhanced_flv.rs).
+- **Genlock** uses a shared timing signal so cameras start frames together.
+- **GOP** means group of pictures. A **keyframe** lets a receiver start decoding. An **IDR** picture in H.264 or H.265 also prevents later pictures from needing earlier ones.
+- **H.264 and H.265** are video compression formats (codecs). **HEVC** is another name for H.265. The engine requires NVENC to encode H.265.
+- **HDR** means high dynamic range, which can represent brighter highlights. HLG and PQ are two ways to encode brightness for HDR. This engine accepts **SDR** (standard dynamic range) settings only.
+- **Limited and full range** describe the numbers used for brightness. In 8-bit limited range black is 16 and white is 235. Full range uses 0 and 255.
+- **Lookahead** is how many future pictures an encoder examines before deciding how to compress the current one. It costs time.
+- **MaxCLL and MaxFALL** describe the brightest pixel and the brightest whole-frame average in HDR material.
+- **MediaMTX** is the server that receives the [demo](../docker/compose.demo.yml) streams and makes them available for playback.
+- **MPEG-1/2 audio** includes older audio formats such as MP2. The SRT input uses `mpg123audiodec` for MPEG audio reported with `mpegversion=1`.
+- **MPEG-TS** is the transport stream carried over SRT here. It divides picture, sound and timing data into 188-byte packets.
+- **Mux and demux** mean combining separate streams into a container and splitting them apart again. Each [output](../crates/engine/src/output/destination.rs) packages its own streams.
+- **Muxrate** is the rate of the complete transport stream. A fixed rate adds empty packets when needed. See [when to set it](outputs-srt-rtmp.md#transport).
+- **NAL unit** is a chunk of H.264 or H.265 data, such as part of a picture or instructions for the decoder.
+- **NDI, OMT and ST 2110** carry media over IP networks. This engine has no input for them. The configuration recognizes `ndi` and `st2110`, but the engine refuses them.
+- **NTSC and PAL** are older TV systems associated here with the 59.94 and 50 Hz rate families. **SD**, **HD** and **UHD** describe picture sizes such as 576, 1080 and 2160 lines.
+- **NVENC and NVDEC** are NVIDIA hardware for encoding and decoding video. Destinations using the same NVENC profile share one encode.
+- **PAT and PMT** are tables in a transport stream. The PAT points to a program's PMT, which lists its picture, sound and clock identifiers.
+- **PCM** means uncompressed audio samples. The program mixes 32-bit floating-point samples at 48 kHz. See the [audio branches](../crates/engine/src/program/pipeline/branches.rs).
+- **PCR** (Program Clock Reference) is a reading of the sender's clock inside MPEG-TS. Its 33-bit base wraps to zero about every 26.5 hours. See [input timing](../crates/engine/src/input/input_clock.rs).
+- **PES** (Packetized Elementary Stream) groups data from one stream with optional timestamps before it is divided into transport packets.
+- **Phase-coherent** channels keep their timing relative to one another. This matters when two microphones pick up the same sound.
+- **PID** is a packet identifier. It tells the receiver which stream or table a transport packet belongs to.
+- **ppm** means parts per million. Two clocks running 100 ppm apart drift by 360 ms in an hour without correction.
+- **Preset and tune** are required profile settings used by NVENC. Presets run from `p1` for speed to `p7` for quality. Tune selects high quality (`hq`), low delay (`ll`) or very low delay (`ull`).
+- **PTP** (Precision Time Protocol) lets devices synchronize clocks over a network. See [timing across sources](audio-matrix.md#what-synchronization-would-mean).
+- **Raster and cadence** describe the grid of pixels and the rhythm of frames or fields.
+- **RTMP** sends media over TCP. **RTMPS** adds TLS encryption. Each [RTMP destination](outputs-srt-rtmp.md#rtmp) here carries one stereo AAC track.
+- **RTT** is the time to send a message and receive a reply. Allow at least four round trips when [choosing an SRT window](outputs-srt-rtmp.md#choosing-the-srt-window).
+- **Skew** is a time difference between signals.
+- **SPS, PPS and VPS** carry settings a decoder needs. H.264 and H.265 use sequence and picture parameter sets. H.265 also uses a video parameter set.
+- **SRT** (Secure Reliable Transport) sends media over UDP and allows time to resend lost packets. The [default window](../crates/core/src/srt_uri.rs) here is 300 ms.
+- **SRT caller and listener** describe who opens the connection. The caller contacts the listener. Either can send the picture.
+- **SRT passphrase** is a shared secret for encryption. Set the same value at both ends. The [engine](../crates/engine/src/settings.rs) checks 10 to 79 UTF-8 bytes.
+- **streamid** is an optional name an SRT server can use to route a stream.
+- **Sub-device** is one logical input or output on a DeckLink card.
+- **VBV** models how much compressed video a decoder can hold. Here [NVENC and x264](../crates/engine/src/program/encoder.rs) use 1,000 ms of video by default.
+- **VMAF and XPSNR** compare encoded video with the source. Higher scores generally indicate a closer match. See the [picture comparison](picture-comparison.md).
+- **VUI** carries information such as video color settings. The label `arib-std-b67` identifies the HLG brightness curve.
+
+## Project terms
+
+- **Access unit** means one compressed picture or one compressed audio frame.
+- **AlarmBook** tracks [engine alarms](../crates/core/src/alarms.rs). It waits three seconds before reporting a disconnected output and one second for unsaved state. It allows three seconds for a problem to return before clearing its alarm. Control reports unreachable engines separately.
+- **Audio bus** is the shared set of independent mono channels available to every mix. The [highest named or mapped channel](../crates/core/src/config.rs) sets its size, from 2 to 64.
+- **Audio mapping and matrix** change what listeners hear. A matrix edit adjusts one input on one side of a stereo track. A [mapping edit](../crates/core/src/audio_mapping.rs) replaces every track of each listed destination.
+- **Contingency** decides what viewers see if the input fails. **Live** shows the input. **Freeze** holds a recent frame. A **slate** is a standby image or black. [Sound can continue](contingency.md) if it still arrives.
+- **Destination** means one output with its own connection, retry loop and counters.
+- **Destination gate** stops accepting frames when the queue reaches 2 s of video or 64 MiB total. It can [reopen on a keyframe](../crates/engine/src/output/destination.rs) once video falls to 500 ms or less and bytes are below the limit.
+- **Fan-out** is the [thread](../crates/engine/src/output/fanout.rs) that schedules encoded frames and hands each one to the destinations that use it.
+- **FrameLock** fits incoming pictures to [regular time slots](../crates/engine/src/program/timeline.rs). Two pictures cannot take the same slot. The mixer can repeat the last picture if a slot stays empty.
+- **Ingest session** is one attempt to receive an input. The [input pipeline](../crates/engine/src/input/ingest.rs) can restart while the program keeps running.
+- **Output buffer** holds frames until their scheduled release. **Margin** is the time left when a frame arrives. Negative means late. **Swing** measures how much that margin varies, [even with buffering off](../crates/engine/src/output/output_meter.rs).
+- **Program and profile** have different scopes. One process runs one program. Its [video profiles](configuration.md) specify size, rate and compression. A codec profile such as H.264 High specifies features a decoder must support.
+- **Reserve** (`input.reserve_ms`) is how long the mixer allows for late input. The default is 150 ms. A [late picture](../crates/engine/src/program/pipeline.rs) may still fit an unused slot.
+- **Retimer** adjusts timestamps for configured delays. It [skips frames](../crates/engine/src/program/timeline.rs) that would move decode time backward or repeat it.
+- **Servo** [adjusts audio speed](../crates/engine/src/input/servo.rs) in small steps to follow the sender's timing.
+- **Stamp guard** clears [implausible timestamps](../crates/engine/src/input/stamp_guard.rs) before decoding. A single picture dated far ahead can otherwise disrupt later pictures.
+- **State directory** (`BME_STATE_DIR`) holds saved mix edits, stopped destinations and a run record. Leave it empty or unset and those changes cannot survive a restart.
+- **Zero-GPL gate** is a [build check](../docker/zero-gpl-gate.sh) for the production image. It checks the media files against a reviewed list, looks for prohibited build options and checks required plugins.

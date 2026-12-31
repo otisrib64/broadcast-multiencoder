@@ -1,3 +1,6 @@
+"""Check flash detection and pairing with beeps without decoding a recording.
+At 59.94 frames per second, a frame lasts about 16.683 ms.
+"""
 from __future__ import annotations
 
 import pytest

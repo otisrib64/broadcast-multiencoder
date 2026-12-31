@@ -1,3 +1,7 @@
+//! Serve cached program state over HTTP and WebSocket. Server-Sent Events (SSE)
+//! replay the control process's history, including events copied from engines.
+//! Commands and fresh mapping, config and info reads go to the engine.
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,9 +28,10 @@ use crate::metrics::render_prometheus;
 use crate::store::{ControlError, ControlStore};
 use crate::{ContingencyCommand, EngineError, ProgramAlarm, ProgramSummary};
 
+// Each limit covers all routers in this process. Excess readers get HTTP 429.
 static STATE_READERS: Semaphore = Semaphore::const_new(64);
 static EVENT_READERS: Semaphore = Semaphore::const_new(64);
-/// A reader that takes nothing for this long loses its place.
+/// Limit each WebSocket send or enqueue into the SSE channel.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const OPENAPI: &str = include_str!("../openapi.yaml");
 
@@ -45,6 +50,51 @@ impl IntoResponse for ControlError {
 
 type ProgramResult = Result<Json<ProgramSummary>, ControlError>;
 
+/// Only `/healthz` bypasses access checks. Other routes require the configured
+/// bearer token. Without one, any Host or Origin must point to this machine.
+pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
+    let api = Router::new()
+        .route("/api/v1/programs", get(list_programs))
+        .route("/api/v1/programs/{id}", get(get_program))
+        .route("/api/v1/programs/{id}/config", get(get_config))
+        .route("/api/v1/programs/{id}/info", get(get_engine_info))
+        .route("/api/v1/programs/{id}/start", post(start_program))
+        .route("/api/v1/programs/{id}/stop", post(stop_program))
+        .route("/api/v1/programs/{id}/contingency", post(set_contingency))
+        .route("/api/v1/programs/{id}/delays", patch(patch_delays))
+        .route(
+            "/api/v1/programs/{id}/output-buffer",
+            patch(patch_output_buffer),
+        )
+        .route(
+            "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
+            post(destination_action),
+        )
+        .route(
+            "/api/v1/programs/{id}/audio/matrix",
+            patch(patch_audio_matrix),
+        )
+        .route(
+            "/api/v1/programs/{id}/audio/mapping",
+            get(get_audio_mapping)
+                .put(put_audio_mapping)
+                .delete(reset_audio_mapping),
+        )
+        .route("/api/v1/info", get(info))
+        .route("/api/v1/openapi.yaml", get(openapi))
+        .route("/api/v1/alarms", get(list_alarms))
+        .route("/api/v1/events", get(ws_events))
+        .route("/api/v1/events/history", get(event_history))
+        .route("/api/v1/events/stream", get(stream_history))
+        .route("/metrics", get(prometheus_metrics))
+        .with_state(store.clone());
+    let health = Router::new()
+        .route("/healthz", get(healthz))
+        .with_state(store);
+    protect(api, token).merge(health)
+}
+
+/// Checks the service itself, even if all engines are down.
 async fn healthz(State(store): State<ControlStore>) -> impl IntoResponse {
     Json(json!({ "status": "ok", "programs": store.list_programs().len() }))
 }
@@ -73,6 +123,7 @@ async fn event_history(Query(query): Query<EventQuery>) -> Json<EventPage> {
     Json(query.read(history()))
 }
 
+/// Read the engine's copy of the configuration. The local file may differ.
 async fn get_config(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -108,6 +159,7 @@ async fn set_contingency(
     store.execute(&id, command).await.map(Json)
 }
 
+/// Omitted delays reset to zero, so send both values to keep one unchanged.
 async fn patch_delays(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -117,6 +169,7 @@ async fn patch_delays(
     store.execute(&id, command).await.map(Json)
 }
 
+/// Omitting `ms` resets the buffer size to 50 ms.
 async fn patch_output_buffer(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -126,6 +179,7 @@ async fn patch_output_buffer(
     store.execute(&id, command).await.map(Json)
 }
 
+/// Change the level of one input on one side of a stereo track, or mute it.
 async fn patch_audio_matrix(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -135,6 +189,7 @@ async fn patch_audio_matrix(
     store.execute(&id, command).await.map(Json)
 }
 
+/// Fetch a fresh mapping. Another operator can still edit it between GET and PUT.
 async fn get_audio_mapping(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -142,6 +197,7 @@ async fn get_audio_mapping(
     store.audio_mapping(&id).await.map(Json)
 }
 
+/// Replace all tracks of each listed destination. Omitted destinations keep their mixes.
 async fn put_audio_mapping(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -173,7 +229,7 @@ async fn prometheus_metrics(State(store): State<ControlStore>) -> impl IntoRespo
     ([(header::CONTENT_TYPE, content_type)], body)
 }
 
-/// Where the reader stopped: `Last-Event-ID`, which browsers send by themselves, or the query.
+/// Resume after `Last-Event-ID` (run.event). Use the query if either number is missing or invalid.
 fn resume_point(headers: &HeaderMap, query: EventQuery) -> EventQuery {
     let last = headers.get("last-event-id").and_then(|id| id.to_str().ok());
     let ids = last.and_then(|id| id.split_once('.'));
@@ -187,7 +243,7 @@ fn resume_point(headers: &HeaderMap, query: EventQuery) -> EventQuery {
 
 enum StreamItem {
     Event(Arc<Event>),
-    /// So many events before the next one are no longer kept.
+    /// Events lost before the next available one.
     Missed(u64),
 }
 
@@ -216,6 +272,7 @@ impl EventReader {
             if let Some(item) = self.waiting.pop_front() {
                 return Some(item);
             }
+            // Mark changes seen first so a write during the read still wakes us.
             self.changes.borrow_and_update();
             let page = self.next.read(history());
             self.next.run_id = Some(page.run_id);
@@ -241,6 +298,7 @@ async fn stream_history(Query(query): Query<EventQuery>, headers: HeaderMap) -> 
         next: resume_point(&headers, query),
         changes: history().watch(),
     };
+    // On timeout the producer exits. Queued events can still drain before EOF.
     let (sender, receiver) = mpsc::channel(16);
     tokio::spawn(async move {
         let _permit = permit;
@@ -289,7 +347,6 @@ async fn send_snapshot(socket: &mut WebSocket, store: &ControlStore) -> bool {
     )
 }
 
-/// Coalesce telemetry updates from independent program pollers.
 async fn stream_events(mut socket: WebSocket, store: ControlStore) {
     let mut changes = store.subscribe();
     if !send_snapshot(&mut socket, &store).await {
@@ -298,6 +355,7 @@ async fn stream_events(mut socket: WebSocket, store: ControlStore) {
     loop {
         tokio::select! {
             changed = changes.changed() => {
+                // Group changes from several engines into one snapshot.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 changes.borrow_and_update();
                 if changed.is_err() || !send_snapshot(&mut socket, &store).await {
@@ -312,47 +370,4 @@ async fn stream_events(mut socket: WebSocket, store: ControlStore) {
             }
         }
     }
-}
-
-/// Builds the Companion, Web UI, and Prometheus router; only `/healthz` is open.
-pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
-    let api = Router::new()
-        .route("/api/v1/programs", get(list_programs))
-        .route("/api/v1/programs/{id}", get(get_program))
-        .route("/api/v1/programs/{id}/config", get(get_config))
-        .route("/api/v1/programs/{id}/info", get(get_engine_info))
-        .route("/api/v1/programs/{id}/start", post(start_program))
-        .route("/api/v1/programs/{id}/stop", post(stop_program))
-        .route("/api/v1/programs/{id}/contingency", post(set_contingency))
-        .route("/api/v1/programs/{id}/delays", patch(patch_delays))
-        .route(
-            "/api/v1/programs/{id}/output-buffer",
-            patch(patch_output_buffer),
-        )
-        .route(
-            "/api/v1/programs/{id}/destinations/{dest_id}/{action}",
-            post(destination_action),
-        )
-        .route(
-            "/api/v1/programs/{id}/audio/matrix",
-            patch(patch_audio_matrix),
-        )
-        .route(
-            "/api/v1/programs/{id}/audio/mapping",
-            get(get_audio_mapping)
-                .put(put_audio_mapping)
-                .delete(reset_audio_mapping),
-        )
-        .route("/api/v1/info", get(info))
-        .route("/api/v1/openapi.yaml", get(openapi))
-        .route("/api/v1/alarms", get(list_alarms))
-        .route("/api/v1/events", get(ws_events))
-        .route("/api/v1/events/history", get(event_history))
-        .route("/api/v1/events/stream", get(stream_history))
-        .route("/metrics", get(prometheus_metrics))
-        .with_state(store.clone());
-    let health = Router::new()
-        .route("/healthz", get(healthz))
-        .with_state(store);
-    protect(api, token).merge(health)
 }

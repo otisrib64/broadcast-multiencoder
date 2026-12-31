@@ -1,4 +1,5 @@
-//! Minimal MPEG-TS PAT/PMT reader used to number audio tracks deterministically.
+//! Read Program Specific Information (PSI) tables before the demuxer. The program association table (PAT)
+//! locates a program map (PMT), which lists the packet identifiers (PIDs) of its streams.
 //!
 //! Tracks are ranked over the *declared* audio PIDs (PMT), not over pads that
 //! happened to appear: a silent or missing PID must never shift the others and
@@ -11,12 +12,14 @@ const PAT_TABLE_ID: u8 = 0x00;
 const PMT_TABLE_ID: u8 = 0x02;
 const MAX_SECTION_LEN: usize = 1024;
 const CRC_LEN: usize = 4;
-/// MPEG-1/2 audio, ADTS AAC, LATM AAC, AC-3, E-AC-3.
+/// Stream types: 0x03 MPEG-1 audio, 0x04 MPEG-2 audio, 0x0F ADTS AAC, 0x11 LATM AAC,
+/// 0x81 AC-3, 0x87 E-AC-3.
 const AUDIO_STREAM_TYPES: [u8; 6] = [0x03, 0x04, 0x0F, 0x11, 0x81, 0x87];
 
-/// DVB sends these as private data and names the codec in a descriptor.
+/// DVB (Digital Video Broadcasting) sends these as private data and names the codec in a descriptor.
 const PRIVATE_STREAM_TYPE: u8 = 0x06;
 const REGISTRATION_TAG: u8 = 0x05;
+/// MPEG-TS registration descriptors (BSSD identifies SMPTE 302M PCM audio).
 const REGISTERED_AUDIO: [&[u8]; 7] = [
     b"AC-3", b"EAC3", b"AC-4", b"Opus", b"BSSD", b"DTS1", b"DTS2",
 ];
@@ -59,6 +62,7 @@ impl SectionAssembler {
         if !starts_section {
             return [self.append(payload), None];
         }
+        // `pointer` gives the byte offset before the new section starts (`tail` finishes the previous section).
         let parts = payload
             .split_first()
             .and_then(|(pointer, rest)| rest.split_at_checked(usize::from(*pointer)));
@@ -94,6 +98,7 @@ impl SectionAssembler {
     }
 }
 
+/// Program 0 is the Network Information Table (NIT), not a PMT.
 fn first_pmt_pid(pat: &[u8]) -> Option<u16> {
     pat[8..pat.len() - CRC_LEN]
         .as_chunks::<4>()
@@ -143,8 +148,10 @@ fn audio_pids(pmt: &[u8]) -> Option<Vec<u16>> {
     Some(pids)
 }
 
-/// Program clock reference in 27 MHz ticks, if the packet carries a valid one.
+/// Program clock reference in 27 MHz ticks (33-bit 90 kHz base and 9-bit extension in `0..=299`),
+/// if the packet carries a valid one.
 fn clock_reference(packet: &[u8]) -> Option<u64> {
+    // 0x20: adaptation field present; packet[4]: adaptation length; 0x10: PCR flag.
     let has_adaptation = packet[3] & 0x20 != 0;
     let has_reference = has_adaptation && packet[4] >= 7 && packet[5] & 0x10 != 0;
     let extension = has_reference.then(|| u64::from(be16(packet, 10) & 0x01FF))?;
@@ -160,13 +167,15 @@ fn clock_reference(packet: &[u8]) -> Option<u64> {
 /// What one push found.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// Latest declared audio PIDs, ascending.
+    /// Latest declared audio PIDs, ascending. None means keep the previous list.
     pub audio_pids: Option<Vec<u16>>,
+    /// Sender clock samples in 27 MHz ticks since the last discontinuity in this batch.
     pub references: Vec<u64>,
+    /// The clock stream signalled a break. Reset timing before using these samples.
     pub discontinuity: bool,
 }
 
-/// Streaming reader: feed raw TS bytes, get the audio PID list whenever a PMT completes.
+/// Streaming reader for the first program in the PAT: feed raw TS bytes, get the audio PID list whenever a PMT completes.
 #[derive(Default)]
 pub struct ProgramMapReader {
     pending: Vec<u8>,
@@ -177,6 +186,8 @@ pub struct ProgramMapReader {
 }
 
 impl ProgramMapReader {
+    /// Consume a chunk on the source streaming thread. Keep partial packets and
+    /// table sections for the next call, even if this call yields no updates.
     pub fn push(&mut self, bytes: &[u8]) -> Found {
         self.pending.extend_from_slice(bytes);
         let mut found = Found::default();
@@ -187,7 +198,7 @@ impl ProgramMapReader {
                 continue;
             }
             let packet: Vec<u8> = self.pending[at..at + PACKET_LEN].to_vec();
-            // The sender's receiver marked it as damaged: not even its PID can be trusted.
+            // 0x80: Transport Error Indicator (TEI); the packet is damaged, so even its PID is untrusted.
             if packet[1] & 0x80 != 0 {
                 at += PACKET_LEN;
                 continue;
@@ -211,7 +222,9 @@ impl ProgramMapReader {
         if pid != PAT_PID && Some(pid) != self.pmt_pid {
             return None;
         }
+        // 0x40: Payload Unit Start Indicator (PUSI).
         let starts_section = packet[1] & 0x40 != 0;
+        // Adaptation-field control bits: 01 = payload only, 11 = adaptation field then payload.
         let payload = match (packet[3] >> 4) & 0b11 {
             0b01 => &packet[4..],
             0b11 => packet.get(5 + usize::from(packet[4])..)?,

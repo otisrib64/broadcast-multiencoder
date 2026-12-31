@@ -38,26 +38,34 @@ from transport import analyze_timeline, analyze_transport
 sys.path.insert(0, str(ROOT / "tests" / "media"))
 from channels import CHANNEL_FREQUENCIES_HZ, TONE_VOLUME_LINEAR  # noqa: E402
 
+# Starting port for case 0; each case consumes a block of 10 consecutive ports.
 BASE_PORT: Final[int] = 23000
+# Duration (s) of each generated synthetic or footage-backed test feed.
 FEED_SECONDS: Final[int] = 18
+# Audio sample rate (Hz) across all generated feeds and decoded comparisons.
 SAMPLE_RATE: Final[int] = 48_000
+# Exact NTSC 59.94 fps frame/field rate (frames per second).
 NTSC: Final[Fraction] = Fraction(60_000, 1001)
 # Pictures per second of the program: the field rate when the input is interlaced.
 FORMATS: Final[dict[str, Fraction]] = {
     "1080p5994": NTSC, "1080i5994": NTSC, "1080p50": Fraction(50), "1080i50": Fraction(50),
     "1080p2997": NTSC / 2, "1080p25": Fraction(25), "720p5994": NTSC, "720p50": Fraction(50),
 }
+# Target 1-based channel permutations tested for `order == "shuffled"`, keyed by channel count.
 SHUFFLED: Final[dict[int, tuple[int, ...]]] = {
     8: (8, 3, 1, 6, 7, 2, 5, 4),
     16: (16, 3, 9, 6, 12, 2, 5, 14, 1, 11, 4, 15, 8, 10, 7, 13),
 }
+# Target 1-based stereo channel permutation applied to the RTMP output when shuffled.
 SHUFFLED_STEREO: Final[tuple[int, int]] = (8, 3)
-# Where each source has a bright, busy picture.
+# Start offset (s) into optional real footage files where each source has a bright, busy picture.
 SOURCE_START_S: Final[dict[str, int]] = {"bunny": 0, "match": 0}
 
 
 @dataclass(frozen=True)
 class Case:
+    """One pairwise test configuration across picture source, format, audio, delays, codecs, and buffer."""
+
     picture: str
     format: str
     channels: int
@@ -71,21 +79,26 @@ class Case:
 
     @property
     def name(self) -> str:
+        """Stable hyphen-joined identifier used for directory names and `--only` filtering."""
         return "-".join(str(value) if not isinstance(value, tuple) else "+".join(map(str, value)) for value in astuple(self))
 
     @property
     def interlaced(self) -> bool:
+        """True when `format` carries interlaced fields rather than progressive frames."""
         return "i" in self.format
 
     @property
     def output_height(self) -> int:
+        """Output raster height in pixels (720 when `output == "to720"`, else input height)."""
         return 720 if self.output == "to720" else int(self.format.split("i" if self.interlaced else "p")[0])
 
     @property
     def output_rate(self) -> Fraction:
+        """Output frame/field rate in Hz (`NTSC` when `output == "to5994"`, else native rate)."""
         return NTSC if self.output == "to5994" else FORMATS[self.format]
 
 
+# Option domain covered pairwise by `every_pair()`.
 OPTIONS: Final[dict[str, tuple]] = {
     "picture": ("pattern", "bunny", "match"),
     "format": tuple(FORMATS),
@@ -138,6 +151,7 @@ def tones(channels: int, beeps_s: Sequence[float]) -> bytes:
 
 
 def picture_input(picture: str, sources: Path | None) -> tuple[str, list[str]]:
+    """Returns `(resolved_name, ffmpeg_input_args)`, falling back to `testsrc2` if footage is absent."""
     found = sorted(sources.glob(f"{picture}.*")) if sources else []
     if found:
         return picture, ["-ss", str(SOURCE_START_S[picture]), "-i", str(found[0])]
@@ -145,6 +159,7 @@ def picture_input(picture: str, sources: Path | None) -> tuple[str, list[str]]:
 
 
 def picture_filter(picture: str, case: Case) -> str:
+    """Builds the FFmpeg video filtergraph that formats, optionally deinterlaces/reinterlaces, and adds flashes."""
     rate = FORMATS[case.format]
     height = int(case.format.split("i" if case.interlaced else "p")[0])
     frames = marker_frames(rate, case.interlaced)
@@ -160,11 +175,14 @@ def picture_filter(picture: str, case: Case) -> str:
     return ",".join(steps)
 
 
+# Per-output-path locks so worker threads do not encode the same cached feed simultaneously.
 FEED_LOCKS: Final[dict[Path, threading.Lock]] = {}
+# Guards lookups/insertions into `FEED_LOCKS`.
 FEED_LOCKS_GUARD: Final[threading.Lock] = threading.Lock()
 
 
 def encode_feed(path: Path, video: list[str], graph: str, audio: bytes, channels: int, interlaced: bool, gop: int) -> None:
+    """Encodes a cached 12 Mbps CBR-like H.264 + multi-track AAC MPEG-TS test feed atomically via `.partial`."""
     pairs = channels // 2
     split = ";".join(f"[1:a]pan=stereo|c0=c{2 * n}|c1=c{2 * n + 1}[a{n}]" for n in range(pairs))
     maps = [argument for n in range(pairs) for argument in ("-map", f"[a{n}]")]
@@ -186,6 +204,7 @@ def encode_feed(path: Path, video: list[str], graph: str, audio: bytes, channels
 
 
 def feed(case: Case, sources: Path | None) -> Path:
+    """Returns the cached MPEG-TS feed path for `case`, encoding it once under a per-path lock."""
     picture, video = picture_input(case.picture, sources)
     path = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / "feeds" / f"{picture}-{case.format}-{case.channels}ch.ts"
     with FEED_LOCKS_GUARD:
@@ -201,6 +220,7 @@ def feed(case: Case, sources: Path | None) -> Path:
 
 
 def case_yaml(case: Case) -> str:
+    """Builds a `config_version: 1` NVENC YAML config representing `case`."""
     rate, height = case.output_rate, case.output_height
     profiles = "".join(f"""
   {codec}: {{ codec: {codec}, encoder: nvenc, resolution: {height * 16 // 9}x{height}, fps: {rate.numerator}/{rate.denominator},
@@ -238,6 +258,9 @@ destinations:
 
 
 def check_picture(report: Report, name: str, capture: Path, case: Case, codec: str) -> None:
+    """Check the codec, picture size and gaps between frames.
+    A delay at startup can change the spacing of silent audio frames.
+    """
     check_codec(report, name, capture, codec)
     shown = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
                             str(capture)], capture_output=True, text=True, check=True, timeout=60).stdout.split()[0].strip(",")
@@ -258,13 +281,16 @@ def silence_step_ms(delay_ms: float) -> float:
 
 
 def has_steady_steps(timestamps: tuple[float, ...], opening_s: float, opening_ms: float, period_ms: float) -> bool:
+    """Returns True if every consecutive delta stays within `opening_ms` (during opening) or `period_ms` + 1 ms."""
     opened = timestamps[0] + opening_s
     return all((b - a) * 1000 <= (max(opening_ms, period_ms) if a <= opened else period_ms) + FLV_ROUNDING_MS + 1e-6
                for a, b in zip(timestamps, timestamps[1:]))
 
 
 def check_delay(report: Report, name: str, capture: Path, case: Case, marker_ms: float = 1000) -> None:
-    """A picture can only move by whole frames, of the input and of the output."""
+    """Compare the requested delay with at least three flash and beep pairs.
+    The first channel is tested. A whole marker period of error goes undetected.
+    """
     video_ms, audio_ms = case.delays
     # The meter pairs each flash with the nearest beep, so a longer delay shows less whole periods.
     errors = (offset - (audio_ms - video_ms) for offset in measure_offsets(capture))
@@ -283,6 +309,7 @@ def live_window(capture: Path) -> tuple[float, float]:
 
 
 def run_case(rig: Rig, report: Report, case: Case, sources: Path | None) -> None:
+    """Runs one pairwise `Case` end to end, optionally shuffling audio on air, and checks both outputs."""
     rig.config.write_text(case_yaml(case))
     capture = on_air(rig)
     rig.start_sender(FEED_SECONDS + 5, feed(case, sources))
@@ -365,6 +392,7 @@ def microphones(rig: Rig, report: Report, source: Path) -> None:
 
 
 def attempt(index: int, name: str, scenario: functools.partial, options: dict[str, object]) -> tuple[str, Report]:
+    """Runs one job inside a dedicated `Rig` and records unexpected exceptions as failures."""
     report = Report()
     try:
         with Rig(name, BASE_PORT + 10 * index, "nvenc", **options) as rig:
@@ -386,6 +414,7 @@ def summarize(cases: Sequence[Case], results: dict[str, Report]) -> None:
 
 
 def main() -> int:
+    """CLI entry point: lists or runs pairwise NVENC combinations and prints per-value failure tallies."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--jobs", type=int, default=4, help="cases at once; each may use two of the GPU's encoding sessions")
     parser.add_argument("--sources", type=Path)

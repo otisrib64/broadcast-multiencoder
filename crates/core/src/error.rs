@@ -1,6 +1,8 @@
+//! Problems reported when loading a program or changing it on air.
+//! Both services use these errors to explain which setting or command was refused.
+
 use thiserror::Error;
 
-/// Domain errors returned at configuration and URI validation boundaries.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CoreError {
     #[error("unsupported config_version {0}: expected 1")]
@@ -12,9 +14,11 @@ pub enum CoreError {
     #[error("invalid RTMP URI: {0}")]
     InvalidRtmpUri(String),
 
+    /// The configuration rejects high dynamic range (HDR) with interlaced video.
     #[error("interlaced HDR is prohibited by ITU-R BT.2100 (format={format}, color={color})")]
     ProhibitedInterlacedHdr { format: String, color: String },
 
+    /// A destination using classic RTMP cannot request HDR here.
     #[error("classic RTMP destination '{destination}' cannot carry HDR color '{color}'; use eRTMP or SRT")]
     ProhibitedClassicRtmpHdr { destination: String, color: String },
 
@@ -42,17 +46,20 @@ pub enum CoreError {
     )]
     InvalidBitrate { profile: String, bitrate_kbps: u32 },
 
+    /// Decoder buffer size expressed in milliseconds of video.
     #[error(
         "invalid VBV buffer {vbv_buffer_ms}ms in profile '{profile}': must be in 100..=10000ms"
     )]
     InvalidVbvBufferMs { profile: String, vbv_buffer_ms: u32 },
 
+    /// Only SRT can request a fixed rate for the combined sound and picture.
     #[error("transport_bitrate_kbps is only supported on MPEG-TS (srt) destinations, not '{protocol}' in '{destination}'")]
     UnsupportedTransportBitrate {
         destination: String,
         protocol: String,
     },
 
+    /// The combined rate must allow 5% extra for headers, timing and padding.
     #[error("transport_bitrate_kbps ({transport_kbps} kbps) in '{destination}' is below minimum {min_required_kbps} kbps (video + audio + 5% MPEG-TS overhead)")]
     TransportBitrateTooLow {
         destination: String,
@@ -60,6 +67,7 @@ pub enum CoreError {
         min_required_kbps: u32,
     },
 
+    /// Use the name of an environment variable for a URL, key or passphrase.
     #[error("invalid env var reference in '{field}': must be uppercase ASCII identifier, never a literal URL or secret")]
     InvalidEnvVarRef { field: String },
 
@@ -79,6 +87,7 @@ pub enum CoreError {
     #[error("parse YAML config: {0}")]
     YamlParse(String),
 
+    /// Returned by `Engine::execute`, `MappingStore::save`, and `StopStore::record` on shutdown.
     #[error("the engine is ending: the command was not applied")]
     ShuttingDown,
 

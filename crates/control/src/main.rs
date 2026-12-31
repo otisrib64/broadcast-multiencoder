@@ -1,3 +1,7 @@
+//! Start the control API and its background pollers. Each engine ID needs
+//! a local config, even when the engine is offline. Binding beyond loopback
+//! requires `BME_API_TOKEN`, also sent to engines.
+
 use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -51,6 +55,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs> {
     Ok(cli)
 }
 
+/// Local files supply program names and destinations even when an engine is down.
 fn build_store(cli: &CliArgs, token: Option<&ApiToken>) -> Result<ControlStore> {
     let configs = cli
         .config_paths
@@ -83,7 +88,7 @@ async fn serve(args: &[String]) -> Result<()> {
             "engines": cli.engines.len(),
         }),
     );
-    // Open WebSockets would hold a graceful shutdown forever, and no state is lost by closing them.
+    // Do not wait for long-lived WebSocket and SSE clients to disconnect at shutdown.
     tokio::select! {
         result = async { axum::serve(listener, build_router(store, token)).await } => {
             result.context("control API")?;

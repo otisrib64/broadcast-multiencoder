@@ -1,5 +1,9 @@
-//! H.265 as Enhanced RTMP carries it: units with lengths, and the parameter sets apart.
+//! Prepare H.265 pictures for the Enhanced RTMP muxer. A network abstraction
+//! layer (NAL) unit carries coded picture data or decoder instructions; Annex B
+//! separates NAL units with start codes (`00 00 01` or `00 00 00 01`).
+//! FLV uses 4-byte lengths in place of start codes and sends decoder settings separately.
 
+// Video, Sequence, and Picture Parameter Set NAL unit types.
 const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
 const NAL_PPS: u8 = 34;
@@ -40,7 +44,8 @@ fn nals(unit: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// Undoes the 3 that the encoder puts after two zeros, for the first `len` bytes.
+/// Strips H.265 emulation-prevention bytes (`0x03` inserted after two `0x00` bytes
+/// so payloads never mimic Annex B start codes) for the first `len` bytes.
 fn unescaped(payload: &[u8], len: usize) -> Option<Vec<u8>> {
     let mut plain = Vec::with_capacity(len);
     let mut zeros = 0;
@@ -58,12 +63,13 @@ fn unescaped(payload: &[u8], len: usize) -> Option<Vec<u8>> {
     (plain.len() == len).then_some(plain)
 }
 
-/// The HEVCDecoderConfigurationRecord of an 8-bit 4:2:0 stream, the only kind this engine encodes.
+/// Build the decoder record for 8-bit 4:2:0 video. Return None for missing parameter
+/// sets, an incomplete profile header or a set too long for its 16-bit length.
 pub fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     const VERSION_1: u8 = 1;
-    /// Profile, compatibility, constraints, and level.
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord fields:
+    // profile/tier/level block (12 bytes), then 8 fixed bytes (unknown segmentation/parallelism, 4:2:0, 8-bit, unknown rate).
     const PROFILE_TIER_LEVEL_LEN: usize = 12;
-    /// Segmentation and parallelism unknown, 4:2:0, 8 bits twice, frame rate unknown.
     const FIXED_FIELDS: [u8; 8] = [0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0];
     const LENGTHS_OF_4_BYTES: u8 = 3;
     const IS_COMPLETE: u8 = 0x80;
@@ -93,7 +99,8 @@ pub fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     Some(record)
 }
 
-/// The access unit with a length before each NAL unit, without what the record already says.
+/// Prefix each retained NAL unit with a four-byte big-endian length. Omit
+/// delimiters and parameter sets carried by the decoder record.
 pub fn with_lengths(unit: &[u8]) -> Vec<u8> {
     let mut sample = Vec::with_capacity(unit.len() + 16);
     for nal in nals(unit) {

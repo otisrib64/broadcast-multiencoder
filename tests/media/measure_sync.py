@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""Check whether a recorded flash and beep play together.
+Keep the original playback times (PTS) when decoding picture and sound.
+A positive offset means the sound is late.
+"""
 from __future__ import annotations
 
 import argparse
@@ -18,14 +22,17 @@ from numpy.typing import NDArray
 
 FFMPEG_TIMEOUT_SECONDS: Final[float] = 180.0
 FFPROBE_TIMEOUT_SECONDS: Final[float] = 30.0
+# Small grayscale pictures make average brightness cheap to compute.
 VIDEO_WIDTH: Final[int] = 64
 VIDEO_HEIGHT: Final[int] = 36
+# Count a flash when average brightness reaches this value on a 0–255 scale.
 MIN_FLASH_LUMA: Final[float] = 220.0
 BEEP_FREQUENCY_HZ: Final[float] = 3_000.0
 SAMPLE_RATE: Final[int] = 48_000
 BEEP_WINDOW_MS: Final[float] = 1.0
-# Markers are 1 s apart: a flash and a beep further apart than half of that are not the same marker.
+# Markers are a second apart. Look at most half that far for a match.
 MAX_PAIR_DISTANCE_S: Final[float] = 0.5
+# The sender sets the beep amplitude to 0.1.
 MIN_BEEP_AMPLITUDE: Final[float] = 0.04
 PTS_RE: Final[re.Pattern[str]] = re.compile(
     r"\bn:\s*(\d+).*?\bpts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
@@ -38,16 +45,19 @@ class MediaError(Exception):
 
 @dataclass(frozen=True)
 class SyncPair:
+    """One matched flash and beep marker pair, with timestamps in seconds."""
     flash_seconds: float
     beep_seconds: float
 
     @property
     def offset_ms(self) -> float:
+        """Audio minus video offset (ms); positive means audio arrives late."""
         return (self.beep_seconds - self.flash_seconds) * 1_000.0
 
 
 @dataclass(frozen=True)
 class SyncResult:
+    """Matched and missing markers. One interlaced frame spans two fields."""
     pairs: tuple[SyncPair, ...]
     unmatched_flashes: tuple[float, ...]
     unmatched_beeps: tuple[float, ...]
@@ -56,10 +66,12 @@ class SyncResult:
 
     @property
     def offsets_ms(self) -> tuple[float, ...]:
+        """Signed `audio - video` offset (ms) for each matched pair."""
         return tuple(pair.offset_ms for pair in self.pairs)
 
     @property
     def ok(self) -> bool:
+        """True if at least one pair exists, none are unmatched, and all |offset| < 1 frame."""
         return (
             bool(self.pairs)
             and not self.unmatched_flashes
@@ -70,12 +82,14 @@ class SyncResult:
 
 @dataclass(frozen=True)
 class DecodedVideo:
+    """Mean grayscale luma (0..255) and PTS (s) for each decoded frame or field."""
     mean_luma: NDArray[np.float64]
     pts_seconds: tuple[float, ...]
 
 
 @dataclass(frozen=True)
 class DecodedAudio:
+    """Mono float32 PCM samples at SAMPLE_RATE and the first packet's PTS (s)."""
     samples: NDArray[np.float32]
     initial_pts_seconds: float
 
@@ -90,6 +104,7 @@ def group_indices(
     indices: Sequence[int],
     max_gap: int = 1,
 ) -> tuple[tuple[int, ...], ...]:
+    """Group sorted integer indices where consecutive members differ by at most `max_gap`."""
     if not indices:
         return ()
     groups: list[list[int]] = [[indices[0]]]
@@ -106,10 +121,11 @@ def detect_flashes(
     pts_seconds: Sequence[float],
     threshold: float = MIN_FLASH_LUMA,
 ) -> tuple[float, ...]:
+    """Return the start time of each flash in seconds."""
     if len(mean_luma) != len(pts_seconds):
         raise ValueError("luma and PTS sequences must have the same length")
     indices = [index for index, mean in enumerate(mean_luma) if mean >= threshold]
-    # A flash already on in the first picture began before it, nobody knows when.
+    # A flash visible in the first picture has no known start time.
     return tuple(pts_seconds[group[0]] for group in group_indices(indices) if group[0] > 0)
 
 
@@ -119,6 +135,9 @@ def goertzel_amplitudes(
     frequency_hz: float = BEEP_FREQUENCY_HZ,
     window_ms: float = BEEP_WINDOW_MS,
 ) -> NDArray[np.float64]:
+    """Measure the tone's amplitude in each complete window of samples.
+    Compute one frequency directly. A partial window at the end is ignored.
+    """
     size = round(sample_rate * window_ms / 1_000.0)
     count = samples.size // size
     if count == 0:
@@ -136,6 +155,9 @@ def detect_beep_onsets(
     initial_pts_seconds: float,
     sample_rate: int = SAMPLE_RATE,
 ) -> tuple[float, ...]:
+    """Time each beep from the first audio timestamp, assuming continuous audio.
+    Ignore a beep already in progress and allow one missing window within a beep.
+    """
     amplitudes = goertzel_amplitudes(samples, sample_rate)
     if amplitudes.size == 0:
         return ()
@@ -153,6 +175,9 @@ def pair_events(
     frame_period_ms: float,
     field_order: str = "progressive",
 ) -> SyncResult:
+    """Match each flash to the closest unused beep within half a second.
+    If both markers vanish together, there may be no unmatched event to flag.
+    """
     available = set(range(len(beeps_seconds)))
     pairs: list[SyncPair] = []
     unmatched_flashes: list[float] = []
@@ -177,6 +202,7 @@ def run_command(
     timeout: float,
     operation: str,
 ) -> subprocess.CompletedProcess[bytes]:
+    """Run an external tool with timeout, raising MediaError on missing binary, timeout, or non-zero exit."""
     try:
         process = subprocess.run(
             command,
@@ -195,6 +221,7 @@ def run_command(
 
 
 def extract_pts(stderr: bytes, operation: str) -> tuple[float, ...]:
+    """Read playback times in seconds from the decoder log."""
     text = stderr.decode("utf-8", errors="replace")
     by_index = {int(index): float(pts) for index, pts in PTS_RE.findall(text)}
     if not by_index:
@@ -202,30 +229,28 @@ def extract_pts(stderr: bytes, operation: str) -> tuple[float, ...]:
     return tuple(by_index[index] for index in sorted(by_index))
 
 
+# These field orders describe a frame made of two sets of alternating lines.
 INTERLACED_ORDERS: Final[frozenset[str]] = frozenset({"tt", "bb", "tb", "bt"})
 
 
 def decode_video(path: Path, separate_fields: bool = False) -> DecodedVideo:
+    """Decode small grayscale pictures with their original playback times."""
     command = [
         "ffmpeg",
         "-nostdin",
         "-v",
         "info",
-        # Video and audio are decoded by separate processes: without the original
-        # timestamps, each one is rebased to its own stream start and any difference
-        # in stream start times would be misreported as an A/V offset.
+        # Resetting each stream to zero would hide a difference in start times.
         "-copyts",
         "-i",
         str(path),
         "-map",
         "0:v:0",
         "-vf",
-        # For interlaced video, measure per field: locates the flash to 1-field
-        # resolution regardless of the source field/frame phase.
+        # Separate fields to locate the flash within a frame.
         ("separatefields," if separate_fields else "")
         + f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},format=gray,showinfo",
-        # The default frame sync duplicates frames after showinfo has logged them,
-        # shifting every later frame against its timestamp by one field or frame.
+        # Duplicating a picture after logging its time would shift later matches.
         "-fps_mode",
         "passthrough",
         "-f",
@@ -240,8 +265,7 @@ def decode_video(path: Path, separate_fields: bool = False) -> DecodedVideo:
         raise MediaError("decode video: empty output or incomplete frame")
     frames = np.frombuffer(process.stdout, dtype=np.uint8).reshape(-1, frame_size)
     pts = extract_pts(process.stderr, "decode video")
-    # showinfo may omit the final flushed frame; up to 2 frames of trailing mismatch
-    # are truncated, while more indicates inconsistent decoding.
+    # Allow up to two unpaired pictures or timestamps at the end.
     if abs(frames.shape[0] - len(pts)) > 2:
         raise MediaError(
             f"decode video: {frames.shape[0]} frames for {len(pts)} timestamps"
@@ -252,6 +276,9 @@ def decode_video(path: Path, separate_fields: bool = False) -> DecodedVideo:
 
 
 def decode_audio(path: Path, position: int = 0) -> DecodedAudio:
+    """Decode one channel, counting from zero across stereo tracks.
+    Only the first block supplies a timestamp. Later gaps can go unnoticed.
+    """
     command = [
         "ffmpeg",
         "-nostdin",
@@ -289,6 +316,9 @@ def require_object(value: object, context: str) -> Mapping[str, object]:
 
 
 def probe_video(path: Path) -> VideoMetadata:
+    """Read the first video stream's frame rate and field order.
+    An unknown order leaves each frame intact.
+    """
     command = [
         "ffprobe",
         "-v",
@@ -322,6 +352,9 @@ def calculate_frame_period_ms(
     pts_seconds: Sequence[float],
     r_frame_rate: str,
 ) -> float:
+    """Estimate milliseconds per picture from the median forward step in time.
+    Use the reported frame rate if no timestamps advance.
+    """
     diffs = np.diff(np.asarray(pts_seconds, dtype=np.float64))
     positive = diffs[diffs > 0]
     if positive.size:
@@ -336,6 +369,7 @@ def calculate_frame_period_ms(
 
 
 def create_report(result: SyncResult) -> dict[str, object]:
+    """Serialize a SyncResult into the JSON report schema written by `--json`."""
     offsets = result.offsets_ms
     stats: dict[str, float] | None = None
     if offsets:
@@ -398,6 +432,9 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def run_measurement(path: Path, position: int = 0) -> SyncResult:
+    """Compare one audio channel with the first video stream.
+    Even when measuring individual fields, the limit is one whole frame.
+    """
     metadata = probe_video(path)
     interlaced = metadata.field_order in INTERLACED_ORDERS
     video = decode_video(path, separate_fields=interlaced)
@@ -422,6 +459,7 @@ def write_json(path: Path, report: Mapping[str, object]) -> None:
 
 
 def main() -> int:
+    """CLI entry point; returns 0 if sync is OK, 1 on sync failure, 2 on media/IO error."""
     args = create_parser().parse_args()
     try:
         result = run_measurement(args.media_file, args.position)

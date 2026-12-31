@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs engines for hours and checks every second of their SRT output, while things fail around them.
 
-Usage: soak.py --out DIR [--encoder nvenc|x264|openh264] [--seconds S] [--fault-every S]
+Usage: soak.py --out DIR [--encoder nvenc|x264|openh264] [--channels 8|16] [--seconds S] [--fault-every S] [--deep-every N] [--deep-seconds S]
 
   steady   nothing fails
   fast     its sender's clock runs 100 ppm fast
@@ -30,28 +30,37 @@ from rig import PASSPHRASE, CheckFailed, Rig, cut, expected_tracks, run_tool
 from run import AAC_FRAME_MS, FRAME_MS, measure_offsets
 from transport import analyze_timeline, analyze_transport
 
+# Duration of each raw MPEG-TS SRT capture slice (s).
 SEGMENT_S: Final[float] = 60
+# Interval between engine status, GPU, and host load snapshots (s).
 SAMPLE_S: Final[float] = 30
-# Repeated at the start of the next segment, so that no boundary goes unchecked.
+# Repeat the end of each recording so the next check covers the cut.
 OVERLAP_BYTES: Final[int] = 188 * 11_000
+# Maximum number of failing .ts segments copied to --out as evidence.
 MAX_EVIDENCE: Final[int] = 20
+# GPU temperature safety cutoff (°C) that stops the soak run early.
 MAX_GPU_TEMPERATURE_C: Final[int] = 85
+# Nominal input/output progressive frame rate (frames/s) for 1080p59.94.
 FRAMES_PER_S: Final[float] = 60_000 / 1001
-# Frame lock allows 12.5 ms, and the live test sender is itself up to 8.2 ms off.
+# Frame lock hysteresis is 0.75 frames (~12.5 ms in crates/engine/src/program/timeline.rs);
+# the live test sender is up to 8.2 ms off (docs/measurements.md), summing to 20.7 ms.
 MAX_SYNC_ERROR_MS: Final[float] = 21
 
 
 @dataclass(frozen=True)
 class Role:
+    """Soak-test station role: optional sender clock error (`clock_ppm`, ppm) and fault injection."""
     name: str
     clock_ppm: int = 0
     is_faulty: bool = False
 
 
+# The four concurrent stations run in every soak test.
 ROLES: Final[tuple[Role, ...]] = (Role("steady"), Role("fast", 100), Role("slow", -100), Role("faulty", is_faulty=True))
 
 
 class Log:
+    """Thread-safe recorder for soak JSONL logs, counters, and collected problem strings."""
     def __init__(self, out: Path) -> None:
         self.out = out
         self.lock = threading.Lock()
@@ -146,6 +155,9 @@ class Station:
                 shutil.copy(path, self.log.out / f"{self.role.name}_{index}.ts")
 
     def _transport_failures(self, path: Path) -> list[str]:
+        """Check SRT packet order and frame timing, allowing at most 40.5 ms
+        between sender clock marks. This test does not record RTMP.
+        """
         ts = analyze_transport(path)
         failures = [] if ts.continuity_errors == 0 else [f"{ts.continuity_errors} continuity errors"]
         if not ts.timed_pes or ts.late_pes:
@@ -161,6 +173,7 @@ class Station:
         return failures
 
     def _content_failures(self, path: Path, index: int) -> list[str]:
+        """Compare flashes with beeps on the first channel and check every channel's tone."""
         sample = cut(path, 3, self.deep_seconds, f"deep_{index % 4}.ts")
         # The cut may separate the first or last flash from its beep.
         offsets = measure_offsets(sample)[1:-1]
@@ -241,6 +254,7 @@ class Faults:
 
 
 def gpu_sample() -> dict[str, float]:
+    """Query one nvidia-smi snapshot (utilization %, memory MiB, temp °C, power W), or `{}`."""
     if not shutil.which("nvidia-smi"):
         return {}
     fields = ("utilization.encoder", "utilization.decoder", "memory.used", "temperature.gpu", "power.draw")
@@ -251,6 +265,7 @@ def gpu_sample() -> dict[str, float]:
 
 
 def take_sample(stations: list[Station], log: Log, started: float) -> dict[str, dict]:
+    """Poll `/v1/status` on all stations, append one line to `samples.jsonl`, and return snapshot."""
     sample: dict[str, dict] = {}
     for station in stations:
         status = station.rig.status()
@@ -268,6 +283,9 @@ def take_sample(stations: list[Station], log: Log, started: float) -> dict[str, 
 
 
 def judge(first: dict[str, dict], last: dict[str, dict], elapsed_s: float, log: Log) -> dict:
+    """Judge the run from recorded problems and changes in counters.
+    Allow for faster sender clocks. Memory, open files and clipping are reported only.
+    """
     problems = list(log.problems)
     for role in ROLES:
         if role.name not in first or role.name not in last:

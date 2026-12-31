@@ -1,8 +1,8 @@
 //! Isolated destination: its own thread, its own pipeline, its own failures.
 //!
-//! The fan-out hands units to [`Inlet::deliver`], which never blocks. The
-//! supervisor thread connects, proves liveness from sink statistics, detects
-//! stalls, and reconnects with capped exponential backoff.
+//! Fan-out takes the session lock to queue encoded units. Streaming threads
+//! feed a muxer, which combines picture and sound for the network sink.
+//! The destination worker monitors bytes sent and reconnects after a stall.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -21,38 +21,44 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::json;
 
-use crate::enhanced_flv;
-use crate::fanout::UnitConsumer;
-use crate::program::{describe_error, lock, AccessUnit, StreamKey};
+use crate::output::enhanced_flv;
+use crate::output::fanout::UnitConsumer;
+use crate::program::pipeline::{describe_error, lock, AccessUnit, StreamKey};
+use crate::program::timeline::{Gate, UnitKind};
 use crate::settings::Endpoint;
 use crate::srt_link::{self, Side};
-use crate::timeline::{Gate, UnitKind};
 
 const LINK_INTERVAL: Duration = Duration::from_secs(1);
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Our own delay may hold back what a connection needs to begin, but not for this long. Longer than
-/// the longest delay and GOP together.
+/// the longest delay and a group of pictures (GOP) together.
 const STARVED_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Connected but no byte accepted by the peer for this long.
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Streaming this long proves the destination healthy and resets the backoff.
 const HEALTHY_AFTER: Duration = Duration::from_secs(20);
 const EOS_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Video uses PID 256; audio tracks take ascending PIDs starting here.
 const FIRST_AUDIO_PID: usize = 257;
 
+/// An operator action can end a session. Shutdown also ends the worker.
 pub enum DestinationCommand {
     Action(DestinationAction),
     Shutdown,
 }
 
+/// One resolved endpoint and its selection of encoded program streams.
 pub struct DestinationSpec {
     pub id: String,
     pub protocol: DestinationProtocol,
     pub endpoint: Endpoint,
+    /// Video profile shared by all destinations that reference it.
     pub video: StreamKey,
+    /// Program audio stream keys in this destination’s muxer input order.
     pub audio: Vec<StreamKey>,
     pub codec: VideoCodec,
+    /// Fixed SRT transport rate including overhead. None allows a variable rate.
     pub transport_bitrate_kbps: Option<u32>,
     pub reconnect: ReconnectPolicy,
 }
@@ -70,7 +76,7 @@ struct Session {
     video: gst_app::AppSrc,
     audio: Vec<gst_app::AppSrc>,
     gate: Gate,
-    /// First DTS of an RTMP session: each FLV connection starts near zero.
+    /// First decoding timestamp (DTS) of an RTMP session. Each FLV connection starts near zero.
     origin_ns: Option<i64>,
     /// How the muxer sees Enhanced RTMP video, known from the first keyframe on.
     enhanced_caps: Option<gst::Caps>,
@@ -97,7 +103,7 @@ impl Session {
     }
 }
 
-/// Non-blocking entry point plus the observable state of one destination.
+/// Fan-out entry point and status shared across this destination’s reconnects.
 pub struct Inlet {
     id: String,
     video: StreamKey,
@@ -114,6 +120,8 @@ pub struct Inlet {
 }
 
 impl Inlet {
+    /// Read connection state and counters without waiting for a network reply.
+    /// The worker can update individual counters between reads.
     pub fn status(&self) -> DestinationStatus {
         let finished = self.bytes_finished_sessions.load(Ordering::Relaxed);
         DestinationStatus {
@@ -166,6 +174,7 @@ impl UnitConsumer for Inlet {
             .chain(&session.audio)
             .map(|s| s.current_level_bytes())
             .sum::<u64>();
+        // The byte limit covers all streams even when video duration is unavailable.
         let queued_ns = queue_pressure(session.video.current_level_time().nseconds(), queued_bytes);
         if !session.gate.admit(&kind, queued_ns) {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +187,8 @@ impl UnitConsumer for Inlet {
             0
         };
         let stamp = unit.stamp.shifted(-origin);
-        // Audio that precedes the first keyframe of a rebased session.
+        // Pre-keyframe audio was dropped by `Gate::AwaitingKeyframe` above; this drops
+        // units after the first keyframe whose shifted PTS or DTS would go negative.
         let (Ok(pts), Ok(dts)) = (u64::try_from(stamp.pts), u64::try_from(stamp.dts)) else {
             self.dropped_units.fetch_add(1, Ordering::Relaxed);
             return;
@@ -212,57 +222,9 @@ impl UnitConsumer for Inlet {
 
 fn queue_pressure(ns: u64, bytes: u64) -> i64 {
     if bytes >= 64 * 1024 * 1024 {
-        return crate::timeline::CONGESTED_LEVEL_NS;
+        return crate::program::timeline::CONGESTED_LEVEL_NS;
     }
     i64::try_from(ns).unwrap_or(i64::MAX)
-}
-
-#[test]
-fn closes_a_congested_gate_even_without_video_duration() {
-    let mut gate = Gate::Open;
-    assert!(!gate.admit(&UnitKind::Audio, queue_pressure(0, 64 * 1024 * 1024)));
-    assert_ne!(gate, Gate::Open);
-    assert!(!gate.admit(&UnitKind::Audio, 0));
-    assert!(gate.admit(&UnitKind::Keyframe, 0));
-}
-
-#[test]
-fn waits_for_the_next_keyframe_after_a_refused_one() {
-    gst::init().unwrap();
-    let audio = gst_app::AppSrc::builder().build();
-    let inlet = Inlet {
-        id: "web".into(),
-        video: StreamKey::Video(0),
-        audio: vec![StreamKey::Audio(0)],
-        enhanced: Some(VideoCodec::Av1),
-        is_rebased: true,
-        session: Mutex::new(Some(Session {
-            video: gst_app::AppSrc::builder().build(),
-            audio: vec![audio.clone()],
-            gate: Gate::AwaitingKeyframe,
-            origin_ns: None,
-            enhanced_caps: None,
-        })),
-        state: Mutex::new(DestinationState::Streaming),
-        bytes_finished_sessions: AtomicU64::new(0),
-        bytes_this_session: AtomicU64::new(0),
-        failures: AtomicU64::new(0),
-        dropped_units: AtomicU64::new(0),
-        srt: Mutex::default(),
-    };
-    let unit = |stream, is_keyframe| AccessUnit {
-        stream,
-        caps: gst::Caps::new_empty_simple("video/x-av1"),
-        buffer: gst::Buffer::from_slice([0u8; 4]),
-        stamp: crate::timeline::Stamp { pts: 7, dts: 7 },
-        is_keyframe,
-    };
-    inlet.deliver(&unit(StreamKey::Video(0), true));
-    inlet.deliver(&unit(StreamKey::Video(0), false));
-    inlet.deliver(&unit(StreamKey::Audio(0), false));
-    assert_eq!(audio.current_level_buffers(), 0);
-    assert_eq!(inlet.status().dropped_units_total, 3);
-    assert_eq!(lock(&inlet.session).as_ref().unwrap().origin_ns, None);
 }
 
 /// What the supervisor thread watches while a session runs.
@@ -296,37 +258,12 @@ fn is_starved(is_open: bool, sources: &[gst_app::AppSrc]) -> bool {
     }
 }
 
-#[test]
-fn tells_a_filling_delay_from_a_peer_that_stopped_reading() {
-    gst::init().unwrap();
-    let source = |buffers: usize| {
-        let source = gst_app::AppSrc::builder().build();
-        for _ in 0..buffers {
-            source.push_buffer(gst::Buffer::new()).unwrap();
-        }
-        source
-    };
-    let cases = [
-        (true, [3, 0], true),
-        (true, [3, 3], false),
-        (false, [0, 0], true),
-        (false, [3, 0], false),
-    ];
-    for (is_open, queued, expected) in cases {
-        let sources = queued.map(source);
-        assert_eq!(
-            is_starved(is_open, &sources),
-            expected,
-            "{is_open} {queued:?}"
-        );
-    }
-}
-
 enum SessionEnd {
     Failed(String),
     Command(DestinationCommand),
 }
 
+/// Worker that owns one connection at a time and waits for Start when stopped.
 pub struct Destination {
     spec: DestinationSpec,
     inlet: Arc<Inlet>,
@@ -334,12 +271,18 @@ pub struct Destination {
     request_keyframe: Box<dyn Fn() + Send>,
 }
 
+/// Engine access to the worker and its separately shared media inlet.
 pub struct DestinationHandle {
+    /// Receives media on the fan-out thread even while the worker is reconnecting.
     pub inlet: Arc<Inlet>,
+    /// Queue actions for this worker. Sending does not wait for a connection.
     pub commands: Sender<DestinationCommand>,
+    /// Join after shutdown to wait for pipeline release.
     pub thread: thread::JoinHandle<()>,
 }
 
+/// Start a stopped worker named for the destination. Thread creation can fail here.
+/// The first Start command triggers connection setup.
 pub fn spawn(
     spec: DestinationSpec,
     request_keyframe: Box<dyn Fn() + Send>,
@@ -626,6 +569,7 @@ impl Destination {
             VideoCodec::H265 => "h265parse",
             _ => "h264parse",
         };
+        // In a transport stream each pad number becomes a packet identifier (PID).
         let video_pad = if is_ts { "sink_256" } else { "video" };
         let video = add_source(&pipeline, parser, &mux, video_pad)?;
         let audio = (0..self.spec.audio.len())
@@ -651,8 +595,9 @@ impl Destination {
     fn build_srt_output(&self) -> Result<(gst::Element, gst::Element)> {
         let transport_bps = u64::from(self.spec.transport_bitrate_kbps.unwrap_or(0)) * 1000;
         let mux = gst::ElementFactory::make("mpegtsmux")
+            // 7 × 188-byte TS packets (1316 bytes) fit inside a standard 1500-byte UDP MTU without fragmentation.
             .property("alignment", 7i32)
-            // Variable-rate output rounds the interval up to a whole picture.
+            // Program Clock Reference (PCR) in 90 kHz ticks (20 ms / 40 ms); VBR rounds the interval up to a whole picture.
             .property(
                 "pcr-interval",
                 if transport_bps == 0 { 1800u32 } else { 3600u32 },
@@ -665,6 +610,7 @@ impl Destination {
             .property("sync", false)
             // Without this, an unconnected srtsink spins at 100% CPU.
             .property("wait-for-connection", true)
+            // This worker manages retries, backoff, redaction, and state transitions itself.
             .property("auto-reconnect", false)
             .build()
             .context("create srtsink")?;
@@ -676,6 +622,7 @@ impl Destination {
 
     fn build_rtmp_output(&self) -> Result<(gst::Element, gst::Element)> {
         let mux = gst::ElementFactory::make("flvmux")
+            // Streamable mode omits seek-table backpatching for live RTMP output.
             .property("streamable", true)
             .build()
             .context("create flvmux")?;
@@ -709,8 +656,9 @@ fn add_source(
     mux: &gst::Element,
     mux_pad: &str,
 ) -> Result<gst_app::AppSrc> {
-    // Unbounded on purpose: `Gate` bounds the queue at GOP boundaries instead of
-    // letting appsrc punch holes in the middle of a GOP.
+    // The gate stops admission under pressure and waits for a fresh keyframe;
+    // zero limits disable `appsrc`'s internal bounds so `Gate` alone governs admission.
+    // Independent drops here could leave a picture without its references.
     let source = gst_app::AppSrc::builder()
         .format(gst::Format::Time)
         .max_buffers(0)
@@ -751,5 +699,84 @@ fn sink_progress(sink: &gst::Element, protocol: DestinationProtocol) -> Progress
     Progress {
         is_connected: bytes_sent > 0,
         bytes_sent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closes_a_congested_gate_even_without_video_duration() {
+        let mut gate = Gate::Open;
+        assert!(!gate.admit(&UnitKind::Audio, queue_pressure(0, 64 * 1024 * 1024)));
+        assert_ne!(gate, Gate::Open);
+        assert!(!gate.admit(&UnitKind::Audio, 0));
+        assert!(gate.admit(&UnitKind::Keyframe, 0));
+    }
+
+    #[test]
+    fn waits_for_the_next_keyframe_after_a_refused_one() {
+        gst::init().unwrap();
+        let audio = gst_app::AppSrc::builder().build();
+        let inlet = Inlet {
+            id: "web".into(),
+            video: StreamKey::Video(0),
+            audio: vec![StreamKey::Audio(0)],
+            enhanced: Some(VideoCodec::Av1),
+            is_rebased: true,
+            session: Mutex::new(Some(Session {
+                video: gst_app::AppSrc::builder().build(),
+                audio: vec![audio.clone()],
+                gate: Gate::AwaitingKeyframe,
+                origin_ns: None,
+                enhanced_caps: None,
+            })),
+            state: Mutex::new(DestinationState::Streaming),
+            bytes_finished_sessions: AtomicU64::new(0),
+            bytes_this_session: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            dropped_units: AtomicU64::new(0),
+            srt: Mutex::default(),
+        };
+        let unit = |stream, is_keyframe| AccessUnit {
+            stream,
+            caps: gst::Caps::new_empty_simple("video/x-av1"),
+            buffer: gst::Buffer::from_slice([0u8; 4]),
+            stamp: crate::program::timeline::Stamp { pts: 7, dts: 7 },
+            is_keyframe,
+        };
+        inlet.deliver(&unit(StreamKey::Video(0), true));
+        inlet.deliver(&unit(StreamKey::Video(0), false));
+        inlet.deliver(&unit(StreamKey::Audio(0), false));
+        assert_eq!(audio.current_level_buffers(), 0);
+        assert_eq!(inlet.status().dropped_units_total, 3);
+        assert_eq!(lock(&inlet.session).as_ref().unwrap().origin_ns, None);
+    }
+
+    #[test]
+    fn tells_a_filling_delay_from_a_peer_that_stopped_reading() {
+        gst::init().unwrap();
+        let source = |buffers: usize| {
+            let source = gst_app::AppSrc::builder().build();
+            for _ in 0..buffers {
+                source.push_buffer(gst::Buffer::new()).unwrap();
+            }
+            source
+        };
+        let cases = [
+            (true, [3, 0], true),
+            (true, [3, 3], false),
+            (false, [0, 0], true),
+            (false, [3, 0], false),
+        ];
+        for (is_open, queued, expected) in cases {
+            let sources = queued.map(source);
+            assert_eq!(
+                is_starved(is_open, &sources),
+                expected,
+                "{is_open} {queued:?}"
+            );
+        }
     }
 }

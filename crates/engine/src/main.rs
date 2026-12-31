@@ -1,3 +1,8 @@
+//! Validate, describe or run one program from the command line.
+//! In run mode the main thread binds HTTP before starting media. A blocking
+//! supervisor watches the program while the runtime handles requests and signals.
+//! A watchdog bounds the wait for stuck pipeline teardown.
+
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -33,6 +38,7 @@ const RELEASE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(2);
 /// Longer still for a stop on its way to a slow disk: lost, it would come back on air. The last of
 /// the 10 s is for the logs.
 const SAVE_LIMIT: Duration = Duration::from_secs(9);
+/// Shorter write deadline after a failure, within the container kill timeout.
 const SAVE_LIMIT_AFTER_FAILURE: Duration = Duration::from_secs(5);
 /// The main thread and the watchdog may both decide to end the process.
 static IS_LEAVING: AtomicBool = AtomicBool::new(false);
@@ -166,6 +172,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
     let state_dir = env::var_os("BME_STATE_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from);
+    // Mark this run before opening media so an interruption during startup is visible.
     let record = RunRecord::begin(state_dir.as_deref(), &cfg.program.id);
     let engine = Engine::start(
         cfg,
@@ -190,6 +197,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             () = shutdown_signal() => Ok(()),
         }
     });
+    // Stop accepting changes before setting the deadline for outstanding writes.
     engine.refuse_commands();
     let save_deadline = Instant::now()
         + if outcome.is_ok() {
@@ -198,7 +206,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
             SAVE_LIMIT_AFTER_FAILURE
         };
     limit_release_time(&outcome, engine.clone(), save_deadline);
-    // Before the release, which may never end.
+    // Record the supervisor outcome before release can block in a driver.
     record.end(outcome.as_ref().err().map(redacted));
     let is_complete = engine.stop(SHUTDOWN_GRACE);
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -215,6 +223,7 @@ fn run_program(cfg: &ProgramConfig, options: &RunOptions) -> Result<()> {
                 json!({ "error": redacted(err) }),
             );
         }
+        // Tell the watchdog not to log release_stuck while this thread waits for saves and calls _exit(1).
         IS_LEAVING.store(true, Ordering::SeqCst);
         exit_without_destructors(&engine, save_deadline);
     }
@@ -273,6 +282,7 @@ fn dispatch(args: &[String]) -> Result<()> {
             println!("{summary}");
             Ok(())
         }
+        // Plan summarizes any valid schema without requiring this host's encoder support.
         ("plan", []) => {
             println!("{}", serde_json::to_string_pretty(&summarize_plan(&cfg))?);
             Ok(())

@@ -1,24 +1,33 @@
-//! What is wrong right now, derived from the engine status alone, and since when.
+//! The engine checks its status for problems about every 250 ms.
+//! A problem must last long enough to raise an alarm. Brief recoveries
+//! keep the same alarm open. Control reports unreachable engines separately.
 
 use serde::{Deserialize, Serialize};
 
 use crate::audio_mapping::MappingStorage;
 use crate::contracts::{ContingencyMode, DestinationState, EngineStatus, IngestHealth, SyncLevel};
 
-/// How long a condition is steady before its alarm ends: a signal that flickers is one alarm.
+/// Wait for steady recovery so a flickering signal raises just one alarm.
 const CLEAR_AFTER_MS: u64 = 3_000;
 
+/// Alarm code shared by the API, logs and metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlarmCode {
     /// Raised by `bme-control`, never by the engine.
     EngineUnreachable,
+    /// No recent input picture.
     InputLost,
+    /// Wrong video format, a missing audio track or an unsupported stream.
+    /// A capture card format error takes priority over picture loss.
     InputDegraded,
-    /// The audience sees the slate or a frozen picture.
+    /// The program shows a frozen picture or a slate (a backup image or black).
     NotLive,
+    /// Sound and picture are out of step, or packets arrive unevenly.
     InputSync,
+    /// One destination is connecting or reconnecting instead of streaming.
     DestinationDown,
+    /// Audio mapping or stopped-destination state is saving slowly, failed, or disabled.
     StateNotSaved,
 }
 
@@ -41,7 +50,6 @@ impl AlarmCode {
             // Opening a connection is not a failure yet.
             Self::DestinationDown => 3_000,
             Self::StateNotSaved => 1_000,
-            // The engine confirmed these before it reported them.
             Self::EngineUnreachable
             | Self::InputLost
             | Self::InputDegraded
@@ -51,13 +59,13 @@ impl AlarmCode {
     }
 }
 
+/// Ordered from least to most urgent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
-    /// The audience is not affected yet.
+    /// Check the program. This can include a deliberate switch to the slate.
     Warning,
-    /// The audience of at least one destination is affected, or a restart would put on air what the
-    /// operator stopped.
+    /// Urgent, for example lost video or a stopped output that could restart.
     Critical,
 }
 
@@ -70,15 +78,17 @@ impl Severity {
     }
 }
 
+/// One problem affecting a program or a single destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alarm {
     pub code: AlarmCode,
     pub severity: Severity,
-    /// The destination it is about; absent when it is about the whole program.
+    /// `None` for the whole program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// Explanation for the operator. Destination errors have already been filtered for secrets.
     pub reason: String,
-    /// Unix time at which the condition began.
+    /// Unix time (ms) at which the condition began.
     pub since_ms: u64,
 }
 
@@ -88,6 +98,7 @@ impl Alarm {
     }
 }
 
+/// A new alarm, a new peak severity or a recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlarmChange {
     Raised(Alarm),
@@ -109,8 +120,7 @@ pub struct AlarmBook {
 }
 
 impl AlarmBook {
-    /// `now_ms` never jumps, unlike the Unix time in the alarms: a machine clock that is set must
-    /// neither raise nor end an alarm.
+    /// Use monotonic milliseconds here so setting the system clock cannot change alarm timers.
     pub fn update(&mut self, now_ms: u64, conditions: Vec<Alarm>) -> Vec<AlarmChange> {
         for condition in conditions {
             let known = self
@@ -143,7 +153,7 @@ impl AlarmBook {
                 }
                 return is_present;
             }
-            // Announced again when it gets worse, but not each time it goes back and forth.
+            // Report a new peak once, even if severity later falls and rises again.
             if tracked.announced < Some(alarm.severity) {
                 tracked.announced = Some(alarm.severity);
                 changes.push(AlarmChange::Raised(alarm.clone()));
@@ -160,6 +170,7 @@ impl AlarmBook {
         changes
     }
 
+    /// Alarms that have been raised and have not yet stayed clear for `CLEAR_AFTER_MS` (3 s).
     pub fn active(&self) -> Vec<Alarm> {
         let raised = self.tracked.iter().filter(|t| t.announced.is_some());
         raised.map(|t| t.alarm.clone()).collect()
@@ -168,7 +179,8 @@ impl AlarmBook {
 
 const STOPS: &str = "stopped destinations";
 
-/// Everything wrong in `status`. A destination that the operator stopped is not wrong.
+/// Find problems in the latest status. Use Unix milliseconds for the reported
+/// start time. A destination stopped by the operator is expected to be idle.
 pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
     let program = |code, severity, reason: String| Alarm {
         code,
@@ -210,7 +222,7 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
             format!("the outputs show the {picture} (contingency mode {mode:?})"),
         ));
     }
-    // Measured only while the input is on air; before that, the level is an old one.
+    // Ignore the last live timing reading during a freeze or slate.
     if shown.is_none() && status.input_sync.level != SyncLevel::Steady {
         let is_alert = status.input_sync.level == SyncLevel::Alert;
         found.push(program(
@@ -233,7 +245,6 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
     let unsaved = storages.into_iter().filter_map(|(what, storage)| {
         let reason = match storage {
             MappingStorage::Saved => return None,
-            // Normally for a few milliseconds, too short to be raised.
             MappingStorage::Saving => format!("the disk is slow to save the {what}"),
             MappingStorage::Failed | MappingStorage::Disabled => {
                 format!("a restart would lose the {what}")
@@ -246,10 +257,10 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
         };
         Some(program(AlarmCode::StateNotSaved, severity, reason))
     });
-    // One alarm for both; the last one wins a tie, and the stops matter more.
+    // Report one storage problem. On a tie, stopped destinations win.
     found.extend(unsaved.max_by_key(|alarm| alarm.severity));
     found.extend(status.destinations.iter().filter_map(|destination| {
-        // A listener that waits for its first receiver has not lost anybody.
+        // A listener may simply be waiting for its first receiver.
         let severity = if destination.failures_total == 0 {
             Severity::Warning
         } else {

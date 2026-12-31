@@ -1,5 +1,9 @@
-# Example configuration for a program. NO secrets: credentials come from
-# environment variables referenced via `*_env` (see .env.example).
+# Example configuration for one 1080i59.94 broadcast program (16 discrete
+# audio channels feeding two stereo RTMP mixes and one 16-channel SRT output).
+# Each `bme-engine` process runs one program file with no secrets inside:
+# `*_env` fields hold the names of environment variables (see .env.example).
+# Field reference: docs/configuration.md. Terms: docs/glossary.md.
+# Schema version (must be 1).
 config_version: 1
 
 program:
@@ -9,10 +13,16 @@ program:
 input:
   type: srt
   mode: listener
+  # UDP port to listen on; omitting passphrase_env leaves ingest unencrypted
+  # (anyone who can reach the port can feed the program).
   port_env: PGM1_SRT_IN_PORT
+  # SRT retransmission window in ms (use >= 4x RTT; OBS/FFmpeg use microseconds).
   latency_ms: 300
+  # Interlaced broadcast name uses field rate (29.97 frames/s); tff = top field first;
+  # bt709-limited = SDR BT.709 broadcast range (16-235 luma).
   video: { format: 1080i5994, field_order: tff, color: bt709-limited }
-  # Explicit mapping from input PID/channel to discrete program channel
+  # `track` and `channel` are 0-based; `to` is 1-based (program bus channel).
+  # Undecodable audio PIDs still reserve a `track` index in ascending PID order.
   audio_map:
     - { track: 0, channel: 0, to: 1 }
     - { track: 0, channel: 1, to: 2 }
@@ -32,10 +42,15 @@ channels:
   16: "Spare"             # highest declared channel sizes the bus (16 discrete channels)
 
 contingency:
+  # Omitting `freeze` defaults to holding the latest frame (frame 1, recovery_frames 5).
+  # Set `freeze: null` to show the slate PNG (or black) on confirmed input loss.
   # slate: /app/config/slate.png   # optional PNG; black when omitted
   failover_confirm_ms: 1000
+  # Applies at startup and when recovering from slate (not from freeze).
   recovery_confirm_ms: 3000
+  # `manual` holds slate/freeze until an operator sends `force_live`.
   recovery: automatic   # automatic | manual
+  # `preserve` keeps audio live during freeze/slate; `silence` mutes it.
   audio: preserve
 
 video_profiles:
@@ -45,15 +60,21 @@ video_profiles:
     resolution: 1920x1080
     fps: 60000/1001         # frames/s; deinterlacing yields one frame per field
     interlaced: deinterlace # NVENC cannot encode fields; preserve (x264 only) needs 30000/1001
+    # `cbr` recommended on air (`vbr` is uncapped on NVENC; `cqp` is refused).
     rate_control: cbr
+    # Video bitrate only (excludes audio and container overhead).
     bitrate_kbps: 6000
     gop_frames: 120         # 2 s
+    # NVENC only: preset p1 (fastest) to p7 (highest quality); tune hq | ll | ull.
     preset: p5
     tune: hq
+    # NVENC allows up to 7 B-frames (some cards accept fewer for H.265) and 32 lookahead frames.
+    # Setting lookahead to 0 avoids extra encoding delay.
     bframes: 2
     lookahead: 0
 
 destinations:
+  # Classic RTMP carries H.264 and exactly one stereo AAC track.
   - id: rtmp-a
     protocol: rtmp
     url_env: PGM1_RTMP_A_URL
@@ -63,6 +84,7 @@ destinations:
       - name: "International + PT"
         codec: aac
         bitrate_kbps: 192
+        # No limiter/AGC: summed gains above 0 dBFS clip at the mixer.
         L: [ { channel: 1, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
         R: [ { channel: 2, gain_db: 0 }, { channel: 5, gain_db: -3 } ]
   - id: rtmp-b
@@ -82,4 +104,5 @@ destinations:
     passphrase_env: PGM1_SRT_OUT_PASSPHRASE
     video_profile: hd-6m
     audio_format: aac-8x2   # 8 stereo PIDs: PID k = channels 2k-1, 2k
+    # Exponential backoff with +/-20% jitter, reset after 20 s of healthy streaming.
     reconnect: { initial_backoff_ms: 1000, max_backoff_ms: 30000 }

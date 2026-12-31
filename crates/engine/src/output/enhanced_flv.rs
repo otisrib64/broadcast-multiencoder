@@ -1,14 +1,17 @@
-//! AV1 and H.265 in FLV (Enhanced RTMP), which GStreamer's FLV muxers do not write.
+//! Package AV1 and H.265 for Enhanced RTMP inside FLV (Flash Video) tags.
+//! FourCC is the four-character codec ID (`av01`, `hvc1`); AV1 carries encoded
+//! data in Open Bitstream Units (OBUs).
 //!
-//! `flvmux` interleaves them under AVC caps, and the headers are rewritten on their way to the
-//! server. Only H.265 keeps the composition time, which makes its header longer.
+//! `flvmux` interleaves them under an H.264 (AVC) format declaration, and the
+//! headers are rewritten on their way to the server. Only H.265 keeps the
+//! composition time, which makes its header longer.
 
 use anyhow::{bail, Context, Result};
 use bme_core::VideoCodec;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 
-use crate::hevc_flv;
+use crate::output::hevc_flv;
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
@@ -26,7 +29,7 @@ const TAG_LENGTH_LEN: usize = 4;
 type FourCc = [u8; 4];
 const AV1: FourCc = *b"av01";
 const HEVC: FourCc = *b"hvc1";
-/// The metadata property, followed by the AMF marker of a number.
+/// `videocodecid` followed by the AMF0 number type marker (`0x00`, not a C terminator).
 const CODEC_PROPERTY: &[u8] = b"videocodecid\0";
 
 struct Obu<'a> {
@@ -36,6 +39,7 @@ struct Obu<'a> {
     payload: &'a [u8],
 }
 
+/// Unsigned LEB128 integer decoder (7 data bits per byte, MSB continuation flag).
 fn leb128(data: &[u8]) -> Option<(usize, usize)> {
     let mut value = 0;
     for (index, byte) in data.iter().take(4).enumerate() {
@@ -87,7 +91,7 @@ fn sequence_header(unit: &[u8]) -> Option<Obu<'_>> {
 fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     const VERSION_1: u8 = 0x81;
     const CHROMA_420: u8 = 0b0000_1100;
-    /// Reduced still picture, timing info, and display delay move the level elsewhere.
+    // Reduced still picture, timing info, and display delay move the level elsewhere.
     const OPTIONAL_FIELDS: u32 = 0b0000_1110 << 24;
     const HIGHEST_LEVEL_WITHOUT_TIER: u32 = 7;
 
@@ -109,7 +113,8 @@ fn configuration_record(keyframe: &[u8]) -> Option<Vec<u8>> {
     Some(record)
 }
 
-/// What to declare to `flvmux`, read from a keyframe.
+/// Build the muxer format from a keyframe on the fan-out thread. An unreadable
+/// buffer or missing codec header prevents this session from starting on that picture.
 pub fn muxer_caps(keyframe: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Caps> {
     let data = keyframe.map_readable().context("map keyframe")?;
     let record = match codec {
@@ -123,6 +128,8 @@ pub fn muxer_caps(keyframe: &gst::BufferRef, codec: VideoCodec) -> Result<gst::C
         .build())
 }
 
+/// Prepare one picture for FLV by removing the AV1 delimiter or prefixing H.265
+/// units with lengths. Mapping or copying the buffer can fail.
 pub fn muxer_buffer(unit: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Buffer> {
     let data = unit.map_readable().context("map unit")?;
     if codec == VideoCodec::H265 {
@@ -148,6 +155,7 @@ fn rewrite_tag(tag: &mut Vec<u8>, codec: FourCc) {
                 .position(|window| window == CODEC_PROPERTY);
             let value = property.map(|at| at + CODEC_PROPERTY.len());
             if let Some(value) = value.and_then(|at| tag.get_mut(at..at + 8)) {
+                // AMF0's only numeric type is big-endian IEEE 754 `f64`.
                 value.copy_from_slice(&f64::from(u32::from_be_bytes(codec)).to_be_bytes());
             }
         }
@@ -163,7 +171,8 @@ fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
     if kinds & 0x0f != CODEC_ID_AVC {
         return;
     }
-    // Sequence start, coded frames, and sequence end are 0, 1, and 2 in both.
+    // Enhanced RTMP packet types match legacy AVC: 0 = sequence start, 1 = coded frames, 2 = sequence end.
+    // `0x70` preserves the lower 3 bits of the FLV frame type (keyframe = 1, inter = 2).
     let mut header = vec![IS_ENHANCED | (kinds & 0x70) | packet_type];
     header.extend_from_slice(&codec);
     if codec == HEVC && packet_type == CODED_FRAMES {
@@ -180,6 +189,7 @@ fn rewrite_video(tag: &mut Vec<u8>, codec: FourCc) {
 }
 
 fn rewritten(buffer: &gst::Buffer, codec: FourCc) -> Option<gst::Buffer> {
+    // Assumes one FLV tag per buffer, as `flvmux` emits in streamable mode.
     let mapped = buffer.map_readable().ok()?;
     if !matches!(mapped.first(), Some(&TAG_VIDEO | &TAG_SCRIPT)) {
         return Some(buffer.clone());
@@ -205,7 +215,8 @@ fn rewritten_caps(caps: &gst::CapsRef, codec: FourCc) -> Option<gst::Caps> {
     Some(caps)
 }
 
-/// Makes everything that leaves `mux` say `codec`.
+/// Install a streaming probe before playback to rewrite video and metadata tags.
+/// Reject H.264 or a muxer without an output pad.
 pub fn announce(mux: &gst::Element, codec: VideoCodec) -> Result<()> {
     let codec = match codec {
         VideoCodec::Av1 => AV1,

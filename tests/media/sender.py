@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""Send color bars and 16 tones over SRT or save them in a file.
+Each of eight stereo tracks carries two different tones. A flash and
+a beep on channel 1 let the receiver compare picture and sound timing.
+"""
 from __future__ import annotations
 
 import argparse
@@ -27,12 +31,15 @@ Format = Literal["p", "i"]
 SAMPLES_PER_BUFFER: Final[int] = 480
 BEEP_FREQUENCY_HZ: Final[float] = 3_000.0
 BEEP_DURATION_NS: Final[int] = 40_000_000
+# About one full picture at 59.94 frames per second.
 FLASH_DURATION_NS: Final[int] = 16_683_333
 AUDIO_QUEUE_DURATION_NS: Final[int] = 2_000_000_000
+# A single channel with no assigned speaker position.
 AUDIO_MONO_CAPS: Final[str] = (
     "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=1,"
     "channel-mask=(bitmask)0x0000000000000000"
 )
+# Limit the wait by time so a channel can queue while others start.
 AUDIO_QUEUE: Final[str] = (
     "queue max-size-buffers=0 max-size-bytes=0 "
     f"max-size-time={AUDIO_QUEUE_DURATION_NS}"
@@ -41,6 +48,7 @@ AUDIO_QUEUE: Final[str] = (
 
 @dataclass(frozen=True)
 class Config:
+    """Sender settings. Clock error is in parts per million and delay in samples per channel."""
     destination: str
     duration_seconds: float
     format: Format
@@ -51,12 +59,14 @@ class Config:
 
 @dataclass(frozen=True)
 class BufferCounts:
+    """Source pictures and 10 ms audio blocks needed to cover the requested duration."""
     input_frames: int
     audio_buffers: int
     actual_duration_seconds: float
 
 
 def positive_float(value: str) -> float:
+    """Parse an argparse value as a finite float strictly greater than zero."""
     try:
         number = float(value)
     except ValueError as error:
@@ -91,6 +101,7 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def normalize_destination(destination: str) -> str:
+    """Keep file paths and set up the sender to initiate network connections."""
     if any(ch.isspace() for ch in destination):
         raise ValueError("--destination must not contain whitespace")
     if destination.startswith("file:"):
@@ -121,6 +132,7 @@ def read_config() -> Config:
 
 
 def calculate_counts(config: Config) -> BufferCounts:
+    """Round up to whole pictures. Interlaced output needs two source pictures per frame."""
     frames = math.ceil(config.duration_seconds * 60_000 / 1_001)
     if config.format == "i" and frames % 2 != 0:
         frames += 1
@@ -133,6 +145,7 @@ def output_rate(video_format: Format) -> tuple[int, int]:
 
 
 def calculate_markers(config: Config, actual_duration: float) -> tuple[int, ...]:
+    """Schedule each whole-second marker on the next frame boundary, in ns."""
     numerator, denominator = output_rate(config.format)
     markers: list[int] = []
     for second in range(1, math.ceil(actual_duration)):
@@ -144,6 +157,7 @@ def calculate_markers(config: Config, actual_duration: float) -> tuple[int, ...]
 
 
 def pair_selection_matrix(pair: int) -> str:
+    """Select stereo pair 0 to 7 from the 16 channels without changing levels."""
     channels = (pair * 2, pair * 2 + 1)
     rows = []
     for selected_channel in channels:
@@ -156,6 +170,7 @@ def pair_selection_matrix(pair: int) -> str:
 
 
 def video_description(config: Config, counts: BufferCounts) -> str:
+    """Encode color bars with a running clock. A brightness change creates each flash."""
     raster = f"width={config.height * 16 // 9},height={config.height}"
     caps_p = (
         f"video/x-raw,format=I420,{raster},framerate=60000/1001,"
@@ -182,6 +197,7 @@ def video_description(config: Config, counts: BufferCounts) -> str:
             "x264enc tune=zerolatency speed-preset=ultrafast threads=2 "
             f"bitrate=8000 key-int-max={keyint}{interlaced}",
             "h264parse config-interval=-1",
+            # Keep each encoded picture in one buffer.
             "video/x-h264,stream-format=byte-stream,alignment=au",
             "queue name=video_output_queue",
             "ts_mux.sink_256",
@@ -191,6 +207,7 @@ def video_description(config: Config, counts: BufferCounts) -> str:
 
 
 def tone_source_description(index: int, counts: BufferCounts) -> str:
+    """Generate one identifying tone. Channel 1 also carries the timing beep."""
     target = "audio_channel_1." if index == 0 else f"queue name=channel_{index + 1}"
     return (
         "audiotestsrc wave=sine is-live=true "
@@ -201,6 +218,7 @@ def tone_source_description(index: int, counts: BufferCounts) -> str:
 
 
 def beep_description(counts: BufferCounts) -> str:
+    """Mix a 3 kHz tone into channel 1 only. It stays muted between markers."""
     return (
         "audiotestsrc wave=sine is-live=true "
         f"freq={BEEP_FREQUENCY_HZ} volume=0.1 samplesperbuffer={SAMPLES_PER_BUFFER} "
@@ -211,6 +229,7 @@ def beep_description(counts: BufferCounts) -> str:
 
 
 def audio_sources_description(counts: BufferCounts) -> list[str]:
+    """Return GStreamer launch fragments for all 16 tones, the channel-1 mixer, and the beep."""
     channel_1_mixer = (
         f"audiomixer name=audio_channel_1 ! {AUDIO_MONO_CAPS} "
         f"! {AUDIO_QUEUE} ! queue name=channel_1"
@@ -223,6 +242,7 @@ def audio_sources_description(counts: BufferCounts) -> list[str]:
 
 
 def audio_outputs_description() -> list[str]:
+    """Encode eight stereo pairs and adjust each for the initial AAC delay."""
     caps = (
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2,"
         "channel-mask=(bitmask)0x0000000000000003"
@@ -237,6 +257,7 @@ def audio_outputs_description() -> list[str]:
 
 
 def create_pipeline(config: Config, counts: BufferCounts) -> Gst.Pipeline:
+    """Connect sources to the sender. File output can run faster than real time."""
     caps_16 = (
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=16,"
         "channel-mask=(bitmask)0x0000000000000000"
@@ -267,8 +288,8 @@ def create_pipeline(config: Config, counts: BufferCounts) -> Gst.Pipeline:
 
 
 def link_channels_to_interleave(pipeline: Gst.Pipeline) -> None:
-    # interleave numbers channels by pad request order, not by sink_N name;
-    # parse_launch varies that order, so request pads in a fixed 1..16 order.
+    """Link `channel_1`..`channel_16` to `audio_16ch` sink pads in explicit numeric order."""
+    # The order of requests decides the channel numbers. Make it explicit.
     interleave = get_element(pipeline, "audio_16ch")
     for channel in range(1, len(CHANNEL_FREQUENCIES_HZ) + 1):
         source = get_element(pipeline, f"channel_{channel}").get_static_pad("src")
@@ -290,6 +311,7 @@ def compensate_aac_delay(
     pipeline: Gst.Pipeline,
     samples: int,
 ) -> AacCompensation:
+    """Install AAC priming compensation on all eight stereo AAC encoder branches."""
     compensations = [
         install_aac_compensation(get_element(pipeline, f"aac_compensation_{pair}"), samples)
         for pair in range(8)
@@ -303,6 +325,7 @@ def schedule_step_control(
     markers_ns: tuple[int, ...],
     duration_ns: int,
 ) -> None:
+    """Set the property to one for each marker's duration and zero between markers."""
     controller = GstController.InterpolationControlSource.new()
     controller.set_property("mode", GstController.InterpolationMode.NONE)
     points = [(0, 0.0)]
@@ -321,8 +344,7 @@ def schedule_step_control(
 
 
 def flash_duration_ns(video_format: Format) -> int:
-    # In 1080i the flash covers both fields of a frame; a single 59.94p frame
-    # would become a single field and might be missed in interlaced output.
+    """Keep an interlaced flash visible in both fields so neither misses it."""
     return FLASH_DURATION_NS * (2 if video_format == "i" else 1)
 
 
@@ -331,8 +353,7 @@ def schedule_markers(
     markers_ns: tuple[int, ...],
     video_format: Format,
 ) -> None:
-    # is-live sources use running-time and segments starting at zero, so their
-    # PTS share the same origin as the stream-time consumed by controllers.
+    """Schedule simultaneous white video flashes and 3 kHz audio beeps at `markers_ns`."""
     flash = get_element(pipeline, "flash")
     beep = get_element(pipeline, "beep_vol")
     schedule_step_control(flash, "brightness", markers_ns, flash_duration_ns(video_format))
@@ -350,7 +371,7 @@ def log_markers(markers_ns: tuple[int, ...]) -> None:
 
 
 def drifting_clock(ppm: int) -> Gst.Clock:
-    """A clock like another machine's: it starts together with ours and slowly walks away."""
+    """Start at the local time and run faster or slower by the given parts per million."""
     clock = Gst.SystemClock(name="drifting")
     now = clock.get_internal_time()
     clock.set_calibration(now, now, 1_000_000 + ppm, 1_000_000)
@@ -358,6 +379,7 @@ def drifting_clock(ppm: int) -> Gst.Clock:
 
 
 def run_pipeline(pipeline: Gst.Pipeline) -> int:
+    """Wait for the stream to finish or fail. A shutdown signal requests a clean end."""
     loop = GLib.MainLoop()
     result = {"code": 0}
 
@@ -392,6 +414,7 @@ def run_pipeline(pipeline: Gst.Pipeline) -> int:
 
 
 def main() -> int:
+    """CLI entry point; returns 0 on clean finish, 1 on pipeline error, 2 on config error."""
     Gst.init(None)
     try:
         config = read_config()
