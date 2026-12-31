@@ -47,17 +47,17 @@ Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality met
 
 ### See it for yourself
 
-The same 1080p picture from both, in AV1. These bitrates are far below what 1080p60 needs, to make the damage easy to see: at 2 Mbps the two are close, and at 1 Mbps both break into blocks.
+AV1, enlarged with no smoothing. **720p at 3 Mbps:** look at the crest and the edges of the eye. Version 0.3.1 is sharper than 0.3.0, and close to OBS.
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-whole.webp" width="100%" alt="Football fans with a flag: original, this project, and OBS, at 2 and 1 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="A face and a shirt with a crest, enlarged: original, 0.3.0, 0.3.1, and OBS, at 720p and 3 Mbps"></a>
 
-Enlarged, with no smoothing:
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Fur and an eye, enlarged: original, 0.3.0, 0.3.1, and OBS, at 720p and 3 Mbps"></a>
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-zoom-shirt.webp" width="100%" alt="A drawing on a shirt, enlarged: original, this project, and OBS, at 2 and 1 Mbps"></a>
+**1080p at 6 Mbps:** a tie.
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-zoom-face.webp" width="100%" alt="Fur and an eye, enlarged: original, this project, and OBS, at 2 and 1 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-1080-face.webp" width="100%" alt="The same face and shirt, enlarged: original, this project, and OBS, at 1080p and 6 Mbps"></a>
 
-[Full-size pictures, more areas, and the score of each scene](docs/picture-comparison.md). In the animation, OBS is ahead.
+[Full-size pictures, and the score of each scene](docs/picture-comparison.md)
 
 <sub>Pictures: "World Cup", © James Leslie Skinner, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) · Big Buck Bunny, © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)</sub>
 

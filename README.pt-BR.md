@@ -47,17 +47,17 @@ A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 40
 
 ### Veja com os seus olhos
 
-A mesma imagem em 1080p nos dois, em AV1. Essas taxas estão muito abaixo do que 1080p60 precisa, para o estrago ficar fácil de ver: a 2 Mbps os dois ficam parecidos, e a 1 Mbps os dois se quebram em blocos.
+AV1, ampliado sem suavização. **720p a 3 Mbps:** repare no escudo da camiseta e no contorno do olho. A 0.3.1 é mais nítida que a 0.3.0 e fica perto do OBS.
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-whole.pt-BR.webp" width="100%" alt="Torcida com uma bandeira: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="Rosto e camiseta com escudo, ampliados: original, 0.3.0, 0.3.1 e OBS, em 720p a 3 Mbps"></a>
 
-Detalhes ampliados sem suavização.
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Pelo e olho, ampliados: original, 0.3.0, 0.3.1 e OBS, em 720p a 3 Mbps"></a>
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-zoom-shirt.pt-BR.webp" width="100%" alt="Desenho em uma camiseta, ampliado: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
+**1080p a 6 Mbps:** empate.
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-zoom-face.pt-BR.webp" width="100%" alt="Pelo e olho, ampliados: original, este projeto e OBS, a 2 e a 1 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-1080-face.webp" width="100%" alt="O mesmo rosto e a mesma camiseta, ampliados: original, este projeto e OBS, em 1080p a 6 Mbps"></a>
 
-[Imagens em tamanho real, mais áreas e a nota de cada cena](docs/picture-comparison.md). No desenho animado, o OBS está na frente.
+[Imagens em tamanho real e a nota de cada cena](docs/picture-comparison.md) (em inglês)
 
 <sub>Imagens: "World Cup", © James Leslie Skinner, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) · Big Buck Bunny, © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)</sub>
 
