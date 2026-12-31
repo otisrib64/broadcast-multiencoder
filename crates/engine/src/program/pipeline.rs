@@ -739,8 +739,18 @@ mod tests {
         let gap = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
         let returned = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
         pipeline.set_state(gst::State::Null).unwrap();
-        assert!(gap.unwrap().buffer().unwrap().flags().contains(gst::BufferFlags::GAP));
-        assert!(returned.unwrap().buffer().unwrap().flags().contains(gst::BufferFlags::RESYNC));
+        assert!(gap
+            .unwrap()
+            .buffer()
+            .unwrap()
+            .flags()
+            .contains(gst::BufferFlags::GAP));
+        assert!(returned
+            .unwrap()
+            .buffer()
+            .unwrap()
+            .flags()
+            .contains(gst::BufferFlags::RESYNC));
     }
 
     #[test]

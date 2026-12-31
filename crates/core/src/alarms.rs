@@ -419,14 +419,18 @@ mod tests {
             }
             assert!(book.update(2_000, conditions(&status, 2_000)).is_empty());
             let cleared = book.update(4_000, conditions(&status, 4_000));
-            assert!(matches!(&cleared[..], [AlarmChange::Cleared { alarm, .. }] if alarm.code == first));
+            assert!(
+                matches!(&cleared[..], [AlarmChange::Cleared { alarm, .. }] if alarm.code == first)
+            );
             assert_eq!(book.active().len(), 1);
             assert_eq!(book.active()[0].code, second);
 
             status.audio_mapping.storage = MappingStorage::Saved;
             status.recovery.stops = MappingStorage::Saved;
             let cleared = book.update(7_000, conditions(&status, 7_000));
-            assert!(matches!(&cleared[..], [AlarmChange::Cleared { alarm, .. }] if alarm.code == second));
+            assert!(
+                matches!(&cleared[..], [AlarmChange::Cleared { alarm, .. }] if alarm.code == second)
+            );
             assert!(book.active().is_empty());
         }
     }

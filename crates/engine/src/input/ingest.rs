@@ -590,13 +590,17 @@ mod tests {
         monitor.check_scan_type(false, false);
         assert_eq!(
             monitor.health(),
-            IngestHealth::Degraded { reason: other.into() }
+            IngestHealth::Degraded {
+                reason: other.into()
+            }
         );
         monitor.set_degraded(None);
         monitor.check_scan_type(true, false);
         assert_eq!(
             monitor.health(),
-            IngestHealth::Degraded { reason: mismatch.into() }
+            IngestHealth::Degraded {
+                reason: mismatch.into()
+            }
         );
         monitor.check_scan_type(false, false);
         assert_eq!(monitor.health(), IngestHealth::Locked);
