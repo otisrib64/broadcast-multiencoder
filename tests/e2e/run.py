@@ -723,7 +723,7 @@ def crash_recovery(rig: Rig, report: Report) -> None:
     recovery = start_again("after_damage.ts")
     time.sleep(3)
     report.check("a damaged file holds everything off air", states() == ("stopped", "stopped"), states())
-    report.check("and says so", recovery["stops"] == "failed" and "state_not_saved" in alarms(), (recovery, alarms()))
+    report.check("and says so", recovery["stops"] == "failed" and "stops_not_saved" in alarms(), (recovery, alarms()))
     report.check("the damaged file stays as evidence", saved.read_text() == "{")
     rig.command("destination", id="srt", action="start")
     rig.wait_streaming("srt")
@@ -754,8 +754,8 @@ def alarms_and_events(rig: Rig, report: Report) -> None:
     rig.wait_for(lambda: ("input_lost", None) in alarms(), 5, "alarm before the first picture")
     rig.start_sender(60)
     rig.wait_live()
-    # With storage disabled, the unsaved-state alarm remains active.
-    rig.wait_for(lambda: alarms() == {("state_not_saved", None)}, 8, "alarms end")
+    # With storage disabled, both unsaved-state alarms remain active.
+    rig.wait_for(lambda: alarms() == {("state_not_saved", None), ("stops_not_saved", None)}, 8, "alarms end")
     rig.wait_for(lambda: "input_srt" in rig.status() and "srt" in rig.destination("srt"), 5, "SRT connections measured")
     link = rig.status()["input_srt"]
     report.check("input connection", link["latency_ms"] >= 200 and link["packets_dropped"] == 0, link)

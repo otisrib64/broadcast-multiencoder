@@ -27,8 +27,10 @@ pub enum AlarmCode {
     InputSync,
     /// One destination is connecting or reconnecting instead of streaming.
     DestinationDown,
-    /// Audio mapping or stopped-destination state is saving slowly, failed, or disabled.
+    /// Audio mapping state is saving slowly, failed, or disabled.
     StateNotSaved,
+    /// Stopped-destination state is saving slowly, failed, or disabled.
+    StopsNotSaved,
 }
 
 impl AlarmCode {
@@ -41,6 +43,7 @@ impl AlarmCode {
             Self::InputSync => "input_sync",
             Self::DestinationDown => "destination_down",
             Self::StateNotSaved => "state_not_saved",
+            Self::StopsNotSaved => "stops_not_saved",
         }
     }
 
@@ -49,7 +52,7 @@ impl AlarmCode {
         match self {
             // Opening a connection is not a failure yet.
             Self::DestinationDown => 3_000,
-            Self::StateNotSaved => 1_000,
+            Self::StateNotSaved | Self::StopsNotSaved => 1_000,
             Self::EngineUnreachable
             | Self::InputLost
             | Self::InputDegraded
@@ -177,8 +180,6 @@ impl AlarmBook {
     }
 }
 
-const STOPS: &str = "stopped destinations";
-
 /// Find problems in the latest status. Use Unix milliseconds for the reported
 /// start time. A destination stopped by the operator is expected to be idle.
 pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
@@ -239,10 +240,18 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
         ));
     }
     let storages = [
-        ("audio mapping", status.audio_mapping.storage),
-        (STOPS, status.recovery.stops),
+        (
+            AlarmCode::StateNotSaved,
+            "audio mapping",
+            status.audio_mapping.storage,
+        ),
+        (
+            AlarmCode::StopsNotSaved,
+            "stopped destinations",
+            status.recovery.stops,
+        ),
     ];
-    let unsaved = storages.into_iter().filter_map(|(what, storage)| {
+    let unsaved = storages.into_iter().filter_map(|(code, what, storage)| {
         let reason = match storage {
             MappingStorage::Saved => return None,
             MappingStorage::Saving => format!("the disk is slow to save the {what}"),
@@ -250,15 +259,14 @@ pub fn conditions(status: &EngineStatus, now_ms: u64) -> Vec<Alarm> {
                 format!("a restart would lose the {what}")
             }
         };
-        let severity = if what == STOPS && storage == MappingStorage::Failed {
+        let severity = if code == AlarmCode::StopsNotSaved && storage == MappingStorage::Failed {
             Severity::Critical
         } else {
             Severity::Warning
         };
-        Some(program(AlarmCode::StateNotSaved, severity, reason))
+        Some(program(code, severity, reason))
     });
-    // Report one storage problem. On a tie, stopped destinations win.
-    found.extend(unsaved.max_by_key(|alarm| alarm.severity));
+    found.extend(unsaved);
     found.extend(status.destinations.iter().filter_map(|destination| {
         // A listener may simply be waiting for its first receiver.
         let severity = if destination.failures_total == 0 {
@@ -359,6 +367,72 @@ mod tests {
             assert_eq!(changes.len(), announced, "at {now}");
         }
         assert_eq!(book.active(), [not_live(Severity::Critical, 0)]);
+    }
+
+    #[test]
+    fn follows_both_storage_failures_until_each_recovers() {
+        let mut status = EngineStatus {
+            program_id: "pgm1".into(),
+            uptime_ms: 0,
+            delays: Default::default(),
+            output_buffer: Default::default(),
+            contingency_mode: Default::default(),
+            ingest_health: IngestHealth::Locked,
+            liveness: Default::default(),
+            input_sync: Default::default(),
+            destinations: vec![],
+            audio_peak_dbfs: vec![],
+            audio_mapping: crate::audio_mapping::AudioMappingStatus {
+                storage: MappingStorage::Failed,
+                revision: String::new(),
+                destinations: vec![],
+            },
+            recovery: Default::default(),
+            input_srt: None,
+            alarms: vec![],
+        };
+        status.recovery.stops = MappingStorage::Failed;
+        let mut book = AlarmBook::default();
+        book.update(0, conditions(&status, 0));
+        let raised = book.update(1_000, conditions(&status, 1_000));
+        assert_eq!(raised.len(), 2);
+        let active = book.active();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].code, AlarmCode::StateNotSaved);
+        assert_eq!(active[0].severity, Severity::Warning);
+        assert_eq!(active[1].code, AlarmCode::StopsNotSaved);
+        assert_eq!(active[1].severity, Severity::Critical);
+
+        for (first, second) in [
+            (AlarmCode::StateNotSaved, AlarmCode::StopsNotSaved),
+            (AlarmCode::StopsNotSaved, AlarmCode::StateNotSaved),
+        ] {
+            let mut book = AlarmBook::default();
+            status.audio_mapping.storage = MappingStorage::Failed;
+            status.recovery.stops = MappingStorage::Failed;
+            book.update(0, conditions(&status, 0));
+            book.update(1_000, conditions(&status, 1_000));
+            if first == AlarmCode::StateNotSaved {
+                status.audio_mapping.storage = MappingStorage::Saved;
+            } else {
+                status.recovery.stops = MappingStorage::Saved;
+            }
+            assert!(book.update(2_000, conditions(&status, 2_000)).is_empty());
+            let cleared = book.update(4_000, conditions(&status, 4_000));
+            assert!(
+                matches!(&cleared[..], [AlarmChange::Cleared { alarm, .. }] if alarm.code == first)
+            );
+            assert_eq!(book.active().len(), 1);
+            assert_eq!(book.active()[0].code, second);
+
+            status.audio_mapping.storage = MappingStorage::Saved;
+            status.recovery.stops = MappingStorage::Saved;
+            let cleared = book.update(7_000, conditions(&status, 7_000));
+            assert!(
+                matches!(&cleared[..], [AlarmChange::Cleared { alarm, .. }] if alarm.code == second)
+            );
+            assert!(book.active().is_empty());
+        }
     }
 
     #[test]

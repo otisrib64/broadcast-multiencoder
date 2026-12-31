@@ -11,10 +11,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - The header `X-BME-Operator` records in the events who sent a command.
 - A [guide to build a dashboard](docs/dashboard.md), with [examples](examples/api/README.md) and a description of every field.
 
-Upgrade the engines before `bme-control`: an older engine refuses `if_revision`.
+Upgrade `bme-control` before the engines so it recognizes the new `stops_not_saved` alarm code. Wait until the engines are upgraded before using revision-checked mix edits: an older engine refuses `if_revision`.
 
 ### Changed
 - The code is organized by stage of the signal (`input`, `program`, `output`, `state`), and the documents by reader: operators, integrators, and developers. Nothing changes in what the program does.
+
+### Fixed
+- Reject audio blocks more than 3 s ahead before they count as track arrivals or returns.
+- Keep a copy of a rejected audio mapping beside the state file before replacing it.
+- Clear an input scan mismatch when the scan type matches again, keeping other warnings.
+- Report and clear audio mapping and stopped-destination storage alarms independently (`state_not_saved` and `stops_not_saved`).
 
 ## [0.3.0] - 2026-12-30 (pre-release)
 

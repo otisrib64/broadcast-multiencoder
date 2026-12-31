@@ -136,7 +136,7 @@ Look for `unsafe_fixed_muxrate`. The stream clock can advance beyond a picture's
 
 ### Changes may be lost on restart
 
-For `state_not_saved`, check **both** `audio_mapping.storage` and `recovery.stops`. One alarm covers both. Failed stop storage is critical. A failed mix save, disabled storage or a save pending for a second can raise a warning.
+For `state_not_saved`, check `audio_mapping.storage`. For `stops_not_saved`, check `recovery.stops`. Both alarms can be active and clear independently. Failed stop storage is critical. A failed mix save, disabled storage or a save pending for a second can raise a warning.
 
 An empty or unset `BME_STATE_DIR` disables storage. Otherwise check that the directory exists, survives container replacement and is writable by the service account. Check free space and the log for `audio_mapping_not_saved` or `stopped_destinations_not_saved`.
 
@@ -148,7 +148,7 @@ If you see `stopped_destinations_unreadable`, the [stop store](../crates/engine/
 
 ### A saved mix is missing
 
-Look for `audio_mapping_ignored`. Back up `<id>.audio-mapping.json` before editing. An unreadable file or unknown version survives startup but a live edit can replace it.
+Look for `audio_mapping_ignored`. The engine attempts to preserve the latest rejected file as `<id>.audio-mapping.json.rejected` before replacing it, including when only some entries restore. Copy that backup elsewhere if you need to retain it. If the copy fails, the log says `audio_mapping_backup_failed` and live edits remain available.
 
 If the file is readable, the [mix store](../crates/engine/src/state/mapping_store.rs) checks destinations separately. A changed configured mix wins over a saved edit. Incompatible entries can disappear on the startup write. Review the current mix before [reapplying changes](api.md#audio-mapping).
 

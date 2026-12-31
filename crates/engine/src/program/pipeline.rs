@@ -416,11 +416,11 @@ impl ProgramFeed {
         let Some(slot) = self.audio.iter().position(|(used, _)| *used == track) else {
             return false;
         };
-        let attendance = lock(&self.absent_tracks).delivered(slot, self.clock.now_ms());
         if bus_block.at_ns - self.clock.now_ns() > MAX_LEAD_NS {
             self.late_audio_blocks.fetch_add(1, Ordering::Relaxed);
-            return !attendance.is_unconfirmed;
+            return false;
         }
+        let attendance = lock(&self.absent_tracks).delivered(slot, self.clock.now_ms());
         for (_, silent) in attendance.fill.iter().filter_map(|&n| self.audio.get(n)) {
             push_silence(silent, &bus_block);
         }
@@ -684,6 +684,73 @@ mod tests {
         assert!(!pace.is_due(2_499));
         assert!(pace.is_due(2_500));
         assert!(!pace.is_due(3_500), "one answer is enough for both");
+    }
+
+    #[test]
+    fn rejects_future_audio_without_confirming_a_track_return() {
+        gst::init().unwrap();
+        let config = ProgramConfig::from_yaml_str(include_str!(
+            "../../../../config/examples/program-example.yaml"
+        ))
+        .unwrap();
+        let source = || live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
+        let feed = ProgramFeed {
+            clock: ProgramClock::start(),
+            video: source(),
+            audio: (0..3).map(|track| (track, source())).collect(),
+            latency_ns: 0,
+            late_frames: AtomicU64::new(0),
+            late_audio_blocks: AtomicU64::new(0),
+            video_input: Mutex::new(VideoInput::new(&config)),
+            sync: SyncMeter::default(),
+            absent_tracks: Mutex::new(AbsentTracks::new(3)),
+        };
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let now = feed.clock.now_ms();
+        {
+            let mut tracks = lock(&feed.absent_tracks);
+            tracks.delivered(1, now - 1_500);
+            tracks.delivered(1, now - 600);
+            assert_eq!(tracks.delivered(1, now - 400).fill, [0, 2]);
+            for _ in 0..7 {
+                assert!(tracks.delivered(0, now - 250).is_unconfirmed);
+            }
+        }
+        let block = |at_ns| ServoBlock {
+            samples: vec![1.; 960],
+            at_ns,
+            shift_ns: 0,
+            is_restart: false,
+        };
+        assert!(!feed.push_audio(0, block(feed.clock.now_ns() + MAX_LEAD_NS + 1_000_000_000)));
+        assert_eq!(feed.late_audio_blocks(), 1);
+        assert!(feed.push_audio(1, block(feed.clock.now_ns())));
+        assert_eq!(feed.audio[0].1.current_level_buffers(), 1);
+        assert_eq!(feed.audio[2].1.current_level_buffers(), 1);
+
+        assert!(feed.push_audio(0, block(feed.clock.now_ns())));
+        assert_eq!(feed.audio[2].1.current_level_buffers(), 2);
+        let pipeline = gst::Pipeline::new();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline.add(&feed.audio[0].1).unwrap();
+        pipeline.add(&sink).unwrap();
+        feed.audio[0].1.link(&sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let gap = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
+        let returned = sink.try_pull_sample(gst::ClockTime::from_seconds(2));
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(gap
+            .unwrap()
+            .buffer()
+            .unwrap()
+            .flags()
+            .contains(gst::BufferFlags::GAP));
+        assert!(returned
+            .unwrap()
+            .buffer()
+            .unwrap()
+            .flags()
+            .contains(gst::BufferFlags::RESYNC));
     }
 
     #[test]

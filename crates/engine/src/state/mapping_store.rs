@@ -39,8 +39,8 @@ pub struct MappingStore {
 
 impl MappingStore {
     /// Read synchronously at startup and return the initial mix. An unreadable file
-    /// leaves configured routes in use and skips the startup probe write (a later `save`
-    /// overwrites it). `None` disables disk storage. Failure to start the background
+    /// leaves configured routes in use and skips the startup probe write. Rejected
+    /// files are backed up before they can be replaced. `None` disables disk storage. Failure to start the background
     /// writer aborts setup.
     pub fn open(
         state_dir: Option<&Path>,
@@ -138,7 +138,7 @@ fn read(path: &Path) -> Result<Option<SavedMapping>> {
 }
 
 /// Returns the starting mapping and whether to write it back at once. An unreadable file is
-/// left alone here, but the next live change replaces it.
+/// left alone here, but the next live change replaces it. Preserve rejected data first.
 fn restore(path: &Path, configured: &AudioMapping) -> (AudioMapping, bool) {
     let mut mapping = configured.clone();
     let saved = match read(path) {
@@ -146,9 +146,11 @@ fn restore(path: &Path, configured: &AudioMapping) -> (AudioMapping, bool) {
         Ok(None) => return (mapping, true),
         Err(err) => {
             warn("audio_mapping_ignored", path, &format!("{err:#}"));
+            backup_rejected(path);
             return (mapping, false);
         }
     };
+    let mut rejected = false;
     for destination in saved {
         let id = destination.id.clone();
         match restore_destination(&mut mapping, destination) {
@@ -157,10 +159,24 @@ fn restore(path: &Path, configured: &AudioMapping) -> (AudioMapping, bool) {
                 "audio_mapping_restored",
                 json!({ "destination": id }),
             ),
-            Err(reason) => warn("audio_mapping_ignored", path, &format!("'{id}': {reason}")),
+            Err(reason) => {
+                rejected = true;
+                warn("audio_mapping_ignored", path, &format!("'{id}': {reason}"));
+            }
         }
     }
+    if rejected {
+        backup_rejected(path);
+    }
     (mapping, true)
+}
+
+fn backup_rejected(path: &Path) {
+    // Keep the most recent rejected file, with bounded disk use.
+    let backup = path.with_extension("json.rejected");
+    if let Err(err) = fs::copy(path, &backup) {
+        warn("audio_mapping_backup_failed", &backup, &err.to_string());
+    }
 }
 
 fn restore_destination(mapping: &mut AudioMapping, saved: SavedDestination) -> Result<(), String> {
@@ -269,6 +285,58 @@ mod tests {
                 content
             );
         }
+    }
+
+    #[test]
+    fn preserves_rejected_files_before_the_next_save() {
+        let dir = state_dir("rejected");
+        let path = dir.join("pgm1.audio-mapping.json");
+        let backup = path.with_extension("json.rejected");
+        for content in ["{", r#"{"version":2,"destinations":[]}"#] {
+            fs::write(&path, content).unwrap();
+            let (store, mapping) = open(&dir, configured(YAML));
+            assert_eq!(mapping, configured(YAML));
+            store.save(&swapped(&mapping)).unwrap();
+            assert_eq!(finish(&store), MappingStorage::Saved);
+            assert_eq!(fs::read_to_string(&backup).unwrap(), content);
+            assert_ne!(fs::read_to_string(&path).unwrap(), content);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn preserves_the_whole_file_when_only_some_destinations_restore() {
+        let dir = state_dir("partial");
+        let path = dir.join("pgm1.audio-mapping.json");
+        let first = configured(YAML);
+        let mut saved = snapshot(&first, &swapped(&first));
+        saved.destinations.push(SavedDestination {
+            id: "removed".into(),
+            configured: vec![],
+            tracks: vec![],
+        });
+        let content = serde_json::to_string(&saved).unwrap();
+        fs::write(&path, &content).unwrap();
+        let (store, restored) = open(&dir, first.clone());
+        assert_eq!(restored, swapped(&first));
+        assert_eq!(finish(&store), MappingStorage::Saved);
+        assert_eq!(
+            fs::read_to_string(path.with_extension("json.rejected")).unwrap(),
+            content
+        );
+        assert_ne!(fs::read_to_string(&path).unwrap(), content);
+    }
+
+    #[test]
+    fn saves_live_edits_even_when_the_backup_fails() {
+        let dir = state_dir("backup-fails");
+        let path = dir.join("pgm1.audio-mapping.json");
+        fs::create_dir_all(path.with_extension("json.rejected")).unwrap();
+        fs::write(&path, "{").unwrap();
+        let (store, mapping) = open(&dir, configured(YAML));
+        store.save(&swapped(&mapping)).unwrap();
+        assert_eq!(finish(&store), MappingStorage::Saved);
+        assert_eq!(open(&dir, configured(YAML)).1, swapped(&mapping));
     }
 
     #[test]

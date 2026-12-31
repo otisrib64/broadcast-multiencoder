@@ -1779,7 +1779,7 @@ components:
     Storage:
       type: string
       enum: [disabled, saving, saved, failed]
-      description: Whether a restart keeps this state. `state_not_saved` covers both `recovery.stops` and `audio_mapping.storage` (including `saving` > 1 s, `disabled`, and `failed`). For `recovery.stops`, `failed` raises `critical`; all other non-`saved` cases raise `warning`. On severity ties, `stopped destinations` wins over `audio mapping`.
+      description: Whether a restart keeps this state. `state_not_saved` covers `audio_mapping.storage` and `stops_not_saved` covers `recovery.stops` independently (including `saving` > 1 s, `disabled`, and `failed`). For `recovery.stops`, `failed` raises `critical`; all other non-`saved` cases raise `warning`.
     HealthResponse:
       type: object
       required: [status, programs]
@@ -3017,6 +3017,7 @@ components:
         - input_sync
         - destination_down
         - state_not_saved
+        - stops_not_saved
       description: Alarm identifier. `engine_unreachable` is raised only by control; all others by engines.
     Severity:
       type: string
@@ -3028,8 +3029,7 @@ components:
       description: |
         Active alarm keyed by `(program, code, destination)`. Engine raise delays:
         `destination_down` waits 3 s (`connecting` and `reconnecting` share the same timer),
-        `state_not_saved` waits 1 s (at most one alarm per program; `stopped destinations` wins
-        ties), all others raise immediately. Engine alarms stay open for 3 s after clearing
+        `state_not_saved` and `stops_not_saved` each wait 1 s, all others raise immediately. Engine alarms stay open for 3 s after clearing
         (`input_sync` takes 8 s total: 5 s calm plus 3 s clear hold; downward severity updates are
         silent). Control's `engine_unreachable` raises and clears immediately on poll
         failure/recovery (`"not polled yet"` emits no `alarm_raised`/`alarm_cleared` if the first
