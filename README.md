@@ -47,11 +47,11 @@ Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality met
 
 ### See it for yourself
 
-AV1, enlarged with no smoothing. **720p at 3 Mbps:** look at the crest and the edges of the eye. Version 0.3.1 is sharper than 0.3.0, and close to OBS.
+AV1, enlarged with no smoothing. **720p at 3 Mbps:** look at the crest and the edges of the eye. This project, with the scaling filter of 0.3.1, is close to OBS.
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="A face and a shirt with a crest, enlarged: original, 0.3.0, 0.3.1, and OBS, at 720p and 3 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="A face and a shirt with a crest, enlarged: original, this project, and OBS, at 720p and 3 Mbps"></a>
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Fur and an eye, enlarged: original, 0.3.0, 0.3.1, and OBS, at 720p and 3 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Fur and an eye, enlarged: original, this project, and OBS, at 720p and 3 Mbps"></a>
 
 **1080p at 6 Mbps:** a tie.
 

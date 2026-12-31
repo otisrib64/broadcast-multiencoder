@@ -47,11 +47,11 @@ A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 40
 
 ### Veja com os seus olhos
 
-AV1, ampliado sem suavização. **720p a 3 Mbps:** repare no escudo da camiseta e no contorno do olho. A 0.3.1 é mais nítida que a 0.3.0 e fica perto do OBS.
+AV1, ampliado sem suavização. **720p a 3 Mbps:** repare no escudo da camiseta e no contorno do olho. Este projeto, com o filtro da 0.3.1, fica perto do OBS.
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="Rosto e camiseta com escudo, ampliados: original, 0.3.0, 0.3.1 e OBS, em 720p a 3 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="Rosto e camiseta com escudo, ampliados: original, este projeto e OBS, em 720p a 3 Mbps"></a>
 
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Pelo e olho, ampliados: original, 0.3.0, 0.3.1 e OBS, em 720p a 3 Mbps"></a>
+<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Pelo e olho, ampliados: original, este projeto e OBS, em 720p a 3 Mbps"></a>
 
 **1080p a 6 Mbps:** empate.
 

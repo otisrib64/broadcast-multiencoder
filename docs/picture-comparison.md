@@ -4,18 +4,18 @@ The same moment from the original, from this project, and from OBS Studio 33.0.3
 
 ## 720p at 3 Mbps
 
-A 1080p input shrunk to 720p. Version 0.3.1 changed the filter that does it, so 0.3.0 and 0.3.1 stand side by side. Look at the crest, the letters, and the edges of the eyes.
+A 1080p input shrunk to 720p, with the scaling filter of 0.3.1. Look at the crest, the letters, and the edges of the eyes.
 
-<img src="images/comparison/fans-720-face.webp" width="100%" alt="A face, a shirt with a crest, and letters, enlarged: original, 0.3.0, 0.3.1, and OBS, in AV1 at 3 Mbps">
+<img src="images/comparison/fans-720-face.webp" width="100%" alt="A face, a shirt with a crest, and letters, enlarged: original, this project, and OBS, in AV1 at 3 Mbps">
 
-<img src="images/comparison/bunny-720-face.webp" width="100%" alt="Fur and an eye, enlarged: original, 0.3.0, 0.3.1, and OBS, in AV1 at 3 Mbps">
+<img src="images/comparison/bunny-720-face.webp" width="100%" alt="Fur and an eye, enlarged: original, this project, and OBS, in AV1 at 3 Mbps">
 
-<img src="images/comparison/bunny-720-fox.webp" width="100%" alt="A cartoon face against grass, enlarged: original, 0.3.0, 0.3.1, and OBS, in AV1 at 3 Mbps">
+<img src="images/comparison/bunny-720-fox.webp" width="100%" alt="A cartoon face against grass, enlarged: original, this project, and OBS, in AV1 at 3 Mbps">
 
-| VMAF of the 2 s scene, mean of three recordings | 0.3.0 | 0.3.1 | OBS |
-|---|---|---|---|
-| Football fans | 75.0 | 77.9 | 79.3 |
-| Animation | 76.4 | 79.3 | 82.0 |
+| VMAF of the 2 s scene, mean of three recordings | This project | OBS |
+|---|---|---|
+| Football fans | 77.9 | 79.3 |
+| Animation | 79.3 | 82.0 |
 
 OBS stays ahead in both scenes. Over the eight scenes of the test the distance is 0.7 points.
 
