@@ -235,10 +235,13 @@ pub(super) fn build_video_encoder(
         units = units.field("profile", name);
     }
     let sink = unit_sink(&units.build());
+    let scaler = make("videoscale")?;
+    // The default, bilinear, blurs a 1080p picture on its way to 720p.
+    scaler.set_property_from_str("method", "catrom");
     let chain = [
         queue,
         make("videoconvert")?,
-        make("videoscale")?,
+        scaler,
         make("videorate")?,
         capsfilter(&raw)?,
         encoder,
