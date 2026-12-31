@@ -1,19 +1,17 @@
 # Development
 
-This guide covers local setup, builds, test gates, and the files to edit for common changes. For how the engine works internally, see [Architecture](architecture.md#inside-the-engine). For broadcast and project terms, see the [glossary](glossary.md).
+Start in the repository root. The engine handles picture and sound. Control runs separately and talks to the engine over HTTP. See the [engine map](architecture.md#inside-the-engine) and [glossary](glossary.md).
 
 ## Set up
 
-CI pins Rust `1.100.1` in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) (and [`docker/Dockerfile.engine`](../docker/Dockerfile.engine) builds with the same version). The workspace requires GStreamer 1.24 or later ([`Cargo.toml`](../Cargo.toml)).
-
-Install the Rust toolchain and components used by CI:
+[CI](../.github/workflows/ci.yml) uses Rust 1.100.1. On a fresh machine with rustup, install the compiler and checks for this directory.
 
 ```bash
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
-rustup default 1.100.1
+rustup override set 1.100.1
 ```
 
-Install the GStreamer headers and runtime decoders required by workspace tests (Ubuntu package names from CI):
+The [workspace](../Cargo.toml) needs GStreamer 1.24 or later. For the Rust checks on Ubuntu, CI installs these packages.
 
 ```bash
 sudo apt-get update
@@ -22,54 +20,59 @@ sudo apt-get install -y --no-install-recommends \
   gstreamer1.0-libav gstreamer1.0-plugins-bad
 ```
 
-For the Python media analyzer tests, install Python 3 with `numpy` and `pytest`:
+For the Python unit tests, use Python 3 with NumPy and pytest. If those packages are already installed, run the tests with that interpreter. Otherwise create a virtual environment.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install numpy pytest
+.venv/bin/python -m pip install numpy pytest
 ```
 
-For the end-to-end tests and container builds, install Docker with the Compose plugin. Optionally install `shellcheck` (for shell script checks) and `cargo-deny` (for license, advisory, and source checks).
+The live media tests also need GStreamer with Python bindings and the selected codecs, FFmpeg, ffprobe and MediaMTX. The [QA image](../docker/Dockerfile.qa) supplies them. Use Docker with Compose for the container tests.
 
 ## Build
 
-Build all four workspace crates (`bme-core`, `bme-engine`, `bme-service`, `bme-control`):
-
 ```bash
 cargo build --workspace
+export PATH="${CARGO_TARGET_DIR:-target}/debug:$PATH"
+bme-engine validate config/examples/program-example.yaml
+bme-engine plan config/examples/program-example.yaml
+bme-control --help
 ```
 
-The release profile enables `panic = "abort"` and `lto = "thin"` so a panicking media thread ends the process for restart instead of leaving a broken program on air ([`Cargo.toml`](../Cargo.toml)).
+Both engine commands parse and check the file. **Plan** prints the proposed streams. **Validate** also checks whether the engine supports the requested settings. Only **run** tries to open the input and encoders. A valid GPU profile can still fail on a machine without a GPU.
 
-Run the engine CLI (replace `bme-engine` with `cargo run -p bme-engine --` or `./target/debug/bme-engine` if not installed on `PATH`):
+### Try both services without publishing
+
+This example uses the CPU profile and a local copy of the demo file with the standby picture path adjusted for the host. Start in a test environment with free ports and no existing service variables. The SRT input listens on UDP port 19001. Use an isolated test network.
 
 ```bash
-bme-engine validate <config.yaml>
-bme-engine plan <config.yaml>
-bme-engine run <config.yaml> [--api-bind 127.0.0.1:9100] [--off-air]
+export DEMO_SRT_IN_PORT=19001 DEMO_RTMP_URL=rtmp://127.0.0.1:1935/live
+export DEMO_KEY_PT=portuguese DEMO_KEY_EN=english
+mkdir -p out
+sed "s|/app/config/examples/slate.png|$PWD/config/examples/slate.png|" config/examples/demo.yaml > out/local-demo.yaml
+bme-engine run out/local-demo.yaml --api-bind 127.0.0.1:9100 --off-air
 ```
 
-- `--off-air` starts with every destination stopped until an API command starts it.
-- `BME_API_TOKEN` (at least 16 printable ASCII non-space characters) is required to bind beyond loopback.
-- `BME_STATE_DIR` stores live audio mapping changes, stopped destinations, and the previous run record across restarts.
-
-Run the control API CLI (or `cargo run -p bme-control --`):
+In a second terminal in the same directory, use the same build path. Each `--engine` ID must match a loaded program. Repeat the option pairs to monitor more programs.
 
 ```bash
-bme-control [--bind 127.0.0.1:8080] --config <program.yaml>... --engine <program-id>=http://host:port...
+export PATH="${CARGO_TARGET_DIR:-target}/debug:$PATH"
+bme-control --bind 127.0.0.1:8080 --config out/local-demo.yaml --engine demo=http://127.0.0.1:9100
 ```
 
-- `--config` and `--engine` may be repeated. Every `--engine` ID must match a loaded config.
-- `BME_API_TOKEN` is required to bind beyond loopback and is forwarded to each engine.
-
-Matched local example (two terminals, loopback only, no token required):
+From a third terminal, read the cached state after the first poll.
 
 ```bash
-bme-engine run config/examples/program-example.yaml --api-bind 127.0.0.1:9100
-bme-control --bind 127.0.0.1:8080 --config config/examples/program-example.yaml --engine pgm1=http://127.0.0.1:9100
+curl --max-time 4 -fsS http://127.0.0.1:8080/api/v1/programs/demo
 ```
 
-Build the production and QA container images:
+Expect an online engine with stopped destinations. Without a sender, missing input and a standby picture are expected. Stop both services with Ctrl+C. To see a moving picture, run the [demo](#demo-smoke-test).
+
+For a network API, both services require `BME_API_TOKEN` with at least 16 visible ASCII characters and no spaces. Control sends it to the engines. Set `BME_STATE_DIR` on the engine to keep live mixes, stopped outputs and a run record across restarts.
+
+### Container images
+
+Build production first. QA copies its engine binary and adds test tools. Keep QA for internal testing as directed in the [image definition](../docker/Dockerfile.qa).
 
 ```bash
 docker build -f docker/Dockerfile.engine -t broadcast-multiencoder:engine .
@@ -78,9 +81,7 @@ docker build -f docker/Dockerfile.qa \
   -t broadcast-multiencoder:qa .
 ```
 
-The production image ([`Dockerfile.engine`](../docker/Dockerfile.engine)) rebuilds an LGPL-only FFmpeg from source and installs [`docker/zero-gpl-gate.sh`](../docker/zero-gpl-gate.sh) as `/usr/local/bin/bme-zero-gpl-gate`. It runs the gate during build so no GPL or nonfree codec library enters the image. Never redistribute the QA image: it includes GPL test tools (`x264enc`, `ffmpeg`) and MediaMTX.
-
-Verify the Zero-GPL gate and CLI binaries inside the production image:
+The [production build](../docker/Dockerfile.engine) builds FFmpeg from source and runs the [media library check](../docker/zero-gpl-gate.sh). To repeat it and check the installed binaries, run the following.
 
 ```bash
 docker run --rm broadcast-multiencoder:engine bme-zero-gpl-gate
@@ -88,7 +89,7 @@ docker run --rm broadcast-multiencoder:engine bme-engine validate config/example
 docker run --rm broadcast-multiencoder:engine bme-control --help
 ```
 
-To confirm the GPU hard gate refuses startup on a host without a GPU:
+On a container without GPU access this command **should fail** at preflight, even for help.
 
 ```bash
 docker run --rm -e BME_REQUIRE_GPU=1 broadcast-multiencoder:engine bme-engine --help
@@ -96,7 +97,7 @@ docker run --rm -e BME_REQUIRE_GPU=1 broadcast-multiencoder:engine bme-engine --
 
 ## Test
 
-CI runs these gates on every push and pull request ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)).
+CI runs for pull requests, pushes to `main` and calls from other workflows.
 
 ### Rust workspace and config examples
 
@@ -105,20 +106,22 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 for config in config/examples/*.yaml; do
-  cargo run --locked -p bme-engine -- validate "$config"
+  cargo run --locked -p bme-engine -- validate "$config" || break
 done
-cargo deny check licenses advisories sources
 ```
 
-[`deny.toml`](../deny.toml) restricts third-party crates to permissive licenses (plus `MPL-2.0`, a weak copyleft license) and allows `GPL-2.0-or-later` only for this repository's four crates.
+With cargo-deny installed, run `cargo deny check licenses advisories sources`. The [policy](../deny.toml) lists the allowed licenses and exceptions for the four workspace crates.
 
 ### Python tooling, shell scripts, and Compose files
 
+Use `.venv/bin/python` in place of `python3` if you installed the packages in the virtual environment. Run Bash once per file so each script gets a syntax check. The Compose checks read settings without starting containers.
+
 ```bash
-.venv/bin/pytest -q tests
-bash -n docker/*.sh bench/*.sh tests/e2e/*.sh
+python3 -m pytest -q tests
+for script in docker/*.sh bench/*.sh tests/e2e/*.sh; do
+  bash -n "$script" || break
+done
 shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh
-# `config --quiet` checks Compose syntax and variable interpolation only; it does not start containers.
 PGM1_SRT_IN_PASSPHRASE=ci-only-input-1 \
 PGM2_SRT_IN_PASSPHRASE=ci-only-input-2 \
 PGM3_SRT_IN_PASSPHRASE=ci-only-input-3 \
@@ -129,32 +132,34 @@ docker compose -f docker/compose.demo.yml config --quiet
 
 ### Demo smoke test
 
-With the production image tagged `broadcast-multiencoder:engine`:
+With local port 8888 available, use the production image tagged `broadcast-multiencoder:engine`. The [script](../tests/e2e/demo.sh) starts and stops the [demo stack](../docker/compose.demo.yml), so use a separate project name if a demo already exists.
 
 ```bash
-tests/e2e/demo.sh
+COMPOSE_PROJECT_NAME=bme_tidy_docs tests/e2e/demo.sh
 ```
 
-The script brings up [`docker/compose.demo.yml`](../docker/compose.demo.yml), checks `live` → `slate` → `live` when the simulated camera stops and restarts, decodes 3 seconds from both RTMP streams, and verifies no destination reconnected.
+The script stops the camera, watches the engine switch to a standby picture, restarts the camera and waits for live video. It tries to decode three seconds of each RTMP stream and checks the reconnect count.
 
 ### End-to-end tests
 
-[`tests/e2e/run.py`](../tests/e2e/run.py) spawns real SRT and RTMP peers, runs `bme-engine`, injects failures, and verifies the recorded outputs:
+[The runner](../tests/e2e/run.py) starts senders and receivers, runs the engine and checks recorded output. On a prepared Linux host with the debug build on your path, try three scenarios.
 
 ```bash
-# QA image with x264 (progressive, B-frames, and 1080i)
+BME_E2E_HEIGHT=720 python3 tests/e2e/run.py --encoder x264 --jobs 2 baseline_progressive audio_mapping alarms_and_events
+```
+
+For the x264 checks in CI, use the QA image. The last two cases interrupt the input and kill a test engine.
+
+```bash
 docker run --rm --network host --user 0 \
   -e BME_E2E_OUT=/tmp/e2e/qa -e BME_E2E_HEIGHT=720 \
   broadcast-multiencoder:qa \
   python3 tests/e2e/run.py --encoder x264 baseline_progressive baseline_interlaced input_loss crash_recovery
+```
 
-# Production image with OpenH264.
-# `--user 0` and `-v /var/run/docker.sock` let the QA container invoke `docker run` to spawn the
-# production engine container; `run.py` populates IN_PORT, IN_URL, IN_PASS, SRT_URL, SRT_PASS,
-# RTMP_URL, RTMP_KEY, BME_API_TOKEN, and BME_STATE_DIR.
-# `--network host` shares loopback ports; `-v /tmp/e2e:/tmp/e2e` keeps paths identical across host and child container.
-# CI passes `--skip-thread-stall` to skip `ptrace` thread-stall tests (attaching/pausing an encoder
-# thread to simulate a hang; restricted on default CI runners) and `crash_recovery`.
+The production test runs the engine in a separate container. It mounts the Docker socket and runs as root. Use only a trusted QA image on an isolated Linux test host. Both containers need to see the same files at the same paths.
+
+```bash
 mkdir -p /tmp/e2e
 docker run --rm --network host --user 0 \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -166,65 +171,37 @@ docker run --rm --network host --user 0 \
   python3 tests/e2e/run.py --encoder openh264 --skip-thread-stall
 ```
 
-Useful `run.py` options and environment variables:
+| Option or variable | Effect |
+|---|---|
+| `--encoder` | Defaults to x264. OpenH264 runs without B-frames. NVENC adds H.265 and AV1 cases and needs access to a compatible GPU. |
+| `--jobs` | Number of simultaneous scenarios. Start with one if CPU time is tight. |
+| `--skip-thread-stall` | Removes `hanging_encoder`, `stuck_encoder` and `crash_recovery`. The first two pause threads. The third kills and restarts the engine. |
+| `BME_ENGINE` | Engine command, default `bme-engine`. The runner splits it into arguments. |
+| `BME_E2E_HEIGHT` | Progressive feed height, default 1080. CI uses 720. Interlaced inputs stay at 1080. |
+| `BME_E2E_OUT` | Directory for feeds, logs and recordings. Defaults to `out/e2e`. Use a dedicated directory because a repeat run clears files. |
+| `BME_TEST_FIXED_RATE=1` | Request a fixed SRT transport rate and check the average rate. |
 
-| Option or variable | Default | Purpose |
-|---|---|---|
-| `--encoder` | `x264` | `x264`, `openh264`, or `nvenc`. Selects registered scenarios, B-frames, and interlaced support. Pass `--gpus all` when running `nvenc` in Docker |
-| `--jobs` | `1` | Parallel scenario count; each needs about 3 CPU cores |
-| `--skip-thread-stall` | off | Skips `hanging_encoder` (150 ms pause on `encode0:src`), `stuck_encoder` (20 s pause verifying watchdog exit within 10 s), and `crash_recovery` (`SIGKILL` restart, corrupt stop file, `stay_off_air` — uses `SIGKILL`, not `ptrace`) |
-| `BME_ENGINE` | `bme-engine` | Engine binary or wrapper command line (split with `shlex.split`) |
-| `BME_E2E_HEIGHT` | `1080` | Progressive feed height (CI uses `720`). Interlaced scenarios always use `1080i` |
-| `BME_E2E_OUT` | `out/e2e` | Directory for cached feeds, logs, and recordings |
-| `BME_TEST_FIXED_RATE` | unset | Set to `1` to add `transport_bitrate_kbps` to SRT output and check average muxrate |
-
-Hardware qualification (NVENC, combinations, far-end, density, endurance, HDR VUI, and picture quality) is documented in [`bench/README.md`](../bench/README.md).
+See the [bench guide](../bench/README.md) for hardware and endurance tests.
 
 ## Add an E2E scenario
 
-End-to-end scenarios live under [`tests/e2e/`](../tests/e2e/). Edit these files in order:
-
-1. **Test signal (only if needed):** add a generator or analyzer in [`tests/media/`](../tests/media/), or add a feed rewrite helper in [`tests/e2e/transport.py`](../tests/e2e/transport.py) and a caching wrapper in [`tests/e2e/rig.py`](../tests/e2e/rig.py). Cached feeds stay under `BME_E2E_OUT`.
-2. **Checks (only if needed):** add shared assertions in [`tests/e2e/checks.py`](../tests/e2e/checks.py). Every check calls `report.check(label, ok, detail)` instead of raising, so all checks in a scenario run and report together.
-3. **Scenario function:** add `def my_scenario(rig: Rig, report: Report) -> None` in [`tests/e2e/run.py`](../tests/e2e/run.py). Use `rig` helpers (`on_air`, `start_sender`, `wait_live`, `command`, `request`, `signal`, `events`) and finish with `finish(report, rig)` to verify a clean `SIGTERM` exit and zero secret leaks in `engine.log`.
-4. **Register the scenario:** add an entry to `available` in `scenarios(encoder)` in [`tests/e2e/run.py`](../tests/e2e/run.py) as `(fn, rig_kwargs)`.
-   - `rig_kwargs` passes keyword options to `Rig.__init__` in [`tests/e2e/rig.py`](../tests/e2e/rig.py) (`interlaced`, `deinterlace`, `bframes`, `recovery_ms`, `record_rtmp`, `network`, `has_rollover` for 33-bit PCR wrap, `is_contribution` for 4:2:2 10-bit interlaced input, `calls_sender`, `is_output_listener`, `keeps_state`, `srt_codec`, `rtmp_codec`, `channels`).
-   - Gate encoder-specific scenarios with `if encoder == "nvenc":`, `if encoder == "x264":`, or `if bframes:`. OpenH264 sets `bframes = 0`.
-   - Each scenario gets an isolated block of 10 consecutive TCP/UDP ports starting at `BASE_PORT` (`21000`).
-5. **Run it:** `python3 tests/e2e/run.py --encoder <enc> my_scenario`. Run inside the QA image unless `gst-launch-1.0`, `mediamtx`, `ffmpeg`/`ffprobe`, `numpy`, and `x264` (if needed) are installed on the host.
-6. **CI (if it should run automatically):** the production OpenH264 step runs every scenario registered for `openh264` except those removed by `--skip-thread-stall`. The QA `x264` step in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) names its scenarios explicitly; add your scenario name there if it requires `x264` (B-frames or interlaced preserve).
+1. In [run.py](../tests/e2e/run.py), add a function taking `rig: Rig` and `report: Report`. Follow a similar scenario. The [rig](../tests/e2e/rig.py) owns its processes, files and ports.
+2. Use [checks.py](../tests/e2e/checks.py) for shared checks. Record results with `report.check(label, ok, detail)`. For normal shutdown, `finish(report, rig)` checks the exit code and looks for the test credentials in the engine log.
+3. For a new signal, see [media generators](../tests/media/). For changes to recorded packets, see [transport.py](../tests/e2e/transport.py).
+4. Register the name and `(function, options)` in `scenarios(encoder)`. Options go to the rig constructor. Limit the case to encoders that support it.
+5. Pass the name to `python3 tests/e2e/run.py --encoder x264`. The QA job names its scenarios explicitly. The production job runs the OpenH264 list with `--skip-thread-stall`.
 
 ## Add a configuration setting
 
-Configuration is parsed with `#[serde(deny_unknown_fields)]`, so typos fail at startup. Edit these files in order:
-
-1. **Schema, default, and validation:** add the field (with `#[serde(default)]` or `#[serde(default = "...")]` if optional) to the right struct in [`crates/core/src/config.rs`](../crates/core/src/config.rs), and validate its bounds in `validate*`. Optional defaulted fields keep `config_version: 1` (`SUPPORTED_CONFIG_VERSION`); bump the version only for a breaking schema change that rejects existing v1 files.
-2. **Re-export (if adding a new public type):** re-export it from [`crates/core/src/lib.rs`](../crates/core/src/lib.rs).
-3. **Secrets and URIs (if sensitive):** follow the `*_env` pattern so secret values never appear in YAML. Update [`crates/core/src/redaction.rs`](../crates/core/src/redaction.rs) if introducing a new secret URI pattern, and add verbatim redaction in [`crates/engine/src/settings.rs`](../crates/engine/src/settings.rs) (`Redactor` / `embedded_secrets`).
-4. **Engine support check and env resolution:** update `ensure_supported` or `ensure_encoder_settings` in [`crates/engine/src/settings.rs`](../crates/engine/src/settings.rs) to fail closed if any encoder, protocol, or host cannot honor the setting. Resolve any new `*_env` variable there.
-5. **Consume the setting:** read it from the appropriate module under [`crates/engine/src/`](../crates/engine/src/) (`input/`, `program/`, `output/`, or `state/`). See the [engine map](architecture.md#inside-the-engine).
-6. **API exposure (if readable in status or changeable live):**
-   - Update `EngineStatus` or `EngineCommand` in [`crates/core/src/contracts.rs`](../crates/core/src/contracts.rs).
-   - Handle the command in [`crates/engine/src/engine.rs`](../crates/engine/src/engine.rs). In [`crates/engine/src/api.rs`](../crates/engine/src/api.rs), `wait_for_stops` waits for disk only on stop-state commands (`Start`, `Stop`, `Destination`). Audio commands intentionally skip this wait so emergency mutes never block on storage.
-   - Add or update the route in [`crates/control/src/api.rs`](../crates/control/src/api.rs) (and `target_destinations` in [`crates/control/src/store.rs`](../crates/control/src/store.rs) if it targets a destination).
-   - Update [`crates/control/openapi.yaml`](../crates/control/openapi.yaml) and [`docs/api.md`](api.md). `serves_every_operation_of_the_openapi_document` in [`crates/control/tests/api_integration.rs`](../crates/control/tests/api_integration.rs) verifies every OpenAPI route is wired (skipping `/api/v1/events/stream`).
-7. **Examples and docs:** update affected files in [`config/examples/`](../config/examples/) (CI runs `bme-engine validate` on every file there) and document the field in [`docs/configuration.md`](configuration.md). Add unit tests in `crates/core` and `crates/engine`.
+1. Define the field and any default in [config.rs](../crates/core/src/config.rs). Put bounds and cross-field checks in [config/validation.rs](../crates/core/src/config/validation.rs). Add cases for missing, valid and invalid values. Some config tests replace exact text in the examples, including adjacent lines.
+2. Resolve `*_env` names and check engine support in [settings.rs](../crates/engine/src/settings.rs). Keep secret values out of program files and test [redaction](../crates/core/src/redaction.rs).
+3. Follow the signal to the code that uses the field. For example, see [SRT reception](../crates/engine/src/input/ingest/srt.rs), [DeckLink capture](../crates/engine/src/input/ingest/decklink.rs) and [encoder branches](../crates/engine/src/program/pipeline/branches.rs).
+4. For live changes, update [commands and status](../crates/core/src/contracts.rs), the [engine](../crates/engine/src/engine.rs) and [control routes](../crates/control/src/api.rs). Check [destination lookup](../crates/control/src/store.rs) for destination-specific commands.
+5. Update the [examples](../config/examples/), [configuration guide](configuration.md), [API guide](api.md) and [OpenAPI description](../crates/control/openapi.yaml) where relevant. Test the request and response shapes separately from route coverage.
 
 ## Add an alarm
 
-`bme-engine` evaluates alarm conditions every `250 ms` (`ALARM_INTERVAL_MS` in [`crates/engine/src/engine.rs`](../crates/engine/src/engine.rs)) using a monotonic clock so wall-clock jumps never trigger or clear alarms. `bme-control` separately emits `engine_unreachable` when an engine stops answering.
-
-Edit these files in order:
-
-1. **Alarm definition and rules:** in [`crates/core/src/alarms.rs`](../crates/core/src/alarms.rs):
-   - Add a variant to `AlarmCode`.
-   - Add its snake_case string in `AlarmCode::as_str`.
-   - Set its hold time in `AlarmCode::raise_after_ms` (`0` when the engine already confirmed the condition before reporting it).
-   - Emit the condition from `conditions(status, now_ms)` with the right `Severity` (`Warning` or `Critical`), optional `destination`, redacted `reason`, and `since_ms: now_ms`. For a **control-sourced** alarm (not reported by the engine), skip `conditions(...)` and go to Step 3.
-   - Add unit tests in `crates/core/src/alarms.rs` covering raise, escalation, and clear behavior (conditions clear after `CLEAR_AFTER_MS = 3_000 ms`).
-2. **Status field (if needed):** if `conditions` needs new telemetry from the engine, add the field to `EngineStatus` (with `#[serde(default)]` for compatibility with older engines) in [`crates/core/src/contracts.rs`](../crates/core/src/contracts.rs) and populate it in `Engine::status` in [`crates/engine/src/engine.rs`](../crates/engine/src/engine.rs).
-3. **Control-sourced alarm (only if not engine-sourced):** synthesize it in `ProgramSummary::alarms` in [`crates/control/src/lib.rs`](../crates/control/src/lib.rs) and emit `alarm_raised` / `alarm_cleared` transitions in [`crates/control/src/store.rs`](../crates/control/src/store.rs), matching `EngineUnreachable`.
-4. **Prometheus metrics:** no change is required in [`crates/control/src/metrics.rs`](../crates/control/src/metrics.rs). `active_alarms` renders every item from `ProgramSummary::alarms()` automatically under `bme_alarm_active` using `alarm.code.as_str()`, `alarm.severity.as_str()`, and `alarm.destination`.
-5. **OpenAPI contract:** add the new snake_case code to `components.schemas.Alarm.properties.code.enum` in [`crates/control/openapi.yaml`](../crates/control/openapi.yaml).
-6. **Tests:** extend [`crates/control/tests/api_integration.rs`](../crates/control/tests/api_integration.rs) if control API serialization, event forwarding, or Prometheus labels need coverage.
-7. **Docs:** document the new code, severity, and meaning in [Alarms](api.md#alarms) and add operator recovery steps in [Troubleshooting](troubleshooting.md).
+1. Add the code, spelling and raise delay in [alarms.rs](../crates/core/src/alarms.rs). Engine conditions use Unix time for the reported start. The alarm book uses elapsed time for delays, so changing the system clock cannot end an alarm early.
+2. For an engine problem, add the condition and any required [status fields](../crates/core/src/contracts.rs). For a control problem, follow `EngineUnreachable` in the [program summary](../crates/control/src/lib.rs) and [event handling](../crates/control/src/store.rs).
+3. Test the first report, escalation and clearing. The engine waits three seconds before clearing a raised alarm. [Metrics](../crates/control/src/metrics.rs) read the active alarms from each program.
+4. Check [API integration](../crates/control/tests/api_integration.rs), update the [OpenAPI codes](../crates/control/openapi.yaml) and document the [alarm](api.md#alarms) and [recovery steps](troubleshooting.md).
