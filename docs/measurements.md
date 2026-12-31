@@ -238,7 +238,29 @@ The two metrics disagree, so call it a tie. Multipass, adaptive quantization, an
 
 ## Picture quality, next to OBS
 
-27 December 2026. OBS Studio 33.0.3 and the development image of [#23](https://github.com/otisrib64/broadcast-multiencoder/pull/23) encoded the same video on the same RTX 4070 Ti: CBR, preset `p5`, tune `hq`, two B-frames, a keyframe every 2 s. Mean [VMAF](https://github.com/Netflix/vmaf) (`vmaf_v0.6.1`), this project / OBS:
+### A sharper 720p in 0.3.1
+
+31 December 2026. The image 0.3.0, the same image with only the scaling filter changed from bilinear to Catmull-Rom, and OBS Studio 33.0.3, on the same card with the same settings. Each number is the mean of three recordings. Mean VMAF, 0.3.0 → new filter / OBS:
+
+| Format and bitrate | H.264 | H.265 | AV1 |
+|---|---|---|---|
+| 1080p59.94, 3 Mbps | 67.2 / 67.4 | 72.3 / 72.9 | 73.5 / 74.0 |
+| 1080p59.94, 6 Mbps | 80.2 / 80.1 | 81.2 / 81.4 | 82.2 / 82.3 |
+| 1080p59.94, 8 Mbps | 83.2 / 83.2 | 83.6 / 83.8 | 84.6 / 84.7 |
+| 720p59.94, 1.5 Mbps | 53.6 → 55.6 / 55.7 | 56.4 → 58.5 / 59.1 | 57.8 → 59.8 / 61.0 |
+| 720p59.94, 3 Mbps | 68.1 → 70.5 / 71.1 | 69.1 → 71.4 / 72.1 | 70.1 → 72.7 / 73.4 |
+| 720p59.94, 4.5 Mbps | 73.8 → 76.0 / 76.7 | 73.8 → 76.0 / 76.7 | 74.9 → 77.3 / 78.2 |
+| 720p59.94, 6 Mbps | 76.4 → 78.8 / 79.5 | 76.1 → 78.4 / 79.2 | 77.2 → 79.7 / 80.6 |
+
+- **At 720p the new filter wins in all 12 cases**, by 1.9 to 2.5 points, and by as much in VMAF NEG, which does not reward artificial sharpening. OBS stays 0.1 to 1.2 points ahead.
+- **At 1080p nothing is scaled**, so the filter was not measured there, and the rows show 0.3.0 / OBS. The two are at most 0.6 points apart.
+- **Four 720p encodes of one program** took 0.65 CPU cores instead of 0.46.
+
+The recordings are new, so the scores differ a little from the tables below.
+
+### 27 December
+
+OBS Studio 33.0.3 and the development image of [#23](https://github.com/otisrib64/broadcast-multiencoder/pull/23) encoded the same video on the same RTX 4070 Ti: CBR, preset `p5`, tune `hq`, two B-frames, a keyframe every 2 s. Mean [VMAF](https://github.com/Netflix/vmaf) (`vmaf_v0.6.1`), this project / OBS:
 
 | Format and bitrate | H.264 | H.265 | AV1 |
 |---|---|---|---|
@@ -251,7 +273,7 @@ The two metrics disagree, so call it a tie. Multipass, adaptive quantization, an
 | 720p59.94, 4.5 Mbps | 74.5 / 77.4 | - | - |
 
 - **1080p is a tie.** Presets `p1` to `p7`, zero to four B-frames, lookahead, and low latency stay within 1 point too, except H.264 with three or four B-frames, where this project is 1.2 points ahead.
-- **At 720p OBS is about 3 points ahead.** The likely cause is the filter that shrinks the picture: bilinear here, bicubic in OBS.
+- **At 720p OBS was about 3 points ahead.** The likely cause was the filter that shrinks the picture: bilinear here, bicubic in OBS. [Changed in 0.3.1](#a-sharper-720p-in-031).
 - With adaptive quantization and multipass on, OBS scored 0.7 to 4.8 points lower in H.264, and moved less than 1 point in H.265 and AV1.
 
 ### Low bitrates

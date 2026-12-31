@@ -41,9 +41,9 @@ The published image itself ran this test, on 31 December 2026. Senders and recei
 
 ## Picture quality, next to OBS
 
-<img src="docs/images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8. 1080p59.94 at 2 Mbps: H.264 56.2 and 56.7, H.265 65.1 and 65.8, AV1 66.2 and 66.9. 720p59.94 at 1 Mbps: H.264 42.5 and 43.6, H.265 48.0 and 52.1, AV1 49.1 and 52.3.">
+<img src="docs/images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 80.2 and 80.1, H.265 81.2 and 81.4, AV1 82.2 and 82.3. 720p59.94 at 3 Mbps: H.264 70.5 and 71.1, H.265 71.4 and 72.1, AV1 72.7 and 73.4. 1080p59.94 at 3 Mbps: H.264 67.2 and 67.4, H.265 72.3 and 72.9, AV1 73.5 and 74.0. 720p59.94 at 1.5 Mbps: H.264 55.6 and 55.7, H.265 58.5 and 59.1, AV1 59.8 and 61.0.">
 
-Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality metric from Netflix, against [OBS Studio](https://obsproject.com) 33.0.3 on one RTX 4070 Ti. [Method and more results](docs/measurements.md#picture-quality-next-to-obs)
+Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality metric from Netflix, against [OBS Studio](https://obsproject.com) 33.0.3 on one RTX 4070 Ti. The 720p scores use the scaling filter of 0.3.1. [Method and more results](docs/measurements.md#picture-quality-next-to-obs)
 
 ### See it for yourself
 
@@ -164,7 +164,7 @@ Before the night of 0.3.0, on 24 and 25 December, four programs ran for 27 h on 
 | Recovered failures | 162 of 162, and 73 of 73 in 0.3.0. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
 | Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
 | Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
-| Picture quality against OBS Studio | [A tie at 1080p, about 3 VMAF points behind at 720p](docs/measurements.md#picture-quality-next-to-obs) |
+| Picture quality against OBS Studio | [A tie at 1080p, about 1 VMAF point behind or less at 720p](docs/measurements.md#picture-quality-next-to-obs) |
 
 CI repeats the failure tests on every change, against the production image itself. [All measurements](docs/measurements.md)
 
