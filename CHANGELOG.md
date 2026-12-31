@@ -15,6 +15,7 @@ Upgrade `bme-control` before the engines so it recognizes the new `stops_not_sav
 
 ### Changed
 - The code is organized by stage of the signal (`input`, `program`, `output`, `state`), and the documents by reader: operators, integrators, and developers. Nothing changes in what the program does.
+- A profile smaller than the input keeps more detail: the picture is scaled with Catmull-Rom instead of bilinear, for a little more CPU.
 
 ### Fixed
 - Reject audio blocks more than 3 s ahead before they count as track arrivals or returns.
