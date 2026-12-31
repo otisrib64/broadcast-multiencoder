@@ -12,16 +12,32 @@ O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/)
 
 | Objetivo | Resultados até agora |
 |---|---|
-| **Estabilidade** | Em 27 h de teste, provocamos 162 falhas e o sistema se recuperou das 162. Quando uma entrada ou um destino falha, o programa continua |
+| **Estabilidade** | Dois testes longos, de 27 h e de 6 h: 235 falhas provocadas, 235 recuperadas. Quando uma entrada ou um destino falha, o programa continua |
 | **Capilaridade** | Um programa alimenta vários destinos SRT e RTMP, cada um com a própria conexão e a própria mixagem de áudio |
 | **Escalabilidade** | Precisa de mais um programa? Inicie outro container. Com [o preset ou codec certo](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti), 8 programas em 1080p59.94 rodaram juntos em uma RTX 4070 Ti |
 | **Áudio** | Até 64 canais discretos por programa, 8 nos testes longos. A meta é testar 16 canais por vários dias com sinal SDI real |
-| **Controle** | Destinos, ganhos, delays e mapa de áudio mudam no ar, por uma [API HTTP e WebSocket](docs/api.md). Métricas para o Prometheus |
+| **Controle** | Destinos, ganhos, delays e mapa de áudio mudam no ar, por uma [API HTTP e WebSocket](docs/api.md). Alarmes, eventos ao vivo e métricas para o Prometheus |
 
 > [!WARNING]
 > **Pré-lançamento.** Ainda não foi ao ar. Use ao lado do seu encoder atual, não no lugar dele. [O que falta](docs/roadmap.md).
 
 [Teste em casa](#teste-em-casa) · [Rode o seu programa](#rode-o-seu-programa) · [Documentação em inglês](docs/README.md) · [Desenvolvimento](#desenvolvimento)
+
+## O que há de novo na 0.3.0
+
+<img src="docs/images/night.pt-BR.svg" width="100%" alt="A noite da versão 0.3.0: cinco programas por 6 h 07 min em uma RTX 4070 Ti. 73 falhas provocadas no primeiro programa, 73 recuperadas. 3401 gravações de um minuto, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas. 61% do encoder da placa em uso.">
+
+O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Quem enviava e quem recebia o sinal eram programas, na mesma máquina. [Tudo o que foi testado](docs/measurements.md#the-released-030-image-on-the-card) (em inglês)
+
+- **O que o operador para continua fora do ar**, mesmo depois de uma queda do programa ou da energia, até alguém iniciar de novo.
+- **Alarmes e eventos na API** dizem o que está errado agora e o que aconteceu enquanto ninguém olhava.
+- **Quando a entrada falha**, a última imagem fica no ar e o som que ainda chega continua. A cartela é opcional.
+- **Som e imagem continuam juntos** depois que o envio trava, com até 10 ms de diferença nos nossos testes.
+- **H.265 e AV1 por Enhanced RTMP**, e qualquer canal em qualquer posição de qualquer destino, no ar.
+
+[Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
+
+**A caminho da 0.3.1**, ainda em revisão: código e documentos [reorganizados](https://github.com/otisrib64/broadcast-multiencoder/pull/31), um [guia para montar o seu próprio dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32) e uma API que [não deixa duas pessoas apagarem os ajustes de som uma da outra](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Qualidade de imagem, ao lado do OBS
 
@@ -135,7 +151,7 @@ Destinos com o mesmo perfil compartilham o vídeo codificado. O áudio pode ser 
 
 ## Testado na base da pancada
 
-Quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
+Antes da noite da 0.3.0, em 24 e 25 de dezembro, quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
@@ -145,7 +161,7 @@ Quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tin
 | Medida | Resultado |
 |---|---|
 | Quadros perdidos por atraso ou fila cheia | 0. Para seguir uma entrada com o relógio 100 ppm errado, um quadro é pulado ou repetido a cada 167 s, mais ou menos |
-| Falhas recuperadas | 162 de 162. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
+| Falhas recuperadas | 162 de 162, e 73 de 73 na 0.3.0. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
 | Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
 | Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
 | Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 3 pontos de VMAF atrás em 720p](docs/measurements.md#picture-quality-next-to-obs) |
