@@ -23,6 +23,14 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 
 [Quick start](#quick-start) · [Run your own program](#run-your-own-program) · [Documentation](docs/README.md) · [Development](#development)
 
+## New in 0.3.1
+
+- **A sharper picture at 720p**: 2 VMAF points more, now about 1 point behind OBS or less.
+- **An API ready for your own dashboard**, with a [guide](docs/dashboard.md) and [working examples](examples/api/README.md). It can stop two people from erasing each other's sound edits.
+- **Four fixes** in the sound, the saved audio mapping, and the alarms.
+
+[Full list of changes](CHANGELOG.md) · [Download 0.3.1](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.1) · Upgrade `bme-control` first, then the engines.
+
 ## New in 0.3.0
 
 <img src="docs/images/night.svg" width="100%" alt="The night of version 0.3.0: five programs for 6 h 07 min on one RTX 4070 Ti. 73 failures caused in the first program, 73 recovered. 3401 one-minute recordings, all good. No input frame lost in the other four programs. 61% of the card's encoder in use.">
@@ -35,13 +43,10 @@ The published image itself ran this test, on 31 December 2026. Senders and recei
 - **Sound and picture stay together** after a sender hangs, within 10 ms in our tests.
 - **H.265 and AV1 over Enhanced RTMP**, and any channel to any position of any destination, on air.
 
-[Full list of changes](CHANGELOG.md) · [Download 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
-
-**On the way to 0.3.1**, in the code but not in a release yet: the code and the documents [reorganized](https://github.com/otisrib64/broadcast-multiencoder/pull/31), a [guide to build your own dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32), and an API that [does not let two people erase each other's sound edits](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Picture quality, next to OBS
 
-<img src="docs/images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8. 1080p59.94 at 2 Mbps: H.264 56.2 and 56.7, H.265 65.1 and 65.8, AV1 66.2 and 66.9. 720p59.94 at 1 Mbps: H.264 42.5 and 43.6, H.265 48.0 and 52.1, AV1 49.1 and 52.3.">
+<img src="docs/images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 80.2 and 80.1, H.265 81.2 and 81.4, AV1 82.2 and 82.3. 720p59.94 at 3 Mbps: H.264 70.5 and 71.1, H.265 71.4 and 72.1, AV1 72.7 and 73.4. 1080p59.94 at 3 Mbps: H.264 67.2 and 67.4, H.265 72.3 and 72.9, AV1 73.5 and 74.0. 720p59.94 at 1.5 Mbps: H.264 55.6 and 55.7, H.265 58.5 and 59.1, AV1 59.8 and 61.0.">
 
 Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality metric from Netflix, against [OBS Studio](https://obsproject.com) 33.0.3 on one RTX 4070 Ti. [Method and more results](docs/measurements.md#picture-quality-next-to-obs)
 
@@ -164,7 +169,7 @@ Before the night of 0.3.0, on 24 and 25 December, four programs ran for 27 h on 
 | Recovered failures | 162 of 162, and 73 of 73 in 0.3.0. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
 | Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
 | Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
-| Picture quality against OBS Studio | [A tie at 1080p, about 3 VMAF points behind at 720p](docs/measurements.md#picture-quality-next-to-obs) |
+| Picture quality against OBS Studio | [A tie at 1080p, about 1 VMAF point behind or less at 720p](docs/measurements.md#picture-quality-next-to-obs) |
 
 CI repeats the failure tests on every change, against the production image itself. [All measurements](docs/measurements.md)
 
@@ -181,7 +186,7 @@ CI repeats the failure tests on every change, against the production image itsel
 
 ## Run your own program
 
-1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, or [build it](#development).
+1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.1`, or [build it](#development).
 2. The [Compose example](docker/compose.example.yml) runs four programs on one GPU. Copy [the sample program](config/examples/program-4x-8ch-cbr.yaml) to `docker/programs/pgm1/config.yaml` through `docker/programs/pgm4/config.yaml`. In each copy, match `pgm1` and the `PGM1_` variable prefix to the program number. [Configuration reference](docs/configuration.md)
 3. Copy [`.env.example`](.env.example) to `.env` and fill in the addresses and keys there. Use a distinct SRT input passphrase for each program.
 

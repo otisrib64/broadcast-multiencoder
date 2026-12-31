@@ -42,10 +42,10 @@ COPY = {
 
 # VMAF of (this project, OBS), from docs/measurements.md.
 QUALITY = [
-    ("1080p59.94", "6 Mbps", [("H.264", "#e0d21a", 81.0, 80.9), ("H.265", "#16c8d2", 81.9, 82.2), ("AV1", "#1fc83c", 82.9, 83.0)]),
-    ("720p59.94", "3 Mbps", [("H.264", "#e0d21a", 68.7, 71.7), ("H.265", "#16c8d2", 69.7, 72.9), ("AV1", "#1fc83c", 70.8, 73.8)]),
-    ("1080p59.94", "2 Mbps", [("H.264", "#e0d21a", 56.2, 56.7), ("H.265", "#16c8d2", 65.1, 65.8), ("AV1", "#1fc83c", 66.2, 66.9)]),
-    ("720p59.94", "1 Mbps", [("H.264", "#e0d21a", 42.5, 43.6), ("H.265", "#16c8d2", 48.0, 52.1), ("AV1", "#1fc83c", 49.1, 52.3)]),
+    ("1080p59.94", "6 Mbps", [("H.264", "#e0d21a", 80.2, 80.1), ("H.265", "#16c8d2", 81.2, 81.4), ("AV1", "#1fc83c", 82.2, 82.3)]),
+    ("720p59.94", "3 Mbps", [("H.264", "#e0d21a", 70.5, 71.1), ("H.265", "#16c8d2", 71.4, 72.1), ("AV1", "#1fc83c", 72.7, 73.4)]),
+    ("1080p59.94", "3 Mbps", [("H.264", "#e0d21a", 67.2, 67.4), ("H.265", "#16c8d2", 72.3, 72.9), ("AV1", "#1fc83c", 73.5, 74.0)]),
+    ("720p59.94", "1.5 Mbps", [("H.264", "#e0d21a", 55.6, 55.7), ("H.265", "#16c8d2", 58.5, 59.1), ("AV1", "#1fc83c", 59.8, 61.0)]),
 ]
 # VMAF chart layout dimensions (SVG user units / pixels; score scale 0..100).
 QUALITY_HEIGHT, QUALITY_PITCH = 930, 390
@@ -53,17 +53,17 @@ BAR_LEFT, BAR_WIDTH, BAR_HEIGHT = 92, 392, 32
 # Title strings repeat the VMAF numbers in QUALITY and must be updated alongside it.
 QUALITY_COPY = {
     "": {
-        "title": "Picture quality in VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 81.0 and 80.9, H.265 81.9 and 82.2, AV1 82.9 and 83.0. 720p59.94 at 3 Mbps: H.264 68.7 and 71.7, H.265 69.7 and 72.9, AV1 70.8 and 73.8. 1080p59.94 at 2 Mbps: H.264 56.2 and 56.7, H.265 65.1 and 65.8, AV1 66.2 and 66.9. 720p59.94 at 1 Mbps: H.264 42.5 and 43.6, H.265 48.0 and 52.1, AV1 49.1 and 52.3.",
+        "title": "Picture quality in VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 80.2 and 80.1, H.265 81.2 and 81.4, AV1 82.2 and 82.3. 720p59.94 at 3 Mbps: H.264 70.5 and 71.1, H.265 71.4 and 72.1, AV1 72.7 and 73.4. 1080p59.94 at 3 Mbps: H.264 67.2 and 67.4, H.265 72.3 and 72.9, AV1 73.5 and 74.0. 720p59.94 at 1.5 Mbps: H.264 55.6 and 55.7, H.265 58.5 and 59.1, AV1 59.8 and 61.0.",
         "heading": "Picture quality, next to OBS",
         "scale": "VMAF score, from 0 to 100. Higher is better. Same graphics card, video, and settings.",
-        "verdicts": ("A tie: less than 1 point apart", "OBS leads by about 3 points. Next to improve", "Still a tie, at a third of the bitrate", "OBS leads by 1 to 4 points"),
+        "verdicts": ("A tie: 0.2 points apart or less", "OBS leads by 0.7 points or less", "Still close to a tie, at half the bitrate", "OBS leads by 1.2 points or less"),
         "decimal": ".",
     },
     ".pt-BR": {
-        "title": "Qualidade de imagem em VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8. 1080p59,94 a 2 Mbps: H.264 56,2 e 56,7, H.265 65,1 e 65,8, AV1 66,2 e 66,9. 720p59,94 a 1 Mbps: H.264 42,5 e 43,6, H.265 48,0 e 52,1, AV1 49,1 e 52,3.",
+        "title": "Qualidade de imagem em VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 80,2 e 80,1, H.265 81,2 e 81,4, AV1 82,2 e 82,3. 720p59,94 a 3 Mbps: H.264 70,5 e 71,1, H.265 71,4 e 72,1, AV1 72,7 e 73,4. 1080p59,94 a 3 Mbps: H.264 67,2 e 67,4, H.265 72,3 e 72,9, AV1 73,5 e 74,0. 720p59,94 a 1,5 Mbps: H.264 55,6 e 55,7, H.265 58,5 e 59,1, AV1 59,8 e 61,0.",
         "heading": "Qualidade de imagem, ao lado do OBS",
         "scale": "Nota VMAF, de 0 a 100. Maior é melhor. Mesma placa de vídeo, mesmo vídeo, mesmos ajustes.",
-        "verdicts": ("Empate: menos de 1 ponto de diferença", "OBS uns 3 pontos à frente. É o próximo a melhorar", "Continua empatado, com um terço da taxa", "OBS de 1 a 4 pontos à frente"),
+        "verdicts": ("Empate: no máximo 0,2 ponto de diferença", "OBS no máximo 0,7 ponto à frente", "Ainda quase empatado, com metade da taxa", "OBS no máximo 1,2 ponto à frente"),
         "decimal": ",",
     },
 }
@@ -169,7 +169,7 @@ def quality(copy: dict) -> str:
     body = ""
     for place, ((raster, bitrate, codecs), verdict) in enumerate(zip(QUALITY, copy["verdicts"])):
         left, top = (54, 680)[place % 2], place // 2 * QUALITY_PITCH
-        body += text(CONDENSED, left, top + 188, 34, WHITE, f"{raster.replace('.', copy['decimal'])}, {bitrate}")
+        body += text(CONDENSED, left, top + 188, 34, WHITE, f"{raster}, {bitrate}".replace(".", copy["decimal"]))
         for row, (codec, color, ours, obs) in enumerate(codecs):
             y = top + 212 + row * 88
             body += (text(CONDENSED, left, y + 45, 34, WHITE, codec)

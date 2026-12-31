@@ -23,6 +23,14 @@ O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/)
 
 [Teste em casa](#teste-em-casa) · [Rode o seu programa](#rode-o-seu-programa) · [Documentação em inglês](docs/README.md) · [Desenvolvimento](#desenvolvimento)
 
+## O que há de novo na 0.3.1
+
+- **Imagem mais nítida em 720p**: 2 pontos de VMAF a mais, agora a cerca de 1 ponto do OBS ou menos.
+- **Uma API pronta para o seu próprio dashboard**, com um [guia](docs/dashboard.md) e [exemplos que funcionam](examples/api/README.md) (em inglês). Ela pode impedir que duas pessoas apaguem os ajustes de som uma da outra.
+- **Quatro correções** no som, no mapa de áudio salvo e nos alarmes.
+
+[Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.1](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.1) · Atualize o `bme-control` primeiro, depois os engines.
+
 ## O que há de novo na 0.3.0
 
 <img src="docs/images/night.pt-BR.svg" width="100%" alt="A noite da versão 0.3.0: cinco programas por 6 h 07 min em uma RTX 4070 Ti. 73 falhas provocadas no primeiro programa, 73 recuperadas. 3401 gravações de um minuto, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas. 61% do encoder da placa em uso.">
@@ -35,13 +43,10 @@ O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Qu
 - **Som e imagem continuam juntos** depois que o envio trava, com até 10 ms de diferença nos nossos testes.
 - **H.265 e AV1 por Enhanced RTMP**, e qualquer canal em qualquer posição de qualquer destino, no ar.
 
-[Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
-
-**A caminho da 0.3.1**, já no código, mas ainda sem versão lançada: código e documentos [reorganizados](https://github.com/otisrib64/broadcast-multiencoder/pull/31), um [guia para montar o seu próprio dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32) e uma API que [não deixa duas pessoas apagarem os ajustes de som uma da outra](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Qualidade de imagem, ao lado do OBS
 
-<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8. 1080p59,94 a 2 Mbps: H.264 56,2 e 56,7, H.265 65,1 e 65,8, AV1 66,2 e 66,9. 720p59,94 a 1 Mbps: H.264 42,5 e 43,6, H.265 48,0 e 52,1, AV1 49,1 e 52,3.">
+<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 80,2 e 80,1, H.265 81,2 e 81,4, AV1 82,2 e 82,3. 720p59,94 a 3 Mbps: H.264 70,5 e 71,1, H.265 71,4 e 72,1, AV1 72,7 e 73,4. 1080p59,94 a 3 Mbps: H.264 67,2 e 67,4, H.265 72,3 e 72,9, AV1 73,5 e 74,0. 720p59,94 a 1,5 Mbps: H.264 55,6 e 55,7, H.265 58,5 e 59,1, AV1 59,8 e 61,0.">
 
 A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs)
 
@@ -164,7 +169,7 @@ Antes da noite da 0.3.0, em 24 e 25 de dezembro, quatro programas rodaram por 27
 | Falhas recuperadas | 162 de 162, e 73 de 73 na 0.3.0. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
 | Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
 | Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
-| Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 3 pontos de VMAF atrás em 720p](docs/measurements.md#picture-quality-next-to-obs) |
+| Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 1 ponto de VMAF atrás ou menos em 720p](docs/measurements.md#picture-quality-next-to-obs) |
 
 O CI repete os testes de falha a cada mudança, na própria imagem de produção. [Todas as medições](docs/measurements.md)
 
@@ -181,7 +186,7 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 
 ## Rode o seu programa
 
-1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, ou [compile a sua](#desenvolvimento).
+1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.1`, ou [compile a sua](#desenvolvimento).
 2. O [exemplo do Compose](docker/compose.example.yml) roda quatro programas em uma GPU. Copie o [arquivo de exemplo](config/examples/program-4x-8ch-cbr.yaml) para `docker/programs/pgm1/config.yaml` até `docker/programs/pgm4/config.yaml`. Em cada cópia, ajuste o número em `pgm1` e no prefixo `PGM1_` das variáveis. [Guia de configuração](docs/configuration.md)
 3. Copie [`.env.example`](.env.example) para `.env` e preencha os endereços e as chaves nesse arquivo. Use uma senha diferente para a entrada SRT de cada programa.
 
