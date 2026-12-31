@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "bme-control"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "bme-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "regex",
  "serde",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "bme-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "bme-service"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "http-body-util",

@@ -8,7 +8,7 @@ For broadcast and project terms, see the [glossary](glossary.md).
 
 The production target is four or eight independent SDI programs. Each has 16 local channels and one video encode per used profile. The eight-program target distributes to 16, 24, 32 or more destinations. Include asymmetric loads such as 20 on one program and two on another. Establish configurable recommendations from measurement. [Resource model and failure boundaries](architecture.md#capacity-model)
 
-**Open for 0.3.0:** [the last tests on the card](measurements.md#before-030).
+**Tested on the card:** [0.3.0](measurements.md#the-released-030-image-on-the-card) and [0.3.1](measurements.md#031-on-the-card).
 
 ## Engineering priorities
 
@@ -87,7 +87,7 @@ H.264 and HEVC are P0. Enhanced RTMP with HEVC and both AV1 paths are P1. Qualif
 - A destination that reconnects starts with up to 0.4 s without audio.
 - If a sender adds an audio track with a *lower* PID in the middle of a session, the other tracks are renumbered on air. Announce all tracks from the start.
 - If a sender sends wrong timestamps for a moment while its clock stays right, sound can be missing for about 6 s. It recovers by itself.
-- The 1080p to 720p conversion is softer than the one in OBS, by about 3 VMAF points. At 1080p the two are level.
+- The 1080p to 720p conversion is softer than the one in OBS, by about 1 VMAF point or less since 0.3.1. At 1080p the two are level.
 - `rate_control: vbr` has no ceiling yet and can spend more than `bitrate_kbps`: 7.6 Mbps for 6 in one test. Use `cbr` on air.
 - OpenH264 comes from Ubuntu, so Cisco's patent license does not cover it. Check the H.264 patent terms before you distribute an image.
 

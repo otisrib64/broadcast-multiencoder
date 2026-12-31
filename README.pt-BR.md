@@ -23,6 +23,14 @@ O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/)
 
 [Teste em casa](#teste-em-casa) · [Rode o seu programa](#rode-o-seu-programa) · [Documentação em inglês](docs/README.md) · [Desenvolvimento](#desenvolvimento)
 
+## O que há de novo na 0.3.1
+
+- **Imagem mais nítida em 720p**: 2 pontos de VMAF a mais, agora a cerca de 1 ponto do OBS ou menos.
+- **Uma API pronta para o seu próprio dashboard**, com um [guia](docs/dashboard.md) e [exemplos que funcionam](examples/api/README.md) (em inglês). Ela pode impedir que duas pessoas apaguem os ajustes de som uma da outra.
+- **Quatro correções** no som, no mapa de áudio salvo e nos alarmes.
+
+[Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.1](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.1) · Atualize o `bme-control` primeiro, depois os engines.
+
 ## O que há de novo na 0.3.0
 
 <img src="docs/images/night.pt-BR.svg" width="100%" alt="A noite da versão 0.3.0: cinco programas por 6 h 07 min em uma RTX 4070 Ti. 73 falhas provocadas no primeiro programa, 73 recuperadas. 3401 gravações de um minuto, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas. 61% do encoder da placa em uso.">
@@ -35,9 +43,6 @@ O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Qu
 - **Som e imagem continuam juntos** depois que o envio trava, com até 10 ms de diferença nos nossos testes.
 - **H.265 e AV1 por Enhanced RTMP**, e qualquer canal em qualquer posição de qualquer destino, no ar.
 
-[Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
-
-**A caminho da 0.3.1**, já no código, mas ainda sem versão lançada: código e documentos [reorganizados](https://github.com/otisrib64/broadcast-multiencoder/pull/31), um [guia para montar o seu próprio dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32) e uma API que [não deixa duas pessoas apagarem os ajustes de som uma da outra](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Qualidade de imagem, ao lado do OBS
 
@@ -181,7 +186,7 @@ O CI repete os testes de falha a cada mudança, na própria imagem de produção
 
 ## Rode o seu programa
 
-1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, ou [compile a sua](#desenvolvimento).
+1. Baixe a imagem: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.1`, ou [compile a sua](#desenvolvimento).
 2. O [exemplo do Compose](docker/compose.example.yml) roda quatro programas em uma GPU. Copie o [arquivo de exemplo](config/examples/program-4x-8ch-cbr.yaml) para `docker/programs/pgm1/config.yaml` até `docker/programs/pgm4/config.yaml`. Em cada cópia, ajuste o número em `pgm1` e no prefixo `PGM1_` das variáveis. [Guia de configuração](docs/configuration.md)
 3. Copie [`.env.example`](.env.example) para `.env` e preencha os endereços e as chaves nesse arquivo. Use uma senha diferente para a entrada SRT de cada programa.
 

@@ -4,6 +4,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-31 (pre-release)
+
+A sharper picture at 720p, an API ready for a dashboard, four fixes, and the code and the documents reorganized.
+
+**Upgrade `bme-control` first, then the engines.** An older `bme-control` does not know the alarm `stops_not_saved`, and can show a healthy engine as unreachable while that alarm is on. An older engine refuses `if_revision`, so send it only after the engines are upgraded. Program files and commands stay the same.
+
 ### Added
 - **Two people can edit the sound without erasing each other's work.** The audio mapping has a `revision`; send it back as `if_revision` and an edit based on an old copy is refused with `409`.
 - `channels` in the state of each program: the names of the sound channels, also while the engine is away.
@@ -11,17 +17,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - The header `X-BME-Operator` records in the events who sent a command.
 - A [guide to build a dashboard](docs/dashboard.md), with [examples](examples/api/README.md) and a description of every field.
 
-Upgrade `bme-control` before the engines so it recognizes the new `stops_not_saved` alarm code. Wait until the engines are upgraded before using revision-checked mix edits: an older engine refuses `if_revision`.
-
 ### Changed
 - The code is organized by stage of the signal (`input`, `program`, `output`, `state`), and the documents by reader: operators, integrators, and developers. Nothing changes in what the program does.
-- A profile smaller than the input keeps more detail: the picture is scaled with Catmull-Rom instead of bilinear, for a little more CPU.
+- **A profile smaller than the input keeps more detail.** The picture is scaled with Catmull-Rom instead of bilinear: 1.9 to 2.5 VMAF points more at 720p, for about 0.05 CPU core per 720p encode ([measurements](docs/measurements.md#a-sharper-720p-in-031)).
 
 ### Fixed
-- Reject audio blocks more than 3 s ahead before they count as track arrivals or returns.
-- Keep a copy of a rejected audio mapping beside the state file before replacing it.
-- Clear an input scan mismatch when the scan type matches again, keeping other warnings.
-- Report and clear audio mapping and stopped-destination storage alarms independently (`state_not_saved` and `stops_not_saved`).
+- **A block of sound dated more than 3 s ahead could open a gap in the sound.** It was refused, but still counted as a sign that its track was present.
+- **A saved audio mapping that could not be read was lost at the next edit.** The engine now keeps one copy, `<id>.audio-mapping.json.rejected`.
+- The warning about an interlaced or progressive input stayed on after the input was right again.
+- Two failed saves showed one alarm. Stopped destinations now have their own, `stops_not_saved`, next to `state_not_saved` for the audio mapping.
 
 ## [0.3.0] - 2026-12-30 (pre-release)
 

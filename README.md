@@ -23,6 +23,14 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 
 [Quick start](#quick-start) · [Run your own program](#run-your-own-program) · [Documentation](docs/README.md) · [Development](#development)
 
+## New in 0.3.1
+
+- **A sharper picture at 720p**: 2 VMAF points more, now about 1 point behind OBS or less.
+- **An API ready for your own dashboard**, with a [guide](docs/dashboard.md) and [working examples](examples/api/README.md). It can stop two people from erasing each other's sound edits.
+- **Four fixes** in the sound, the saved audio mapping, and the alarms.
+
+[Full list of changes](CHANGELOG.md) · [Download 0.3.1](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.1) · Upgrade `bme-control` first, then the engines.
+
 ## New in 0.3.0
 
 <img src="docs/images/night.svg" width="100%" alt="The night of version 0.3.0: five programs for 6 h 07 min on one RTX 4070 Ti. 73 failures caused in the first program, 73 recovered. 3401 one-minute recordings, all good. No input frame lost in the other four programs. 61% of the card's encoder in use.">
@@ -35,9 +43,6 @@ The published image itself ran this test, on 31 December 2026. Senders and recei
 - **Sound and picture stay together** after a sender hangs, within 10 ms in our tests.
 - **H.265 and AV1 over Enhanced RTMP**, and any channel to any position of any destination, on air.
 
-[Full list of changes](CHANGELOG.md) · [Download 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
-
-**On the way to 0.3.1**, in the code but not in a release yet: the code and the documents [reorganized](https://github.com/otisrib64/broadcast-multiencoder/pull/31), a [guide to build your own dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32), and an API that [does not let two people erase each other's sound edits](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Picture quality, next to OBS
 
@@ -181,7 +186,7 @@ CI repeats the failure tests on every change, against the production image itsel
 
 ## Run your own program
 
-1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`, or [build it](#development).
+1. Get the image: `docker pull ghcr.io/otisrib64/broadcast-multiencoder:0.3.1`, or [build it](#development).
 2. The [Compose example](docker/compose.example.yml) runs four programs on one GPU. Copy [the sample program](config/examples/program-4x-8ch-cbr.yaml) to `docker/programs/pgm1/config.yaml` through `docker/programs/pgm4/config.yaml`. In each copy, match `pgm1` and the `PGM1_` variable prefix to the program number. [Configuration reference](docs/configuration.md)
 3. Copy [`.env.example`](.env.example) to `.env` and fill in the addresses and keys there. Use a distinct SRT input passphrase for each program.
 
