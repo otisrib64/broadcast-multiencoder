@@ -148,7 +148,7 @@ If you see `stopped_destinations_unreadable`, the [stop store](../crates/engine/
 
 ### A saved mix is missing
 
-Look for `audio_mapping_ignored`. Back up `<id>.audio-mapping.json` before editing. An unreadable file or unknown version survives startup but a live edit can replace it.
+Look for `audio_mapping_ignored`. The engine attempts to preserve the latest rejected file as `<id>.audio-mapping.json.rejected` before replacing it, including when only some entries restore. Copy that backup elsewhere if you need to retain it. If the copy fails, the log says `audio_mapping_backup_failed` and live edits remain available.
 
 If the file is readable, the [mix store](../crates/engine/src/state/mapping_store.rs) checks destinations separately. A changed configured mix wins over a saved edit. Incompatible entries can disappear on the startup write. Review the current mix before [reapplying changes](api.md#audio-mapping).
 
