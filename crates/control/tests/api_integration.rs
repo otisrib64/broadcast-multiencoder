@@ -15,7 +15,7 @@ use bme_core::{
     EngineCommand, EngineStatus, IngestHealth, MappingStorage, ProgramConfig, Severity,
 };
 use bme_service::events::EventQuery;
-use bme_service::{protect, ApiToken};
+use bme_service::{error_body, protect, ApiToken, MAPPING_CHANGED};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -57,12 +57,10 @@ fn engine_status(program_id: &str) -> EngineStatus {
         audio_peak_dbfs: vec![-20.0; 16],
         liveness: Default::default(),
         destinations,
-        audio_mapping: AudioMappingStatus {
-            storage: MappingStorage::Saved,
-            destinations: AudioMapping::from_config(&example_config())
-                .destinations()
-                .to_vec(),
-        },
+        audio_mapping: AudioMappingStatus::new(
+            MappingStorage::Saved,
+            &AudioMapping::from_config(&example_config()),
+        ),
         recovery: Default::default(),
         input_srt: None,
         alarms: vec![],
@@ -97,7 +95,19 @@ async fn fake_command(
         }
         EngineCommand::SetContingency { mode } => status.contingency_mode = *mode,
         EngineCommand::SetAudioMapping { update } => {
-            status.audio_mapping.destinations = update.destinations.clone();
+            let mut mapping = AudioMapping::from_config(&example_config());
+            for destination in &status.audio_mapping.destinations {
+                mapping.replace(destination).unwrap();
+            }
+            match mapping.updated(update) {
+                Ok(next) => {
+                    status.audio_mapping = AudioMappingStatus::new(MappingStorage::Saved, &next);
+                }
+                Err(err) => {
+                    let body = error_body(MAPPING_CHANGED, &err.to_string());
+                    return (StatusCode::CONFLICT, body).into_response();
+                }
+            }
         }
         _ => {}
     }
@@ -305,6 +315,103 @@ async fn reads_replaces_and_resets_the_audio_mapping() {
             EngineCommand::ResetAudioMapping
         ]
     ));
+}
+
+#[tokio::test]
+async fn refuses_a_mapping_edited_by_somebody_else_in_between() {
+    let (engine, url, _server) = spawn_engine("pgm1").await;
+    let store = store_for(Some(&url));
+    let uri = "/api/v1/programs/pgm1/audio/mapping";
+    let (_, body) = send(&store, Method::GET, uri, None).await;
+    let read = parse(&body);
+    let edit = |gain_db: f64| {
+        let mut destinations = json!([read["destinations"][0]]);
+        destinations[0]["tracks"][0]["L"] = json!([{ "channel": 2, "gain_db": gain_db }]);
+        json!({ "destinations": destinations, "if_revision": read["revision"] })
+    };
+    let (status, body) = send(&store, Method::PUT, uri, Some(edit(-3.0))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(&store, Method::PUT, uri, Some(edit(-9.0))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(parse(&body)["code"], "mapping_changed");
+    let on_air = &engine.status.lock().unwrap().audio_mapping.destinations[0];
+    assert_eq!(on_air.tracks[0].left[0].gain_db, -3.0);
+}
+
+#[tokio::test]
+async fn names_the_channels_even_without_an_engine() {
+    let store = store_for(Some(UNUSED_ADDRESS));
+    let (_, body) = send(&store, Method::GET, "/api/v1/programs/pgm1", None).await;
+    let names = json!(example_config().channels);
+    assert!(!names.as_object().unwrap().is_empty());
+    assert_eq!(parse(&body)["channels"], names);
+}
+
+#[tokio::test]
+async fn gives_every_refusal_a_code() {
+    let unwired = store_for(None);
+    let silent = store_for(Some(UNUSED_ADDRESS));
+    let (delays, start) = (
+        "/api/v1/programs/pgm1/delays",
+        "/api/v1/programs/pgm1/start",
+    );
+    let wrong_field = Some(json!({ "video": 3 }));
+    let cases = [
+        (
+            &unwired,
+            Method::POST,
+            "/api/v1/programs/no/start",
+            None,
+            "program_not_found",
+        ),
+        (
+            &unwired,
+            Method::POST,
+            "/api/v1/programs/pgm1/destinations/no/stop",
+            None,
+            "destination_not_found",
+        ),
+        (&unwired, Method::POST, start, None, "engine_not_configured"),
+        (&silent, Method::POST, start, None, "engine_unreachable"),
+        (&unwired, Method::PATCH, delays, wrong_field, "invalid_body"),
+        (&unwired, Method::PUT, start, None, "method_not_allowed"),
+    ];
+    for (store, method, uri, body, code) in cases {
+        let (_, answer) = send(store, method, uri, body).await;
+        assert_eq!(parse(&answer)["code"], code, "{uri}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn records_who_sent_a_command() {
+    let mut cfg = example_config();
+    cfg.program.id = "signed".into();
+    let (_engine, url, _server) = spawn_engine("signed").await;
+    let client = EngineClient::new("signed", &url, Some(token())).unwrap();
+    let app = build_router(
+        ControlStore::new(&[cfg], vec![client]).unwrap(),
+        Some(token()),
+    );
+    for (name, expected) in [("João", StatusCode::OK), ("", StatusCode::BAD_REQUEST)] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/programs/signed/start")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("x-bme-operator", name.as_bytes())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "'{name}'");
+    }
+    let page = bme_service::events::history().page(0, None, 2_000);
+    let is_ours = |kind: &str, program: Option<&str>| {
+        kind == "command_forwarded" && program == Some("signed")
+    };
+    let found = page
+        .events
+        .iter()
+        .find(|e| is_ours(&e.kind, e.program.as_deref()));
+    assert_eq!(found.expect("an event").details["operator"], "João");
 }
 
 #[tokio::test]

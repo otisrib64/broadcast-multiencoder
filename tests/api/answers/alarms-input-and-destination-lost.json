@@ -8,22 +8,22 @@
    "code": "destination_down",
    "severity": "critical",
    "destination": "rtmp",
-   "reason": "rtmp2sink6: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline7/GstRtmp2Sink:rtmp2sink6)",
-   "since_ms": 1798729403055
+   "reason": "rtmp2sink5: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline6/GstRtmp2Sink:rtmp2sink5)",
+   "since_ms": 1798732333542
   },
   {
    "program": "pgm1",
    "code": "input_lost",
    "severity": "critical",
    "reason": "no pictures arrive from the input",
-   "since_ms": 1798729403572
+   "since_ms": 1798732334046
   },
   {
    "program": "pgm1",
    "code": "not_live",
    "severity": "critical",
    "reason": "the outputs show the slate (contingency mode Auto)",
-   "since_ms": 1798729404106
+   "since_ms": 1798732334582
   }
  ]
 }

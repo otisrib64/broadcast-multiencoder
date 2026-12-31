@@ -7,6 +7,8 @@ pub mod client;
 pub mod metrics;
 pub mod store;
 
+use std::collections::BTreeMap;
+
 use bme_core::{Alarm, AlarmCode, ContingencyMode, EngineStatus, Severity};
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +56,9 @@ pub struct ProgramSummary {
     pub name: String,
     /// Highest named or mapped mono channel, with a minimum of two (`2..=64`).
     pub channel_count: u16,
+    /// Names from the local configuration, by channel number. Unnamed channels are absent.
+    #[serde(default)]
+    pub channels: BTreeMap<u16, String>,
     pub destinations: Vec<DestinationSummary>,
     pub engine: EngineLink,
 }

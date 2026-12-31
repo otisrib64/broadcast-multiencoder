@@ -54,19 +54,24 @@ curl -X PATCH -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/
 
 The answer means that the engine accepted the command. A start answers `connecting`, a slate answers before the picture changes, and a saved mapping may still say `saving`: read the state again to see the result.
 
+To record who sent a command, add the header `X-BME-Operator` with a name of up to 64 characters. It appears as `operator` in the event `command_forwarded`. Nobody checks the name.
+
 ### HTTP responses
 
-| Status | Meaning | Operator action |
-|---|---|---|
-| 401 | Missing or incorrect token | Verify the bearer token |
-| 403 | No token is configured and the web page origin or host name fails the loopback check | Use a local address or configure a token |
-| 404 | Unknown program or destination | Check both IDs |
-| 409 | `X-BME-Program-Id` header does not match the engine's program ID (direct engine `POST /v1/command` only; `bme-control` maps this mismatch to 502) | Verify the target engine URL and program ID |
-| 422 | The engine rejected the command | Read the error and check the setting |
-| 429 on upgrade or stream connection | The WebSocket or event stream has reached its reader limit | Back off and consolidate subscribers |
-| 502 / 503 | The engine is unreachable or returned an unexpected status such as 503 shutting down (502), or has no engine address configured (503) | Check its address, identity and availability. Read back the state before retrying |
+Every refusal has an `error` in English, for people, and a `code` that never changes, for programs.
 
-Malformed JSON, wrong HTTP methods, oversized bodies, and unsupported media types also return JSON error objects (`400`, `405`, `413`, `415`). See [Troubleshooting](troubleshooting.md#api-and-control).
+| Status | `code` | Meaning | Operator action |
+|---|---|---|---|
+| 401 | `unauthorized` | Missing or incorrect token | Verify the bearer token |
+| 403 | `not_local` | No token is configured and the web page origin or host name fails the loopback check | Use a local address or configure a token |
+| 404 | `program_not_found`, `destination_not_found` | Unknown program or destination | Check both IDs |
+| 409 | `mapping_changed` | Somebody else changed the [audio mapping](#audio-mapping) since you read it. Nothing changed | Read it again |
+| 409 | `program_mismatch` | `X-BME-Program-Id` header does not match the engine's program ID (direct engine `POST /v1/command` only; `bme-control` maps this mismatch to 502) | Verify the target engine URL and program ID |
+| 422 | `command_rejected`, `invalid_body` | The engine rejected a value, or a field is missing, unknown, or of another type | Read the error and check the setting |
+| 429 on upgrade or stream connection | `too_many_readers` | The WebSocket or event stream has reached its reader limit | Back off and consolidate subscribers |
+| 502 / 503 | `engine_unreachable` / `engine_not_configured` | The engine is unreachable or returned an unexpected status such as 503 shutting down (502), or has no engine address configured (503) | Check its address, identity and availability. Read back the state before retrying |
+
+Malformed JSON, wrong HTTP methods, oversized bodies, and unsupported media types also return JSON error objects (`400` `bad_request`, `405` `method_not_allowed`, `413` `body_too_large`, `415` `not_json`). See [Troubleshooting](troubleshooting.md#api-and-control).
 
 ## Sound and picture
 
@@ -120,16 +125,17 @@ Any program channel can go to any position of any destination, and one command c
 
 ```bash
 curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/audio/mapping \
-  -d '{"destinations": [{"id": "rtmp-primary", "tracks": [
+  -d '{"if_revision": "6d0c1f0a9be2b471", "destinations": [{"id": "rtmp-primary", "tracks": [
         {"L": [{"channel": 8, "gain_db": 0}], "R": [{"channel": 3, "gain_db": 0}]}]}]}'
 ```
 
 - Each track in `tracks` accepts **only** `L` and `R` (unknown fields are rejected with `422`, so omit `name`, `codec`, and `bitrate_kbps` from program YAML). Position 1 is `L` of the first track, 2 is its `R`, 3 is `L` of the second track, and so on.
 - Each destination in the list gets a **whole new mapping**. Send all of its tracks, with both sides; `[]` is silence. Destinations that are not in the list stay as they are.
 - Everything changes in the same instant, with a crossfade of `ramp_ms` (optional, 20 by default). If anything in the command is wrong, nothing changes.
+- `if_revision` is optional: the `revision` that you read. If the mapping is another by now, nothing changes and the answer is `409`. Without it, the last edit wins.
 - The number of tracks is fixed by the program file.
 
-`GET` asks the engine and answers with `storage` and the same `destinations`. To change something, edit `destinations` and send only that back. A muted channel is not in the list.
+`GET` asks the engine and answers with `storage`, `revision`, and the same `destinations`. The `revision` changes with every channel or gain. To change something, edit `destinations` and send only that back. A muted channel is not in the list.
 
 | `storage` | After a restart |
 |---|---|

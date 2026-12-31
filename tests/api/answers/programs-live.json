@@ -7,6 +7,7 @@
    "id": "pgm1",
    "name": "E2E",
    "channel_count": 8,
+   "channels": {},
    "destinations": [
     {
      "id": "srt",
@@ -25,7 +26,7 @@
     "link": "online",
     "status": {
      "program_id": "pgm1",
-     "uptime_ms": 16286,
+     "uptime_ms": 6796,
      "delays": {
       "video_ms": 0,
       "audio_ms": 0
@@ -36,16 +37,16 @@
       "holding_ms": 0.0,
       "lowest_margin_ms": null,
       "late_units_total": 0,
-      "swing_ms": 283.8,
-      "highest_swing_ms": 283.8
+      "swing_ms": 36.6,
+      "highest_swing_ms": 36.6
      },
      "contingency_mode": "auto",
      "ingest_health": {
       "status": "locked"
      },
      "liveness": {
-      "input_last_frame_age_ms": 11,
-      "encoded_last_packet_age_ms": 9,
+      "input_last_frame_age_ms": 1,
+      "encoded_last_packet_age_ms": 17,
       "contingency_slate_active": false,
       "contingency_freeze_active": false,
       "ingest_sessions_total": 1,
@@ -54,12 +55,12 @@
       "audio_encoder_drops_total": 0,
       "audio_clipped_samples_total": 0,
       "process_open_fds": 35,
-      "process_rss_bytes": 221261824
+      "process_rss_bytes": 223723520
      },
      "input_sync": {
       "level": "steady",
-      "av_offset_ms": 1.9,
-      "jitter_ms": 0.9,
+      "av_offset_ms": 0.1,
+      "jitter_ms": 2.2,
       "clock_jumps_total": 0,
       "frames_skipped_total": 0,
       "frames_repeated_total": 0
@@ -70,11 +71,11 @@
        "state": {
         "state": "streaming"
        },
-       "bytes_sent_total": 14176328,
+       "bytes_sent_total": 6405348,
        "failures_total": 0,
        "dropped_units_total": 0,
        "srt": {
-        "rtt_ms": 0.107,
+        "rtt_ms": 0.053,
         "latency_ms": 120,
         "packets_lost": 0,
         "packets_retransmitted": 0,
@@ -86,23 +87,24 @@
        "state": {
         "state": "streaming"
        },
-       "bytes_sent_total": 12926599,
+       "bytes_sent_total": 5730065,
        "failures_total": 0,
        "dropped_units_total": 1
       }
      ],
      "audio_peak_dbfs": [
-      -19.990665,
-      -19.993761,
-      -19.997303,
-      -20.01214,
-      -19.98421,
-      -20.004993,
-      -19.9893,
-      -19.986444
+      -20.002325,
+      -20.00798,
+      -19.990644,
+      -19.994202,
+      -19.99811,
+      -19.989416,
+      -20.001858,
+      -19.991394
      ],
      "audio_mapping": {
       "storage": "saved",
+      "revision": "ac3f4bd603cd2dc2",
       "destinations": [
        {
         "id": "srt",
@@ -198,7 +200,7 @@
       }
      },
      "input_srt": {
-      "rtt_ms": 0.055,
+      "rtt_ms": 0.035,
       "latency_ms": 200,
       "packets_lost": 0,
       "packets_retransmitted": 0,

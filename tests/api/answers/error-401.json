@@ -3,6 +3,7 @@
  "path": "/api/v1/programs",
  "status": 401,
  "body": {
+  "code": "unauthorized",
   "error": "missing or invalid bearer token"
  }
 }

@@ -141,6 +141,14 @@ fn log_line(event: &Event) -> String {
     Value::Object(line).to_string()
 }
 
+/// Error code of an audio mapping edit based on an old copy.
+pub const MAPPING_CHANGED: &str = "mapping_changed";
+
+/// `code` never changes within v1. `error` is for people and may be reworded.
+pub fn error_body(code: &str, error: &str) -> Json<Value> {
+    Json(json!({ "error": error, "code": code }))
+}
+
 /// Keep the shared token out of debug output.
 #[derive(Clone)]
 pub struct ApiToken(Arc<str>);
@@ -191,7 +199,7 @@ async fn require_token(State(token): State<ApiToken>, request: Request, next: Ne
     if presented.is_some_and(|value| token.matches(value)) {
         return next.run(request).await;
     }
-    let body = Json(json!({ "error": "missing or invalid bearer token" }));
+    let body = error_body("unauthorized", "missing or invalid bearer token");
     (StatusCode::UNAUTHORIZED, body).into_response()
 }
 
@@ -219,7 +227,7 @@ async fn require_local_client(request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     let reason = format!("without {TOKEN_ENV}, only local clients are accepted");
-    (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response()
+    (StatusCode::FORBIDDEN, error_body("not_local", &reason)).into_response()
 }
 
 /// Check the bearer token on every route in this router. Without a token,
@@ -232,6 +240,19 @@ pub fn protect(router: Router, token: Option<ApiToken>) -> Router {
     };
     // Wrap the other layers so clients also get JSON for framework errors.
     router.layer(from_fn(explain_errors_in_json))
+}
+
+/// Codes for refusals that come from the web framework.
+fn code_of(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::PAYLOAD_TOO_LARGE => "body_too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "not_json",
+        StatusCode::UNPROCESSABLE_ENTITY => "invalid_body",
+        StatusCode::TOO_MANY_REQUESTS => "too_many_readers",
+        _ => "bad_request",
+    }
 }
 
 async fn explain_errors_in_json(request: Request, next: Next) -> Response {
@@ -249,7 +270,7 @@ async fn explain_errors_in_json(request: Request, next: Next) -> Response {
     } else {
         String::from_utf8_lossy(&text)
     };
-    let body = Json(json!({ "error": reason })).into_response();
+    let body = error_body(code_of(status), &reason).into_response();
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,

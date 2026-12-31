@@ -3,6 +3,7 @@
  "path": "/api/v1/programs/pgm1/destinations/nope/stop",
  "status": 404,
  "body": {
+  "code": "destination_not_found",
   "error": "destination 'nope' not found in program 'pgm1'"
  }
 }

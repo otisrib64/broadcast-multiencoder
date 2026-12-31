@@ -374,10 +374,10 @@ impl Engine {
                 .status(lock(&self.sync_alarm).level()),
             destinations: self.destinations.iter().map(|d| d.inlet.status()).collect(),
             audio_peak_dbfs: self.program.audio_peak_dbfs(),
-            audio_mapping: AudioMappingStatus {
-                storage: self.mapping_store.storage(),
-                destinations: lock(&self.audio_mapping).destinations().to_vec(),
-            },
+            audio_mapping: AudioMappingStatus::new(
+                self.mapping_store.storage(),
+                &lock(&self.audio_mapping),
+            ),
             recovery: RecoveryStatus {
                 on_restart: self.config.on_restart,
                 stops: self.stop_store.storage(),

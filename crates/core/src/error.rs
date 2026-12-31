@@ -91,6 +91,10 @@ pub enum CoreError {
     #[error("the engine is ending: the command was not applied")]
     ShuttingDown,
 
+    /// Somebody else edited the mapping after the sender of this update read it.
+    #[error("the audio mapping changed since it was read: read it again")]
+    MappingChanged,
+
     #[error("read config file '{path}': {message}")]
     Io { path: String, message: String },
 }

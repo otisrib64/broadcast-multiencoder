@@ -7,7 +7,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode, Uri};
 use bme_core::{EngineCommand, EngineStatus, ProgramConfig};
 use bme_service::events::EventPage;
-use bme_service::ApiToken;
+use bme_service::{ApiToken, MAPPING_CHANGED};
 use http_body_util::{BodyExt, Limited};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
@@ -33,6 +33,9 @@ pub enum EngineError {
     /// The engine returned HTTP 422.
     #[error("engine rejected the command: {0}")]
     Rejected(String),
+    /// The edit started from an older audio mapping (HTTP 409).
+    #[error("{0}")]
+    MappingChanged(String),
 }
 
 fn unreachable(err: impl std::fmt::Display) -> EngineError {
@@ -153,10 +156,15 @@ impl EngineClient {
             .map_err(|_| unreachable(format!("no answer within {} ms", timeout.as_millis())))??;
         match code {
             StatusCode::OK => serde_json::from_slice(&body).map_err(unreachable),
-            StatusCode::UNPROCESSABLE_ENTITY => Err(EngineError::Rejected(error_message(&body))),
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                Err(EngineError::Rejected(error_text(&body, "error")))
+            }
+            StatusCode::CONFLICT if error_text(&body, "code") == MAPPING_CHANGED => {
+                Err(EngineError::MappingChanged(error_text(&body, "error")))
+            }
             other => Err(unreachable(format!(
                 "HTTP {other}: {}",
-                error_message(&body)
+                error_text(&body, "error")
             ))),
         }
     }
@@ -176,10 +184,10 @@ impl EngineClient {
     }
 }
 
-fn error_message(body: &[u8]) -> String {
+fn error_text(body: &[u8], field: &str) -> String {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| value["error"].as_str().map(str::to_string))
+        .and_then(|value| value[field].as_str().map(str::to_string))
         .unwrap_or_else(|| "no reason given".to_string())
 }
 

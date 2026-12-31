@@ -41,7 +41,7 @@ pub enum ControlError {
     /// No engine address for this program (HTTP 503).
     #[error("program '{0}' has no engine address configured")]
     EngineNotConfigured(String),
-    /// Engine refusal (HTTP 422) or no usable reply (HTTP 502).
+    /// Engine refusal (HTTP 409 or 422) or no usable reply (HTTP 502).
     #[error(transparent)]
     Engine(#[from] EngineError),
 }
@@ -67,6 +67,7 @@ fn summary_from_config(cfg: &ProgramConfig, engine: EngineLink) -> ProgramSummar
         id: cfg.program.id.clone(),
         name: cfg.program.name.clone(),
         channel_count: cfg.declared_channel_count(),
+        channels: cfg.channels.clone(),
         destinations,
         engine,
     }
@@ -164,10 +165,12 @@ impl ControlStore {
     /// Check local destination IDs before forwarding. Only successful replies
     /// update the cache and they can arrive out of order. Keep secrets out of
     /// commands because the event history includes the full command.
+    /// `operator` only goes into that history: nobody checks the name.
     pub async fn execute(
         &self,
         id: &str,
         command: EngineCommand,
+        operator: Option<&str>,
     ) -> Result<ProgramSummary, ControlError> {
         let program = self.get_program(id)?;
         let is_known = |wanted: &&str| program.destinations.iter().any(|d| d.id == **wanted);
@@ -192,6 +195,7 @@ impl ControlStore {
             json!({
                 "program": id,
                 "command": command,
+                "operator": operator,
                 "error": outcome.as_ref().err().map(|e| redact_secrets(&e.to_string())),
             }),
         );

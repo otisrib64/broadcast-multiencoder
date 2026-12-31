@@ -39,6 +39,9 @@ pub struct AudioMappingUpdate {
     /// Time to move from the old levels to the new ones, 0 to 5,000 ms. Defaults to 20.
     #[serde(default = "default_ramp_ms")]
     pub ramp_ms: u32,
+    /// Refuse the update unless the current mapping still has this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_revision: Option<String>,
 }
 
 fn default_ramp_ms() -> u32 {
@@ -63,8 +66,21 @@ pub enum MappingStorage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMappingStatus {
     pub storage: MappingStorage,
+    /// Changes whenever a channel or gain does. Older engines leave it empty.
+    #[serde(default)]
+    pub revision: String,
     /// Current mapping of every destination in configuration order.
     pub destinations: Vec<DestinationMapping>,
+}
+
+impl AudioMappingStatus {
+    pub fn new(storage: MappingStorage, mapping: &AudioMapping) -> Self {
+        Self {
+            storage,
+            revision: mapping.revision(),
+            destinations: mapping.destinations.clone(),
+        }
+    }
 }
 
 /// All destination mixes for one program.
@@ -148,9 +164,36 @@ impl AudioMapping {
         self.destinations.iter().flat_map(|d| &d.tracks)
     }
 
+    /// Comes from the content, so the same mapping keeps its revision after a restart.
+    /// FNV-1a: it tells edits apart and protects against nothing else.
+    pub fn revision(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut add = |bytes: &[u8]| {
+            for byte in bytes {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for destination in &self.destinations {
+            add(destination.id.as_bytes());
+            for side in destination.tracks.iter().flat_map(|t| [&t.left, &t.right]) {
+                // The length keeps a channel that changes side from looking the same.
+                add(&side.len().to_le_bytes());
+                for contribution in side {
+                    add(&contribution.channel.to_le_bytes());
+                    add(&contribution.gain_db.to_le_bytes());
+                }
+            }
+        }
+        format!("{hash:016x}")
+    }
+
     /// The mapping after `update`, or why the update cannot be applied as a whole.
     pub fn updated(&self, update: &AudioMappingUpdate) -> Result<Self, CoreError> {
         validate_ramp_ms(update.ramp_ms)?;
+        let is_current = |wanted: &String| *wanted == self.revision();
+        if !update.if_revision.as_ref().is_none_or(is_current) {
+            return Err(CoreError::MappingChanged);
+        }
         if update.destinations.is_empty() {
             return Err(CoreError::invalid_field("destinations", "empty"));
         }
@@ -270,6 +313,7 @@ mod tests {
         AudioMappingUpdate {
             destinations,
             ramp_ms: 20,
+            if_revision: None,
         }
     }
 
@@ -320,6 +364,38 @@ mod tests {
             ..update(vec![reversed(&id)])
         };
         assert!(mapping.updated(&too_slow).is_err());
+    }
+
+    #[test]
+    fn refuses_an_edit_of_a_mapping_that_changed_meanwhile() {
+        let before = mapping();
+        let id = discrete_id(&before);
+        let edit = |base: &AudioMapping| AudioMappingUpdate {
+            if_revision: Some(base.revision()),
+            ..update(vec![reversed(&id)])
+        };
+        let after = before.updated(&edit(&before)).unwrap();
+        assert_ne!(after.revision(), before.revision());
+        assert_eq!(
+            after.updated(&edit(&before)),
+            Err(CoreError::MappingChanged)
+        );
+        assert!(after.updated(&edit(&after)).is_ok());
+        assert_eq!(mapping().revision(), before.revision());
+    }
+
+    #[test]
+    fn gives_another_revision_when_a_channel_changes_side() {
+        let mut mapping = mapping();
+        let id = discrete_id(&mapping);
+        let mut one_sided = reversed(&id);
+        let mut revision_of = |left: Vec<ChannelContribution>, right| {
+            one_sided.tracks[0] = TrackMapping { left, right };
+            mapping.replace(&one_sided).unwrap();
+            mapping.revision()
+        };
+        let left = revision_of(vec![cell(1)], vec![]);
+        assert_ne!(left, revision_of(vec![], vec![cell(1)]));
     }
 
     #[test]

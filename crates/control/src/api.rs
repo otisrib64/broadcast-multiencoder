@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Path, Query, State, WebSocketUpgrade};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +19,7 @@ use bme_core::{
     EngineCommand, OutputBufferConfig, ProgramConfig,
 };
 use bme_service::events::{history, Event, EventPage, EventQuery};
-use bme_service::{protect, ApiToken};
+use bme_service::{error_body, protect, ApiToken, MAPPING_CHANGED};
 use futures_util::stream;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -33,18 +34,56 @@ static STATE_READERS: Semaphore = Semaphore::const_new(64);
 static EVENT_READERS: Semaphore = Semaphore::const_new(64);
 /// Limit each WebSocket send or enqueue into the SSE channel.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const OPERATOR_HEADER: &str = "x-bme-operator";
+const MAX_OPERATOR_CHARS: usize = 64;
 const OPENAPI: &str = include_str!("../openapi.yaml");
 
 impl IntoResponse for ControlError {
     fn into_response(self) -> Response {
-        let status = match &self {
-            Self::ProgramNotFound(_) | Self::DestinationNotFound { .. } => StatusCode::NOT_FOUND,
-            Self::EngineNotConfigured(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Engine(EngineError::Rejected(_)) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Engine(EngineError::Unreachable(_)) => StatusCode::BAD_GATEWAY,
+        let (status, code) = match &self {
+            Self::ProgramNotFound(_) => (StatusCode::NOT_FOUND, "program_not_found"),
+            Self::DestinationNotFound { .. } => (StatusCode::NOT_FOUND, "destination_not_found"),
+            Self::EngineNotConfigured(_) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "engine_not_configured")
+            }
+            Self::Engine(EngineError::Rejected(_)) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "command_rejected")
+            }
+            Self::Engine(EngineError::MappingChanged(_)) => (StatusCode::CONFLICT, MAPPING_CHANGED),
+            Self::Engine(EngineError::Unreachable(_)) => {
+                (StatusCode::BAD_GATEWAY, "engine_unreachable")
+            }
         };
-        let body = json!({ "error": bme_core::redact_secrets(&self.to_string()) });
-        (status, Json(body)).into_response()
+        let error = bme_core::redact_secrets(&self.to_string());
+        (status, error_body(code, &error)).into_response()
+    }
+}
+
+/// Who sent a command, as told by the program in front of this API.
+struct Operator(Option<String>);
+
+impl Operator {
+    fn name(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl<S: Sync> FromRequestParts<S> for Operator {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
+        let Some(value) = parts.headers.get(OPERATOR_HEADER) else {
+            return Ok(Self(None));
+        };
+        let name = std::str::from_utf8(value.as_bytes()).unwrap_or("").trim();
+        let is_valid = (1..=MAX_OPERATOR_CHARS).contains(&name.chars().count())
+            && !name.chars().any(char::is_control);
+        if is_valid {
+            return Ok(Self(Some(name.to_string())));
+        }
+        let error =
+            format!("{OPERATOR_HEADER} must have 1 to {MAX_OPERATOR_CHARS} characters in UTF-8");
+        Err((StatusCode::BAD_REQUEST, error_body("bad_request", &error)).into_response())
     }
 }
 
@@ -142,54 +181,72 @@ async fn get_program(State(store): State<ControlStore>, Path(id): Path<String>) 
     store.get_program(&id).map(Json)
 }
 
-async fn start_program(State(store): State<ControlStore>, Path(id): Path<String>) -> ProgramResult {
-    store.execute(&id, EngineCommand::Start).await.map(Json)
+async fn start_program(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    operator: Operator,
+) -> ProgramResult {
+    store
+        .execute(&id, EngineCommand::Start, operator.name())
+        .await
+        .map(Json)
 }
 
-async fn stop_program(State(store): State<ControlStore>, Path(id): Path<String>) -> ProgramResult {
-    store.execute(&id, EngineCommand::Stop).await.map(Json)
+async fn stop_program(
+    State(store): State<ControlStore>,
+    Path(id): Path<String>,
+    operator: Operator,
+) -> ProgramResult {
+    store
+        .execute(&id, EngineCommand::Stop, operator.name())
+        .await
+        .map(Json)
 }
 
 async fn set_contingency(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
+    operator: Operator,
     Json(ContingencyCommand { mode }): Json<ContingencyCommand>,
 ) -> ProgramResult {
     let command = EngineCommand::SetContingency { mode };
-    store.execute(&id, command).await.map(Json)
+    store.execute(&id, command, operator.name()).await.map(Json)
 }
 
 /// Omitted delays reset to zero, so send both values to keep one unchanged.
 async fn patch_delays(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
+    operator: Operator,
     Json(delays): Json<DelayConfig>,
 ) -> ProgramResult {
     let command = EngineCommand::SetDelays { delays };
-    store.execute(&id, command).await.map(Json)
+    store.execute(&id, command, operator.name()).await.map(Json)
 }
 
 /// Omitting `ms` resets the buffer size to 50 ms.
 async fn patch_output_buffer(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
+    operator: Operator,
     Json(output_buffer): Json<OutputBufferConfig>,
 ) -> ProgramResult {
     let command = EngineCommand::SetOutputBuffer { output_buffer };
-    store.execute(&id, command).await.map(Json)
+    store.execute(&id, command, operator.name()).await.map(Json)
 }
 
 /// Change the level of one input on one side of a stereo track, or mute it.
 async fn patch_audio_matrix(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
+    operator: Operator,
     Json(update): Json<AudioGainMatrix>,
 ) -> ProgramResult {
     let command = EngineCommand::SetGain { update };
-    store.execute(&id, command).await.map(Json)
+    store.execute(&id, command, operator.name()).await.map(Json)
 }
 
-/// Fetch a fresh mapping. Another operator can still edit it between GET and PUT.
+/// Fetch a fresh mapping. Its revision lets PUT notice an edit made in between.
 async fn get_audio_mapping(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -201,26 +258,32 @@ async fn get_audio_mapping(
 async fn put_audio_mapping(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
+    operator: Operator,
     Json(update): Json<AudioMappingUpdate>,
 ) -> ProgramResult {
     let command = EngineCommand::SetAudioMapping { update };
-    store.execute(&id, command).await.map(Json)
+    store.execute(&id, command, operator.name()).await.map(Json)
 }
 
 async fn reset_audio_mapping(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
+    operator: Operator,
 ) -> ProgramResult {
     let command = EngineCommand::ResetAudioMapping;
-    store.execute(&id, command).await.map(Json)
+    store.execute(&id, command, operator.name()).await.map(Json)
 }
 
 async fn destination_action(
     State(store): State<ControlStore>,
     Path((program, id, action)): Path<(String, String, DestinationAction)>,
+    operator: Operator,
 ) -> ProgramResult {
     let command = EngineCommand::Destination { id, action };
-    store.execute(&program, command).await.map(Json)
+    store
+        .execute(&program, command, operator.name())
+        .await
+        .map(Json)
 }
 
 async fn prometheus_metrics(State(store): State<ControlStore>) -> impl IntoResponse {

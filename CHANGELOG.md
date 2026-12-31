@@ -4,6 +4,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Added
+- **Two people can edit the sound without erasing each other's work.** The audio mapping has a `revision`; send it back as `if_revision` and an edit based on an old copy is refused with `409`.
+- `channels` in the state of each program: the names of the sound channels, also while the engine is away.
+- `code` in every error of the API, which never changes, next to the text for people.
+- The header `X-BME-Operator` records in the events who sent a command.
+- A [guide to build a dashboard](docs/dashboard.md), with [examples](examples/api/README.md) and a description of every field.
+
+Upgrade the engines before `bme-control`: an older engine refuses `if_revision`.
+
 ### Changed
 - The code is organized by stage of the signal (`input`, `program`, `output`, `state`), and the documents by reader: operators, integrators, and developers. Nothing changes in what the program does.
 

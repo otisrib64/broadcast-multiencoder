@@ -7,6 +7,7 @@
    "id": "pgm1",
    "name": "E2E",
    "channel_count": 8,
+   "channels": {},
    "destinations": [
     {
      "id": "srt",
@@ -25,7 +26,7 @@
     "link": "online",
     "status": {
      "program_id": "pgm1",
-     "uptime_ms": 24285,
+     "uptime_ms": 14797,
      "delays": {
       "video_ms": 0,
       "audio_ms": 0
@@ -36,17 +37,17 @@
       "holding_ms": 0.0,
       "lowest_margin_ms": null,
       "late_units_total": 0,
-      "swing_ms": 285.9,
-      "highest_swing_ms": 285.9
+      "swing_ms": 301.4,
+      "highest_swing_ms": 301.4
      },
      "contingency_mode": "auto",
      "ingest_health": {
       "status": "lost",
-      "since_ms": 7743
+      "since_ms": 7468
      },
      "liveness": {
-      "input_last_frame_age_ms": 7743,
-      "encoded_last_packet_age_ms": 9,
+      "input_last_frame_age_ms": 7468,
+      "encoded_last_packet_age_ms": 11,
       "contingency_slate_active": true,
       "contingency_freeze_active": false,
       "ingest_sessions_total": 2,
@@ -55,7 +56,7 @@
       "audio_encoder_drops_total": 0,
       "audio_clipped_samples_total": 0,
       "process_open_fds": 31,
-      "process_rss_bytes": 211816448
+      "process_rss_bytes": 218144768
      },
      "input_sync": {
       "level": "steady",
@@ -71,11 +72,11 @@
        "state": {
         "state": "streaming"
        },
-       "bytes_sent_total": 20047004,
+       "bytes_sent_total": 12237860,
        "failures_total": 0,
        "dropped_units_total": 0,
        "srt": {
-        "rtt_ms": 0.07,
+        "rtt_ms": 0.058,
         "latency_ms": 120,
         "packets_lost": 0,
         "packets_retransmitted": 0,
@@ -86,13 +87,13 @@
        "id": "rtmp",
        "state": {
         "state": "reconnecting",
-        "attempt": 6,
-        "next_retry_ms": 1977,
-        "last_error_redacted": "rtmp2sink6: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline7/GstRtmp2Sink:rtmp2sink6)"
+        "attempt": 5,
+        "next_retry_ms": 2083,
+        "last_error_redacted": "rtmp2sink5: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline6/GstRtmp2Sink:rtmp2sink5)"
        },
-       "bytes_sent_total": 13003482,
-       "failures_total": 7,
-       "dropped_units_total": 2
+       "bytes_sent_total": 5934585,
+       "failures_total": 6,
+       "dropped_units_total": 1
       }
      ],
      "audio_peak_dbfs": [
@@ -107,6 +108,7 @@
      ],
      "audio_mapping": {
       "storage": "saved",
+      "revision": "ac3f4bd603cd2dc2",
       "destinations": [
        {
         "id": "srt",
@@ -206,20 +208,20 @@
        "code": "destination_down",
        "severity": "critical",
        "destination": "rtmp",
-       "reason": "rtmp2sink6: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline7/GstRtmp2Sink:rtmp2sink6)",
-       "since_ms": 1798729403055
+       "reason": "rtmp2sink5: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline6/GstRtmp2Sink:rtmp2sink5)",
+       "since_ms": 1798732333542
       },
       {
        "code": "input_lost",
        "severity": "critical",
        "reason": "no pictures arrive from the input",
-       "since_ms": 1798729403572
+       "since_ms": 1798732334046
       },
       {
        "code": "not_live",
        "severity": "critical",
        "reason": "the outputs show the slate (contingency mode Auto)",
-       "since_ms": 1798729404106
+       "since_ms": 1798732334582
       }
      ]
     }

@@ -114,10 +114,10 @@ function destinationTable(programId, destinations) {
   return table;
 }
 
-function soundMeters(peaks) {
+function soundMeters(peaks, names) {
   const meters = element("div", "", "meters");
   peaks.forEach((peak, index) => {
-    const label = element("label", `Channel ${index + 1}`);
+    const label = element("label", names[index + 1] ?? `Channel ${index + 1}`);
     const meter = element("meter");
     // Most of the scale, down to -120, is silence for the ear.
     Object.assign(meter, { min: -60, max: 0, high: -6, value: peak });
@@ -140,7 +140,7 @@ function programSection(program) {
     element("p", ...describePicture(status.liveness)),
     element("p", `Input: ${input}`, input === "locked" ? "good" : "critical"),
     destinationTable(program.id, status.destinations),
-    soundMeters(status.audio_peak_dbfs),
+    soundMeters(status.audio_peak_dbfs, program.channels),
   );
   return section;
 }

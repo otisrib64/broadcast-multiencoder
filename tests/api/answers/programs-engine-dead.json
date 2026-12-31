@@ -7,6 +7,7 @@
    "id": "pgm1",
    "name": "E2E",
    "channel_count": 8,
+   "channels": {},
    "destinations": [
     {
      "id": "srt",
@@ -24,7 +25,7 @@
    "engine": {
     "link": "unreachable",
     "error": "engine unreachable: client error (Connect): tcp connect error: Connection refused (os error 111)",
-    "since_ms": 1798729411093
+    "since_ms": 1798732341275
    }
   }
  ]
