@@ -41,9 +41,9 @@ O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Qu
 
 ## Qualidade de imagem, ao lado do OBS
 
-<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 81,0 e 80,9, H.265 81,9 e 82,2, AV1 82,9 e 83,0. 720p59,94 a 3 Mbps: H.264 68,7 e 71,7, H.265 69,7 e 72,9, AV1 70,8 e 73,8. 1080p59,94 a 2 Mbps: H.264 56,2 e 56,7, H.265 65,1 e 65,8, AV1 66,2 e 66,9. 720p59,94 a 1 Mbps: H.264 42,5 e 43,6, H.265 48,0 e 52,1, AV1 49,1 e 52,3.">
+<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 80,2 e 80,1, H.265 81,2 e 81,4, AV1 82,2 e 82,3. 720p59,94 a 3 Mbps: H.264 70,5 e 71,1, H.265 71,4 e 72,1, AV1 72,7 e 73,4. 1080p59,94 a 3 Mbps: H.264 67,2 e 67,4, H.265 72,3 e 72,9, AV1 73,5 e 74,0. 720p59,94 a 1,5 Mbps: H.264 55,6 e 55,7, H.265 58,5 e 59,1, AV1 59,8 e 61,0.">
 
-A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs)
+A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. As notas em 720p usam o filtro da 0.3.1. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs)
 
 ### Veja com os seus olhos
 
@@ -164,7 +164,7 @@ Antes da noite da 0.3.0, em 24 e 25 de dezembro, quatro programas rodaram por 27
 | Falhas recuperadas | 162 de 162, e 73 de 73 na 0.3.0. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
 | Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
 | Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
-| Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 3 pontos de VMAF atrás em 720p](docs/measurements.md#picture-quality-next-to-obs) |
+| Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 1 ponto de VMAF atrás ou menos em 720p](docs/measurements.md#picture-quality-next-to-obs) |
 
 O CI repete os testes de falha a cada mudança, na própria imagem de produção. [Todas as medições](docs/measurements.md)
 
