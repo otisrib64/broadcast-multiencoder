@@ -193,10 +193,52 @@ def quality(copy: dict) -> str:
 '''
 
 
+# The night of 0.3.0, from docs/measurements.md. One line per program, and a cut for each failure caused in the first.
+NIGHT_HEIGHT, NIGHT_FAILURES = 560, 73
+NIGHT_COPY = {
+    "": {
+        "title": "The night of version 0.3.0: five programs for 6 hours on one card. 73 failures caused in the first program, 73 recovered. 3401 one-minute recordings checked, all good. No input frame dropped in the other four programs.",
+        "heading": "0.3.0: one night, five programs",
+        "scale": "6 h 07 min on one RTX 4070 Ti. Each cut is a failure caused on purpose in the first program.",
+        "numbers": [("73 of 73", "failures recovered"), ("3401 of 3401", "one-minute recordings good"), ("0", "input frames lost in the other 4"), ("61%", "of the card's encoder in use")],
+    },
+    ".pt-BR": {
+        "title": "A noite da versão 0.3.0: cinco programas por 6 horas em uma placa. 73 falhas provocadas no primeiro programa, 73 recuperadas. 3401 gravações de um minuto conferidas, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas.",
+        "heading": "0.3.0: uma noite, cinco programas",
+        "scale": "6 h 07 min em uma RTX 4070 Ti. Cada corte é uma falha provocada de propósito no primeiro programa.",
+        "numbers": [("73 de 73", "falhas recuperadas"), ("3401 de 3401", "gravações de um minuto boas"), ("0", "quadros perdidos nos outros 4"), ("61%", "do encoder da placa em uso")],
+    },
+}
+
+
+def night(copy: dict) -> str:
+    """Build the chart of the long test of 0.3.0 for one language dictionary."""
+    left, right, first_row, pitch = 54, WIDTH - 54, 196, 40
+    lines = "".join(f'<rect x="{left}" y="{first_row - 9 + i * pitch}" width="{right - left}" height="18" fill="{color}"/>'
+                    for i, color in enumerate(CABLES[3:]))
+    step = (right - left) / (NIGHT_FAILURES + 1)
+    cuts = "".join(f'<rect x="{left + step * (n + 1) - 2:.1f}" y="{first_row - 10}" width="4" height="20" fill="{GROUND}"/>'
+                   for n in range(NIGHT_FAILURES))
+    columns = "".join(
+        text(CONDENSED, x, 462, 58, WHITE, number) + text(SANS, x, 500, 19, SOFT, label)
+        for x, (number, label) in zip((left, 300, 640, 970), copy["numbers"]))
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {NIGHT_HEIGHT}" role="img" aria-labelledby="t">
+<title id="t">{copy["title"]}</title>
+<rect width="{WIDTH}" height="{NIGHT_HEIGHT}" fill="{GROUND}"/>
+{text(CONDENSED, 50, 84, 66, WHITE, copy["heading"])}
+{text(SANS, 54, 126, 24, SOFT, copy["scale"])}
+{lines}{cuts}
+{columns}
+</svg>
+'''
+
+
 images = Path(__file__).parent
 for language, copy in COPY.items():
     (images / f"cover{language}.svg").write_text(cover(copy, HEIGHT, animated=True), encoding="utf-8")
 for language, copy in QUALITY_COPY.items():
     (images / f"quality{language}.svg").write_text(quality(copy), encoding="utf-8")
+for language, copy in NIGHT_COPY.items():
+    (images / f"night{language}.svg").write_text(night(copy), encoding="utf-8")
 if len(sys.argv) > 2:  # static 1280x640 page, to be rendered into social-preview.png
     Path(sys.argv[2]).write_text(f'<style>body{{margin:0}}svg{{display:block}}</style>{cover(COPY[""], 640, animated=False)}', encoding="utf-8")
