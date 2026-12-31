@@ -3,11 +3,11 @@
  "path": "/api/v1/events/history?limit=60",
  "status": 200,
  "body": {
-  "run_id": 1798729387210,
+  "run_id": 1798732326686,
   "events": [
    {
     "id": 1,
-    "at_ms": 1798729387210,
+    "at_ms": 1798732326685,
     "level": "INFO",
     "type": "control_started",
     "details": {
@@ -18,7 +18,7 @@
    },
    {
     "id": 2,
-    "at_ms": 1798729387213,
+    "at_ms": 1798732326687,
     "level": "INFO",
     "type": "engine_online",
     "program": "pgm1",
@@ -28,7 +28,7 @@
    },
    {
     "id": 3,
-    "at_ms": 1798729386995,
+    "at_ms": 1798732326423,
     "level": "INFO",
     "type": "engine_started",
     "program": "pgm1",
@@ -42,7 +42,7 @@
    },
    {
     "id": 4,
-    "at_ms": 1798729386995,
+    "at_ms": 1798732326423,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -55,7 +55,7 @@
    },
    {
     "id": 5,
-    "at_ms": 1798729386995,
+    "at_ms": 1798732326423,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -68,7 +68,7 @@
    },
    {
     "id": 6,
-    "at_ms": 1798729387100,
+    "at_ms": 1798732326533,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -81,33 +81,7 @@
    },
    {
     "id": 7,
-    "at_ms": 1798729387183,
-    "level": "ERROR",
-    "type": "alarm_raised",
-    "program": "pgm1",
-    "details": {
-     "code": "input_lost",
-     "reason": "no pictures arrive from the input",
-     "severity": "critical",
-     "since_ms": 1798729387183
-    }
-   },
-   {
-    "id": 8,
-    "at_ms": 1798729387183,
-    "level": "ERROR",
-    "type": "alarm_raised",
-    "program": "pgm1",
-    "details": {
-     "code": "not_live",
-     "reason": "the outputs show the slate (contingency mode Auto)",
-     "severity": "critical",
-     "since_ms": 1798729387183
-    }
-   },
-   {
-    "id": 9,
-    "at_ms": 1798729387204,
+    "at_ms": 1798732326630,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -119,8 +93,34 @@
     }
    },
    {
+    "id": 8,
+    "at_ms": 1798732326648,
+    "level": "ERROR",
+    "type": "alarm_raised",
+    "program": "pgm1",
+    "details": {
+     "code": "input_lost",
+     "reason": "no pictures arrive from the input",
+     "severity": "critical",
+     "since_ms": 1798732326648
+    }
+   },
+   {
+    "id": 9,
+    "at_ms": 1798732326648,
+    "level": "ERROR",
+    "type": "alarm_raised",
+    "program": "pgm1",
+    "details": {
+     "code": "not_live",
+     "reason": "the outputs show the slate (contingency mode Auto)",
+     "severity": "critical",
+     "since_ms": 1798732326648
+    }
+   },
+   {
     "id": 10,
-    "at_ms": 1798729396998,
+    "at_ms": 1798732327501,
     "level": "INFO",
     "type": "contingency",
     "program": "pgm1",
@@ -131,51 +131,134 @@
    },
    {
     "id": 11,
-    "at_ms": 1798729399586,
+    "at_ms": 1798732329851,
     "level": "INFO",
     "type": "alarm_cleared",
     "program": "pgm1",
     "details": {
      "code": "input_lost",
-     "duration_ms": 9457,
+     "duration_ms": 265,
      "reason": "no pictures arrive from the input",
      "severity": "critical",
-     "since_ms": 1798729387183
+     "since_ms": 1798732326648
     }
    },
    {
     "id": 12,
-    "at_ms": 1798729399904,
+    "at_ms": 1798732330377,
     "level": "INFO",
     "type": "alarm_cleared",
     "program": "pgm1",
     "details": {
      "code": "not_live",
-     "duration_ms": 9982,
+     "duration_ms": 793,
      "reason": "the outputs show the slate (contingency mode Auto)",
      "severity": "critical",
-     "since_ms": 1798729387183
+     "since_ms": 1798732326648
     }
    },
    {
     "id": 13,
-    "at_ms": 1798729402845,
-    "level": "INFO",
+    "at_ms": 1798732333306,
+    "level": "WARN",
     "type": "command_forwarded",
     "program": "pgm1",
     "details": {
      "command": {
-      "action": "stop",
-      "command": "destination",
-      "id": "rtmp"
+      "command": "set_audio_mapping",
+      "update": {
+       "destinations": [
+        {
+         "id": "srt",
+         "tracks": [
+          {
+           "L": [
+            {
+             "channel": 1,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 2,
+             "gain_db": 0.0
+            }
+           ]
+          },
+          {
+           "L": [
+            {
+             "channel": 3,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 4,
+             "gain_db": 0.0
+            }
+           ]
+          },
+          {
+           "L": [
+            {
+             "channel": 5,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 6,
+             "gain_db": 0.0
+            }
+           ]
+          },
+          {
+           "L": [
+            {
+             "channel": 7,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 8,
+             "gain_db": 0.0
+            }
+           ]
+          }
+         ]
+        }
+       ],
+       "if_revision": "read-too-long-ago",
+       "ramp_ms": 20
+      }
      },
-     "error": null,
+     "error": "the audio mapping changed since it was read: read it again",
+     "operator": "ana",
      "program": "pgm1"
     }
    },
    {
     "id": 14,
-    "at_ms": 1798729402854,
+    "at_ms": 1798732333315,
+    "level": "INFO",
+    "type": "command_forwarded",
+    "program": "pgm1",
+    "details": {
+     "command": {
+      "action": "stop",
+      "command": "destination",
+      "id": "rtmp"
+     },
+     "error": null,
+     "operator": "ana",
+     "program": "pgm1"
+    }
+   },
+   {
+    "id": 15,
+    "at_ms": 1798732333323,
     "level": "INFO",
     "type": "command_forwarded",
     "program": "pgm1",
@@ -186,12 +269,92 @@
       "id": "rtmp"
      },
      "error": null,
+     "operator": "ana",
      "program": "pgm1"
     }
    },
    {
-    "id": 15,
-    "at_ms": 1798729402838,
+    "id": 16,
+    "at_ms": 1798732333303,
+    "level": "INFO",
+    "type": "command",
+    "program": "pgm1",
+    "details": {
+     "request": {
+      "command": "set_audio_mapping",
+      "update": {
+       "destinations": [
+        {
+         "id": "srt",
+         "tracks": [
+          {
+           "L": [
+            {
+             "channel": 1,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 2,
+             "gain_db": 0.0
+            }
+           ]
+          },
+          {
+           "L": [
+            {
+             "channel": 3,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 4,
+             "gain_db": 0.0
+            }
+           ]
+          },
+          {
+           "L": [
+            {
+             "channel": 5,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 6,
+             "gain_db": 0.0
+            }
+           ]
+          },
+          {
+           "L": [
+            {
+             "channel": 7,
+             "gain_db": 0.0
+            }
+           ],
+           "R": [
+            {
+             "channel": 8,
+             "gain_db": 0.0
+            }
+           ]
+          }
+         ]
+        }
+       ],
+       "if_revision": "read-too-long-ago",
+       "ramp_ms": 20
+      }
+     }
+    }
+   },
+   {
+    "id": 17,
+    "at_ms": 1798732333308,
     "level": "INFO",
     "type": "command",
     "program": "pgm1",
@@ -204,8 +367,8 @@
     }
    },
    {
-    "id": 16,
-    "at_ms": 1798729402847,
+    "id": 18,
+    "at_ms": 1798732333317,
     "level": "INFO",
     "type": "command",
     "program": "pgm1",
@@ -218,8 +381,8 @@
     }
    },
    {
-    "id": 17,
-    "at_ms": 1798729402865,
+    "id": 19,
+    "at_ms": 1798732333329,
     "level": "WARN",
     "type": "destination_state",
     "program": "pgm1",
@@ -228,14 +391,14 @@
      "status": {
       "attempt": 1,
       "last_error_redacted": "rtmp2sink0: Connection error: connection closed remotely (../gst/rtmp2/gstrtmp2sink.c(1123): error_callback (): /GstPipeline:pipeline1/GstRtmp2Sink:rtmp2sink0:\ndomain g-io-error-quark, code 44)",
-      "next_retry_ms": 452,
+      "next_retry_ms": 464,
       "state": "reconnecting"
      }
     }
    },
    {
-    "id": 18,
-    "at_ms": 1798729402865,
+    "id": 20,
+    "at_ms": 1798732333330,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -247,37 +410,8 @@
     }
    },
    {
-    "id": 19,
-    "at_ms": 1798729402865,
-    "level": "INFO",
-    "type": "destination_state",
-    "program": "pgm1",
-    "details": {
-     "destination": "rtmp",
-     "status": {
-      "state": "connecting"
-     }
-    }
-   },
-   {
-    "id": 20,
-    "at_ms": 1798729402866,
-    "level": "WARN",
-    "type": "destination_state",
-    "program": "pgm1",
-    "details": {
-     "destination": "rtmp",
-     "status": {
-      "attempt": 1,
-      "last_error_redacted": "rtmp2sink1: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline2/GstRtmp2Sink:rtmp2sink1)",
-      "next_retry_ms": 472,
-      "state": "reconnecting"
-     }
-    }
-   },
-   {
     "id": 21,
-    "at_ms": 1798729403338,
+    "at_ms": 1798732333330,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -290,60 +424,23 @@
    },
    {
     "id": 22,
-    "at_ms": 1798729403340,
+    "at_ms": 1798732333330,
     "level": "WARN",
     "type": "destination_state",
     "program": "pgm1",
     "details": {
      "destination": "rtmp",
      "status": {
-      "attempt": 2,
-      "last_error_redacted": "rtmp2sink2: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline3/GstRtmp2Sink:rtmp2sink2)",
-      "next_retry_ms": 1144,
+      "attempt": 1,
+      "last_error_redacted": "rtmp2sink1: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline2/GstRtmp2Sink:rtmp2sink1)",
+      "next_retry_ms": 582,
       "state": "reconnecting"
      }
     }
    },
    {
     "id": 23,
-    "at_ms": 1798729403572,
-    "level": "ERROR",
-    "type": "alarm_raised",
-    "program": "pgm1",
-    "details": {
-     "code": "input_lost",
-     "reason": "no pictures arrive from the input",
-     "severity": "critical",
-     "since_ms": 1798729403572
-    }
-   },
-   {
-    "id": 24,
-    "at_ms": 1798729404065,
-    "level": "WARN",
-    "type": "contingency",
-    "program": "pgm1",
-    "details": {
-     "on_air": "slate",
-     "switches": 2
-    }
-   },
-   {
-    "id": 25,
-    "at_ms": 1798729404106,
-    "level": "ERROR",
-    "type": "alarm_raised",
-    "program": "pgm1",
-    "details": {
-     "code": "not_live",
-     "reason": "the outputs show the slate (contingency mode Auto)",
-     "severity": "critical",
-     "since_ms": 1798729404106
-    }
-   },
-   {
-    "id": 26,
-    "at_ms": 1798729404484,
+    "at_ms": 1798732333912,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -355,8 +452,74 @@
     }
    },
    {
+    "id": 24,
+    "at_ms": 1798732333913,
+    "level": "WARN",
+    "type": "destination_state",
+    "program": "pgm1",
+    "details": {
+     "destination": "rtmp",
+     "status": {
+      "attempt": 2,
+      "last_error_redacted": "rtmp2sink2: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline3/GstRtmp2Sink:rtmp2sink2)",
+      "next_retry_ms": 1166,
+      "state": "reconnecting"
+     }
+    }
+   },
+   {
+    "id": 25,
+    "at_ms": 1798732334046,
+    "level": "ERROR",
+    "type": "alarm_raised",
+    "program": "pgm1",
+    "details": {
+     "code": "input_lost",
+     "reason": "no pictures arrive from the input",
+     "severity": "critical",
+     "since_ms": 1798732334046
+    }
+   },
+   {
+    "id": 26,
+    "at_ms": 1798732334519,
+    "level": "WARN",
+    "type": "contingency",
+    "program": "pgm1",
+    "details": {
+     "on_air": "slate",
+     "switches": 2
+    }
+   },
+   {
     "id": 27,
-    "at_ms": 1798729404485,
+    "at_ms": 1798732334582,
+    "level": "ERROR",
+    "type": "alarm_raised",
+    "program": "pgm1",
+    "details": {
+     "code": "not_live",
+     "reason": "the outputs show the slate (contingency mode Auto)",
+     "severity": "critical",
+     "since_ms": 1798732334582
+    }
+   },
+   {
+    "id": 28,
+    "at_ms": 1798732335080,
+    "level": "INFO",
+    "type": "destination_state",
+    "program": "pgm1",
+    "details": {
+     "destination": "rtmp",
+     "status": {
+      "state": "connecting"
+     }
+    }
+   },
+   {
+    "id": 29,
+    "at_ms": 1798732335081,
     "level": "WARN",
     "type": "destination_state",
     "program": "pgm1",
@@ -365,14 +528,14 @@
      "status": {
       "attempt": 3,
       "last_error_redacted": "rtmp2sink3: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline4/GstRtmp2Sink:rtmp2sink3)",
-      "next_retry_ms": 1782,
+      "next_retry_ms": 1723,
       "state": "reconnecting"
      }
     }
    },
    {
-    "id": 28,
-    "at_ms": 1798729406068,
+    "id": 30,
+    "at_ms": 1798732336540,
     "level": "WARN",
     "type": "ingest_session_ended",
     "program": "pgm1",
@@ -383,8 +546,8 @@
     }
    },
    {
-    "id": 29,
-    "at_ms": 1798729406218,
+    "id": 31,
+    "at_ms": 1798732336665,
     "level": "ERROR",
     "type": "alarm_raised",
     "program": "pgm1",
@@ -393,41 +556,12 @@
      "destination": "rtmp",
      "reason": "rtmp2sink3: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline4/GstRtmp2Sink:rtmp2sink3)",
      "severity": "critical",
-     "since_ms": 1798729403055
-    }
-   },
-   {
-    "id": 30,
-    "at_ms": 1798729406268,
-    "level": "INFO",
-    "type": "destination_state",
-    "program": "pgm1",
-    "details": {
-     "destination": "rtmp",
-     "status": {
-      "state": "connecting"
-     }
-    }
-   },
-   {
-    "id": 31,
-    "at_ms": 1798729406269,
-    "level": "WARN",
-    "type": "destination_state",
-    "program": "pgm1",
-    "details": {
-     "destination": "rtmp",
-     "status": {
-      "attempt": 4,
-      "last_error_redacted": "rtmp2sink4: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline5/GstRtmp2Sink:rtmp2sink4)",
-      "next_retry_ms": 2281,
-      "state": "reconnecting"
-     }
+     "since_ms": 1798732333542
     }
    },
    {
     "id": 32,
-    "at_ms": 1798729408551,
+    "at_ms": 1798732336804,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -440,23 +574,23 @@
    },
    {
     "id": 33,
-    "at_ms": 1798729408553,
+    "at_ms": 1798732336806,
     "level": "WARN",
     "type": "destination_state",
     "program": "pgm1",
     "details": {
      "destination": "rtmp",
      "status": {
-      "attempt": 5,
-      "last_error_redacted": "rtmp2sink5: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline6/GstRtmp2Sink:rtmp2sink5)",
-      "next_retry_ms": 2052,
+      "attempt": 4,
+      "last_error_redacted": "rtmp2sink4: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline5/GstRtmp2Sink:rtmp2sink4)",
+      "next_retry_ms": 2169,
       "state": "reconnecting"
      }
     }
    },
    {
     "id": 34,
-    "at_ms": 1798729410399,
+    "at_ms": 1798732338975,
     "level": "INFO",
     "type": "destination_state",
     "program": "pgm1",
@@ -469,23 +603,23 @@
    },
    {
     "id": 35,
-    "at_ms": 1798729410401,
+    "at_ms": 1798732338975,
     "level": "WARN",
     "type": "destination_state",
     "program": "pgm1",
     "details": {
      "destination": "rtmp",
      "status": {
-      "attempt": 6,
-      "last_error_redacted": "rtmp2sink6: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline7/GstRtmp2Sink:rtmp2sink6)",
-      "next_retry_ms": 1977,
+      "attempt": 5,
+      "last_error_redacted": "rtmp2sink5: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline6/GstRtmp2Sink:rtmp2sink5)",
+      "next_retry_ms": 2083,
       "state": "reconnecting"
      }
     }
    },
    {
     "id": 36,
-    "at_ms": 1798729411093,
+    "at_ms": 1798732341275,
     "level": "ERROR",
     "type": "engine_unreachable",
     "program": "pgm1",
@@ -496,7 +630,7 @@
    },
    {
     "id": 37,
-    "at_ms": 1798729411094,
+    "at_ms": 1798732341276,
     "level": "ERROR",
     "type": "alarm_raised",
     "program": "pgm1",
@@ -505,7 +639,7 @@
      "program": "pgm1",
      "reason": "engine unreachable: client error (Connect): tcp connect error: Connection refused (os error 111)",
      "severity": "critical",
-     "since_ms": 1798729411093
+     "since_ms": 1798732341275
     }
    }
   ],

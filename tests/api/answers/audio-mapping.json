@@ -4,6 +4,7 @@
  "status": 200,
  "body": {
   "storage": "saved",
+  "revision": "ac3f4bd603cd2dc2",
   "destinations": [
    {
     "id": "srt",

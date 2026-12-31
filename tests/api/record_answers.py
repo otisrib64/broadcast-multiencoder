@@ -26,7 +26,8 @@ PROGRAM = "/api/v1/programs/pgm1"
 def record(name: str, method: str, path: str, body: dict | None = None, token: str = TOKEN) -> None:
     request = urllib.request.Request(
         f"http://127.0.0.1:{PORT}{path}", method=method, data=json.dumps(body).encode() if body else None,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                 "X-BME-Operator": "ana"})
     try:
         with urllib.request.urlopen(request, timeout=8) as response:
             status, text = response.status, response.read()
@@ -52,6 +53,9 @@ def main() -> None:
         record("program-config", "GET", f"{PROGRAM}/config")
         record("program-info", "GET", f"{PROGRAM}/info")
         record("audio-mapping", "GET", f"{PROGRAM}/audio/mapping")
+        mapping = json.loads((ANSWERS / "audio-mapping.json").read_text())["body"]
+        edit = {"destinations": mapping["destinations"][:1], "if_revision": "read-too-long-ago"}
+        record("error-409-mapping", "PUT", f"{PROGRAM}/audio/mapping", edit)
         record("error-401", "GET", "/api/v1/programs", token="x" * 20)
         record("error-404-destination", "POST", f"{PROGRAM}/destinations/nope/stop")
         record("error-422-field", "PATCH", f"{PROGRAM}/delays", {"video": 3})

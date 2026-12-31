@@ -1,0 +1,9 @@
+{
+ "method": "PUT",
+ "path": "/api/v1/programs/pgm1/audio/mapping",
+ "status": 409,
+ "body": {
+  "code": "mapping_changed",
+  "error": "the audio mapping changed since it was read: read it again"
+ }
+}

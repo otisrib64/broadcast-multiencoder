@@ -184,6 +184,7 @@ paths:
                 - id: pgm1
                   name: E2E
                   channel_count: 8
+                  channels: { "1": Stadium L, "2": Stadium R, "5": Commentary }
                   destinations:
                     - id: srt
                       protocol: srt
@@ -256,6 +257,7 @@ paths:
                         - -19.985916
                       audio_mapping:
                         storage: saved
+                        revision: 6d0c1f0a9be2b471
                         destinations:
                           - id: srt
                             tracks:
@@ -369,6 +371,7 @@ paths:
                   - id: pgm1
                     name: E2E
                     channel_count: 8
+                    channels: { "1": Stadium L, "2": Stadium R, "5": Commentary }
                     destinations:
                       - id: srt
                         protocol: srt
@@ -441,6 +444,7 @@ paths:
                           - -19.985916
                         audio_mapping:
                           storage: saved
+                          revision: 6d0c1f0a9be2b471
                           destinations:
                             - id: srt
                               tracks:
@@ -581,6 +585,7 @@ paths:
                               ramp_ms: 200
                               track: 0
                           error: null
+                          operator: ana
                           program: pgm1
                       - id: 25
                         at_ms: 1798713746842
@@ -805,6 +810,7 @@ paths:
                     id: pgm1
                     name: E2E
                     channel_count: 8
+                    channels: { "1": Stadium L, "2": Stadium R, "5": Commentary }
                     destinations:
                       - id: srt
                         protocol: srt
@@ -869,6 +875,7 @@ paths:
                         audio_peak_dbfs: [-19.9884, -19.995577, -19.996925, -20.007122, -20.003614, -19.993011, -19.98719, -19.985916]
                         audio_mapping:
                           storage: saved
+                          revision: 6d0c1f0a9be2b471
                           destinations:
                             - id: srt
                               tracks:
@@ -899,6 +906,7 @@ paths:
                     id: pgm1
                     name: E2E
                     channel_count: 8
+                    channels: { "1": Stadium L, "2": Stadium R, "5": Commentary }
                     destinations:
                       - id: srt
                         protocol: srt
@@ -918,6 +926,7 @@ paths:
                     id: pgm1
                     name: E2E
                     channel_count: 8
+                    channels: { "1": Stadium L, "2": Stadium R, "5": Commentary }
                     destinations:
                       - id: srt
                         protocol: srt
@@ -1075,6 +1084,7 @@ paths:
     post:
       operationId: startProgram
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Put every destination on air
       description: |
         Clears saved operator stops and asks every destination to start. The engine waits up to
@@ -1094,6 +1104,7 @@ paths:
     post:
       operationId: stopProgram
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Take every destination off air until started again
       description: |
         Marks every destination as operator-stopped and takes them off air. Ingest and encoding
@@ -1116,6 +1127,7 @@ paths:
     post:
       operationId: commandDestination
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Start, stop, or reconnect one destination
       description: |
         - `start`: clears the operator stop for this destination and starts it.
@@ -1141,6 +1153,7 @@ paths:
     post:
       operationId: setProgramContingency
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Force the slate or live input, or return to automatic failover
       description: |
         Switches between `auto`, `force_slate` (standby image, or black if none is configured), and
@@ -1180,6 +1193,7 @@ paths:
     patch:
       operationId: setProgramDelays
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Set post-encode video and audio delays
       description: |
         Applies independent delays to encoded access units (one coded video frame or audio block;
@@ -1217,6 +1231,7 @@ paths:
     patch:
       operationId: setProgramOutputBuffer
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Turn the output pacing buffer on or off
       description: |
         Controls the post-encode buffer that holds access units until a fixed schedule time to
@@ -1262,6 +1277,7 @@ paths:
     patch:
       operationId: setAudioGain
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Adjust or mute one audio channel gain on air
       description: |
         Updates one discrete mono program channel feeding the left (`1`) or right (`2`) side of a
@@ -1315,6 +1331,7 @@ paths:
               schema: { $ref: "#/components/schemas/AudioMapping" }
               example:
                 storage: saved
+                revision: 6d0c1f0a9be2b471
                 destinations:
                   - id: srt
                     tracks:
@@ -1337,13 +1354,17 @@ paths:
     put:
       operationId: replaceAudioMapping
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Atomically replace the audio mapping of listed destinations
       description: |
         Replaces all tracks of each destination in `destinations`; omitted destinations keep their
         current mixes. Validation is atomic: if any entry fails, nothing changes.
 
-        Strict fields: send only `{ "destinations": [...] }` and optional `ramp_ms` (default 20 ms).
-        Omit `storage` from `GET` and omit `name`, `codec`, and `bitrate_kbps` from program YAML
+        Send the `revision` that you read as `if_revision`, so that an edit made by somebody else in
+        between is not lost: the answer is then HTTP 409 and nothing changes.
+
+        Strict fields: send only `destinations` and the optional `if_revision` and `ramp_ms`.
+        Omit `storage` and `revision` from `GET` and omit `name`, `codec`, and `bitrate_kbps` from program YAML
         (unknown fields return HTTP 422). Each track requires uppercase `L` and `R` (`[]` means
         silence) and must match the destination's fixed track count. Duplicate destination IDs or
         duplicate channels on the same side fail with HTTP 422. Because persistence runs
@@ -1354,6 +1375,7 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/AudioMappingUpdate" }
             example:
+              if_revision: 6d0c1f0a9be2b471
               destinations:
                 - id: rtmp
                   tracks:
@@ -1366,6 +1388,7 @@ paths:
         "403": { $ref: "#/components/responses/Error403" }
         "404": { $ref: "#/components/responses/Error404ProgramOrDestination" }
         "405": { $ref: "#/components/responses/Error405" }
+        "409": { $ref: "#/components/responses/Error409Mapping" }
         "413": { $ref: "#/components/responses/Error413" }
         "415": { $ref: "#/components/responses/Error415" }
         "422": { $ref: "#/components/responses/Error422AudioMapping" }
@@ -1374,6 +1397,7 @@ paths:
     delete:
       operationId: resetAudioMapping
       tags: [commands]
+      parameters: [{ $ref: "#/components/parameters/Operator" }]
       summary: Reset the audio mapping to the program file
       description: |
         Restores every destination to the mapping declared in the program file using a 20 ms ramp
@@ -1397,6 +1421,13 @@ components:
         Value of `BME_API_TOKEN` (minimum 16 printable ASCII characters, no spaces). When unset
         (loopback bind only), omit this header; non-loopback `Host` or `Origin` headers receive 403.
   parameters:
+    Operator:
+      name: X-BME-Operator
+      in: header
+      required: false
+      schema: { type: string, minLength: 1, maxLength: 64 }
+      example: ana
+      description: Who sends the command, for the event `command_forwarded`. UTF-8. Nobody checks it, so the server of the dashboard must fill it in from its own login.
     Program:
       name: id
       in: path
@@ -1452,6 +1483,7 @@ components:
             id: pgm1
             name: E2E
             channel_count: 8
+            channels: { "1": Stadium L, "2": Stadium R, "5": Commentary }
             destinations:
               - id: srt
                 protocol: srt
@@ -1516,6 +1548,7 @@ components:
                 audio_peak_dbfs: [-19.996357, -20.005186, -19.998478, -19.993532, -20.009157, -19.980703, -19.996002, -19.99369]
                 audio_mapping:
                   storage: saved
+                  revision: 6d0c1f0a9be2b471
                   destinations:
                     - id: srt
                       tracks:
@@ -1557,6 +1590,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "Failed to parse the request body as JSON: key must be a string at line 1 column 2"
+            code: bad_request
     Error400WsUpgrade:
       description: Missing or invalid WebSocket upgrade headers.
       content:
@@ -1569,6 +1603,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "missing or invalid bearer token"
+            code: unauthorized
     Error403:
       description: Without `BME_API_TOKEN`, `Host` or `Origin` (including `"null"`) failed the loopback check. Also returned on non-loopback `OPTIONS` preflight requests with no CORS headers.
       content:
@@ -1576,6 +1611,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "without BME_API_TOKEN, only local clients are accepted"
+            code: not_local
     Error404Program:
       description: Unknown program ID.
       content:
@@ -1583,6 +1619,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "program 'nope' not found"
+            code: program_not_found
     Error404ProgramOrDestination:
       description: Unknown program ID or unknown destination ID (checked against control's local config before engine lookup).
       content:
@@ -1593,10 +1630,12 @@ components:
               summary: Unknown program ID
               value:
                 error: "program 'nope' not found"
+                code: program_not_found
             destination_not_found:
               summary: Unknown destination ID
               value:
                 error: "destination 'nope' not found in program 'pgm1'"
+                code: program_not_found
     Error405:
       description: HTTP method not allowed for this route. Includes an `Allow` header listing accepted methods.
       headers:
@@ -1608,14 +1647,23 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "Method Not Allowed"
+            code: method_not_allowed
     Error405Plain:
       description: HTTP method not allowed (`/healthz` is outside auth middleware, so the error is not JSON-wrapped).
       headers:
         Allow:
           description: Comma-separated HTTP methods accepted by this route (for example `GET,HEAD`).
           schema: { type: string }
+    Error409Mapping:
+      description: Somebody else changed the mapping since `if_revision` was read. Nothing changed. Read the mapping again, show the difference, and let the operator decide.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          example:
+            error: "the audio mapping changed since it was read: read it again"
+            code: mapping_changed
     Error413:
-      description: 'Request body exceeds 1 MiB (1,048,576 bytes). All `4xx` responses on protected routes (including `413` and `429`) are guaranteed to be wrapped as JSON `{"error": "..."}`; only `/healthz` is unwrapped.'
+      description: 'Request body exceeds 1 MiB (1,048,576 bytes). All `4xx` responses on protected routes (including `413` and `429`) are guaranteed to be wrapped as JSON `{"error": "...", "code": "..."}`; only `/healthz` is unwrapped.'
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -1626,6 +1674,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "Expected request with `Content-Type: application/json`"
+            code: not_json
     Error422DeserOnly:
       description: Valid JSON failed deserialization on `bme-control` (missing required field, wrong type, invalid enum, or unknown field).
       content:
@@ -1638,6 +1687,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "engine rejected the command: invalid video delay 60000ms: must be in 0..=10000ms"
+            code: command_rejected
     Error422OutputBuffer:
       description: Valid JSON failed deserialization on `bme-control` or the engine rejected the output buffer update.
       content:
@@ -1645,6 +1695,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "engine rejected the command: invalid 'output_buffer.ms': must be in 20..=2000"
+            code: command_rejected
     Error422AudioMapping:
       description: Valid JSON failed deserialization on `bme-control` or the engine rejected the audio mapping update.
       content:
@@ -1652,6 +1703,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "engine rejected the command: invalid 'destinations': empty"
+            code: command_rejected
     Error422Gain:
       description: Valid JSON failed deserialization on `bme-control` or the engine rejected the gain update.
       content:
@@ -1662,10 +1714,12 @@ components:
               summary: "Missing required `ramp_ms`"
               value:
                 error: "Failed to deserialize the JSON body into the target type: missing field `ramp_ms` at line 1 column 98"
+                code: invalid_body
             gain_out_of_range:
               summary: Engine rejection for `gain_db > 24`
               value:
                 error: "engine rejected the command: invalid 'gain_db': 90 dB must be finite and <= 24 dB"
+                code: command_rejected
     Error422EngineMismatch:
       description: Engine rejected the destination ID (only possible if engine config differs from control's local config).
       content:
@@ -1673,6 +1727,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "engine rejected the command: invalid 'destination': unknown 'dest'"
+            code: command_rejected
     Error429:
       description: Reader limit reached (64 concurrent WebSocket readers or 64 concurrent SSE readers). Back off and consolidate subscribers.
       content:
@@ -1680,6 +1735,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "Too Many Requests"
+            code: too_many_readers
     Error502:
       description: |
         Engine unreachable, timed out (1 s reads, 1 s check + 3 s commands), exceeded 4 MiB, answered
@@ -1690,6 +1746,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "engine unreachable: client error (Connect): tcp connect error: Connection refused (os error 111)"
+            code: engine_unreachable
     Error503:
       description: Program config is loaded, but no `--engine` URL was configured for it.
       content:
@@ -1697,6 +1754,7 @@ components:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
           example:
             error: "program 'pgm1' has no engine address configured"
+            code: engine_not_configured
 
   schemas:
     RunId:
@@ -1772,11 +1830,24 @@ components:
         codec: { $ref: "#/components/schemas/VideoCodec" }
     ErrorResponse:
       type: object
-      required: [error]
+      required: [error, code]
       properties:
         error:
           type: string
-          description: Human-readable failure message with known secrets redacted. Show verbatim in an error banner or toast.
+          description: Reason in English, for people. It may be reworded. Known secrets are removed.
+        code:
+          type: string
+          description: |
+            Never reworded within v1, so a program can decide or translate by it. More may come.
+            - `mapping_changed`: read the audio mapping again
+            - `command_rejected`: the engine refused a value
+            - `invalid_body`: a field is missing, unknown, or of another type
+            - `bad_request`: the JSON, the path, the query, or a header cannot be read
+            - `program_not_found`, `destination_not_found`
+            - `engine_unreachable`: read the state before you try again
+            - `engine_not_configured`
+            - `unauthorized`, `not_local`
+            - `method_not_allowed`, `body_too_large`, `not_json`, `too_many_readers`
 
     # Program configuration (GET /api/v1/programs/{id}/config)
     ProgramConfig:
@@ -2302,6 +2373,9 @@ components:
           maximum: 5000
           default: 20
           description: Crossfade duration in ms (`0`–`5000`). Defaults to `20`.
+        if_revision:
+          type: string
+          description: The `revision` that you read. If the mapping is another by now, nothing changes and the answer is HTTP 409. Without it, the last edit wins. An engine older than this field answers HTTP 422.
         destinations:
           type: array
           minItems: 1
@@ -2354,7 +2428,7 @@ components:
     # Live program state
     Program:
       type: object
-      required: [id, name, channel_count, destinations, engine]
+      required: [id, name, channel_count, channels, destinations, engine]
       properties:
         id: { $ref: "#/components/schemas/Identifier" }
         name:
@@ -2366,6 +2440,10 @@ components:
           minimum: 2
           maximum: 64
           description: Declared discrete mono audio bus channels (highest named or mapped channel, minimum 2).
+        channels:
+          type: object
+          additionalProperties: { type: string }
+          description: Names of the channels by number (`"1"` is the first), from the local control config. Channels without a name are absent. Available even when the engine is offline.
         destinations:
           type: array
           items: { $ref: "#/components/schemas/DestinationSummary" }
@@ -2882,9 +2960,12 @@ components:
     # Audio mapping responses (GET /api/v1/programs/{id}/audio/mapping & EngineStatus.audio_mapping)
     AudioMapping:
       type: object
-      required: [storage, destinations]
+      required: [storage, revision, destinations]
       properties:
         storage: { $ref: "#/components/schemas/Storage" }
+        revision:
+          type: string
+          description: Changes whenever a channel or a gain does. Send it back as `if_revision`. The same mapping has the same revision, also after a restart. Empty from an engine older than this field.
         destinations: { $ref: "#/components/schemas/AudioDestinations" }
     AudioDestinations:
       type: array
@@ -3009,7 +3090,7 @@ components:
             - `stray_timestamp`: `{pid, ahead_ms}`
             - `output_late`: an `OutputBufferStatus`, at most one every 10 s
             - `command`: `{request}`, as the engine received it. `request.command` is `start`, `stop`, `set_contingency`, `set_delays`, `set_output_buffer`, `set_gain`, `set_audio_mapping`, `reset_audio_mapping`, or `destination`
-            - `command_forwarded`: `{program, command, error}`, as the control service sent it; `error` is `null` when it was accepted
+            - `command_forwarded`: `{program, command, operator, error}`, as the control service sent it. `error` is `null` when it was accepted, `operator` when nobody was named
             - `control_started`: `{address, programs, engines}`
             - `engine_online`: `{program}`
             - `engine_unreachable`, `events_unavailable`: `{program, error}`

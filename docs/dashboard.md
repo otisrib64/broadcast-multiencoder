@@ -24,7 +24,7 @@ A browser cannot use the API directly when it has a token:
 - `bme-control` sends no CORS headers, so a page from another address cannot read the answers.
 - A browser cannot add the token to a WebSocket or an event stream, and the token is never accepted in the address.
 
-Your server adds the token, passes on only the paths that you chose, and is the place for user accounts and HTTPS. `bme-control` has one token for everybody and does not know who sent a command. [server.mjs](../examples/api/server.mjs) does this in some 140 lines.
+Your server adds the token, passes on only the paths that you chose, and is the place for user accounts and HTTPS. `bme-control` has one token for everybody. To know later who sent a command, let your server add the name of the user in the header `X-BME-Operator`: it appears in the event `command_forwarded`. [server.mjs](../examples/api/server.mjs) does this in some 140 lines.
 
 ## 2. Fill the first screen
 
@@ -39,6 +39,7 @@ curl -H "$AUTH" $API/programs
   "id": "pgm1",
   "name": "Main program",
   "channel_count": 8,
+  "channels": {"1": "Stadium L", "2": "Stadium R", "5": "Commentary"},
   "destinations": [{"id": "rtmp", "protocol": "rtmp", "video_bitrate_kbps": 6000, "transport_bitrate_kbps": null}],
   "engine": {
     "link": "online",
@@ -76,7 +77,7 @@ Four traps:
 - **With automatic recovery, `force_live` without input repeats the last picture**, and the slate and freeze fields are both `false`. Never show green while `ingest_health` is `lost`.
 - **`since_ms` has two meanings.** In `ingest_health` it is how long the loss lasts. In `alarms` and in `engine` it is the moment it began, in Unix milliseconds.
 
-The names of the channels are in `GET /programs/{id}/config`, under `channels`. Ask once and keep them: this request goes to the engine, and fails while the engine is away.
+`channels` has the names of the sound channels, also while the engine is away. A channel without a name is not there: show its number.
 
 ## 3. Keep it current
 
@@ -143,6 +144,8 @@ The answer is the program, as in step 2. Three rules:
 | `audio/matrix` | No | Harmless | See below |
 | `audio/mapping`, `PUT` and `DELETE` | Yes | Harmless | See below |
 
+**When a command is refused,** the answer has an `error` in English, for people, and a `code` that never changes, for your program: `{"error": "program 'x' not found", "code": "program_not_found"}`. Translate by the `code`, and show the `error` for one that you do not know. [All codes](api.md#http-responses).
+
 ## 6. Sound
 
 **Bars.** `audio_peak_dbfs` has the level of each channel before the mix of each destination. 0 is the maximum and −120 is silence. Draw from −60 to 0, or everything looks loud. With one reading per second you see that there is sound and about how much; it is not a meter for measuring. If `liveness.audio_clipped_samples_total` grows, the mix of some destination is too loud even with the bars in green.
@@ -160,10 +163,10 @@ Every field is required, except `track`. `output_channel` is 1 for left and 2 fo
 
 ```bash
 curl -X PUT -H "$AUTH" -H 'Content-Type: application/json' $API/programs/pgm1/audio/mapping \
-  -d '{"destinations": [{"id": "rtmp", "tracks": [{"L": [{"channel": 3, "gain_db": 0}], "R": [{"channel": 4, "gain_db": 0}]}]}]}'
+  -d '{"if_revision": "6d0c1f0a9be2b471", "destinations": [{"id": "rtmp", "tracks": [{"L": [{"channel": 3, "gain_db": 0}], "R": [{"channel": 4, "gain_db": 0}]}]}]}'
 ```
 
-Each destination in the list gets a completely new mapping, and `[]` is silence. Read again right before you edit: if two people save, the last one wins and nobody is told.
+Each destination in the list gets a completely new mapping, and `[]` is silence. `if_revision` is the `revision` that came with the `GET`. If somebody else changed the sound in between, nothing changes and the answer is 409 with the code `mapping_changed`: read again, show what is different, and let the operator decide. Without `if_revision`, the last one wins and nobody is told.
 
 ## 7. Messages when something breaks
 

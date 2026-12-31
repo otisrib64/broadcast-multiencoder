@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bme_core::{CoreError, EngineCommand, EngineStatus, ProgramConfig};
 use bme_service::events::{history, EventPage, EventQuery};
-use bme_service::{protect, ApiToken};
+use bme_service::{error_body, protect, ApiToken, MAPPING_CHANGED};
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 
@@ -53,7 +53,7 @@ async fn command(
     {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error":"program mismatch"})),
+            error_body("program_mismatch", "program mismatch"),
         )
             .into_response();
     }
@@ -70,11 +70,12 @@ async fn command(
             Json(engine.status()).into_response()
         }
         Err(err) => {
-            let code = match err {
-                CoreError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
-                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            let (status, code) = match err {
+                CoreError::ShuttingDown => (StatusCode::SERVICE_UNAVAILABLE, "shutting_down"),
+                CoreError::MappingChanged => (StatusCode::CONFLICT, MAPPING_CHANGED),
+                _ => (StatusCode::UNPROCESSABLE_ENTITY, "command_rejected"),
             };
-            (code, Json(json!({ "error": err.to_string() }))).into_response()
+            (status, error_body(code, &err.to_string())).into_response()
         }
     }
 }
@@ -91,7 +92,7 @@ async fn wait_for_stops(engine: &Engine) {
 /// Mount program routes with optional token checks. When `token` is `None`,
 /// `protect` still enforces loopback and browser origin checks. The public
 /// health route reports HTTP availability even while the input is down.
-/// `/v1/command` returns 409 on `x-bme-program-id` mismatch, 503 during
+/// `/v1/command` returns 409 on `x-bme-program-id` mismatch or a stale mapping edit, 503 during
 /// shutdown, and 422 on other command errors.
 pub fn router(engine: Arc<Engine>, token: Option<ApiToken>) -> Router {
     let api = Router::new()

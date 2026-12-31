@@ -213,6 +213,7 @@ mod tests {
         let update = AudioMappingUpdate {
             destinations,
             ramp_ms: 0,
+            if_revision: None,
         };
         mapping.updated(&update).unwrap()
     }
@@ -247,6 +248,7 @@ mod tests {
         let update = AudioMappingUpdate {
             destinations: edited,
             ramp_ms: 0,
+            if_revision: None,
         };
         let edited = first.updated(&update).unwrap();
         let (store, mapping) = open(&dir, edited.clone());
