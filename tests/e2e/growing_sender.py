@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""SRT sender that announces its audio tracks one by one, lowest PID last.
-
-A busy encoder does this by accident; each new track rewrites the PMT and renumbers the others.
+"""Send audio tracks one by one over SRT, lowest packet ID last.
+Each new track changes the program map and can shift earlier track numbers.
 Usage: growing_sender.py URI HEIGHT SECONDS
-PMT (Program Map Table) lists the elementary-stream PIDs belonging to an MPEG-TS program.
 """
 from __future__ import annotations
 

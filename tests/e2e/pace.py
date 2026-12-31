@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Receives a transport stream over SRT and prints when each picture arrived and its PTS, in ms.
-
-A process of its own, so that nothing else can disturb the reading. Usage: pace.py <srt uri>
-Reads MPEG-TS 188-byte packets directly from `srtsrc` with a hardcoded 120 ms SRT latency.
+"""Receive SRT and print arrival and display times for each picture in ms.
+Run separately from the engine with a 120 ms receive window.
+Usage: pace.py URI
 """
 from __future__ import annotations
 
@@ -22,9 +21,8 @@ VIDEO_STREAM_IDS: Final[range] = range(0xE0, 0xF0)
 
 
 def picture_pts_ms(packet: bytes) -> float | None:
-    """Returns the 90 kHz video PES PTS in ms for a PUSI packet, or `None` otherwise.
-
-    Blind spot: does not handle the 33-bit PTS wrap (~26.5 h).
+    """Read the picture display time (PTS) in ms, or None if absent.
+    The 33-bit counter wraps after about 26.5 hours.
     """
     starts_unit = packet[1] & 0x40
     header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
@@ -38,10 +36,8 @@ def picture_pts_ms(packet: bytes) -> float | None:
 
 
 def print_pictures(_pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
-    """Pad probe printing `<monotonic_arrival_ms> <video_pts_ms>` for each video PES start in the buffer.
-
-    Blind spot: timestamps arrival of the whole `srtsrc` buffer rather than per
-    frame, and prints PTS (presentation order), so B-frames would appear reordered.
+    """Pictures in the same input buffer share an arrival time.
+    Display times can go backward when the encoder reorders pictures.
     """
     now_ms = time.monotonic() * 1000
     buffer = info.get_buffer()

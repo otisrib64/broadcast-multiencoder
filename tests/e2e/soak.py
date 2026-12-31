@@ -34,7 +34,7 @@ from transport import analyze_timeline, analyze_transport
 SEGMENT_S: Final[float] = 60
 # Interval between engine status, GPU, and host load snapshots (s).
 SAMPLE_S: Final[float] = 30
-# Repeated at the start of the next segment, so that no boundary goes unchecked (bytes; ~2.07 s at 8 Mbps).
+# Repeat the end of each recording so the next check covers the cut.
 OVERLAP_BYTES: Final[int] = 188 * 11_000
 # Maximum number of failing .ts segments copied to --out as evidence.
 MAX_EVIDENCE: Final[int] = 20
@@ -155,10 +155,8 @@ class Station:
                 shutil.copy(path, self.log.out / f"{self.role.name}_{index}.ts")
 
     def _transport_failures(self, path: Path) -> list[str]:
-        """Checks MPEG-TS continuity, PCR gap <= 40.5 ms (tighter than `checks.py`), and DTS steps.
-
-        Checks SRT only (RTMP is not recorded); requires zero continuity errors, zero
-        late PES packets, zero PCR regressions, and DTS steps within `period_ms + 1` ms.
+        """Check SRT packet order and frame timing, allowing at most 40.5 ms
+        between sender clock marks. This test does not record RTMP.
         """
         ts = analyze_transport(path)
         failures = [] if ts.continuity_errors == 0 else [f"{ts.continuity_errors} continuity errors"]
@@ -175,11 +173,7 @@ class Station:
         return failures
 
     def _content_failures(self, path: Path, index: int) -> list[str]:
-        """Checks A/V sync (position 0, within ±`MAX_SYNC_ERROR_MS` = 21 ms) and all channel tones.
-
-        Needs at least three interior marker pairs in a `deep_seconds` slice. Segment 0
-        and segments overlapping recent faults are skipped.
-        """
+        """Compare flashes with beeps on the first channel and check every channel's tone."""
         sample = cut(path, 3, self.deep_seconds, f"deep_{index % 4}.ts")
         # The cut may separate the first or last flash from its beep.
         offsets = measure_offsets(sample)[1:-1]
@@ -289,10 +283,8 @@ def take_sample(stations: list[Station], log: Log, started: float) -> dict[str, 
 
 
 def judge(first: dict[str, dict], last: dict[str, dict], elapsed_s: float, log: Log) -> dict:
-    """Evaluates soak pass/fail from logged problems and counter deltas between `first` and `last`.
-
-    Allows clock-explained frame drops (`expected * 1.2 + 3`) on non-faulty stations and
-    requires zero SRT failures everywhere. RSS, FD count, and clipping are logged only.
+    """Judge the run from recorded problems and changes in counters.
+    Allow for faster sender clocks. Memory, open files and clipping are reported only.
     """
     problems = list(log.problems)
     for role in ROLES:

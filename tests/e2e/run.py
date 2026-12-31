@@ -34,32 +34,26 @@ from rig import (FULL_RANGE_COLOR, PASSPHRASE, STREAM_KEY, TOKEN, CheckFailed, R
 from stall_thread import stall, threads
 from transport import analyze_timeline
 
-# Starting TCP/UDP port for scenario 0; scenario `i` allocates `PORTS_PER_SCENARIO` ports.
 BASE_PORT: Final[int] = 21000
-# Stride of ports per scenario; `rig.py` assigns `+0..+5` (in, srt, api, rtmp, 2 relay ports) and leaves `+6..+9` unused.
+# Leave room for both receivers, the engine API and the network relays.
 PORTS_PER_SCENARIO: Final[int] = 10
-# Up to 30 ms worst-case RTT (2 x (5 + 10) ms): SRT needs 4 RTTs (`docs/outputs-srt-rtmp.md`).
-# Default output window is 120 ms; `rig.py` raises it to 300 ms when `network` is enabled.
+# The relay adds up to 15 ms each way before scheduling overhead.
 BAD_NETWORK: Final[tuple[str, ...]] = ("--loss", "2", "--delay", "5", "--jitter", "10", "--cut-every", "5", "--cut", "30")
-# Duration (s) the encoder thread is frozen in `stuck_encoder` (longer than `ENCODER_STALL_MS` + release limit).
+# Keep the encoder paused past the engine's shutdown deadline.
 STUCK_S: Final[float] = 20
-# Longer than the engine follows the clock through (`DISCONTINUITY_NS` = 1 s), shorter than `NO_BYTES_TIMEOUT_MS` (2 s).
+# Cross the one-second clock reset threshold without hitting the two-second input timeout.
 LONG_STALL_S: Final[float] = 1.5
-# Max exit time (s) for a stuck encoder: 5 s `ENCODER_STALL_MS`, 2 s `RELEASE_LIMIT_AFTER_FAILURE`, plus margin.
+# Allow five seconds to detect the stall, two for release and a safety margin.
 MAX_STUCK_EXIT_S: Final[float] = 10
-# Past one GOP (1.001 s), so a keyframe-aligned cut never includes the switch itself.
+# Wait longer than a group of pictures so the cut starts after the switch.
 SETTLE_S: Final[float] = 1.2
-# Max allowed arrival-minus-PTS spread (ms) when `output_buffer` is enabled.
+# Limit variation in arrival time relative to display time when buffering is on.
 MAX_UNEVEN_PACE_MS: Final[float] = 40.0
-# Duration (s) of each injected disturbance in `steady_pace`.
 STALL_S: Final[float] = 0.15
-# Below this spread (ms), the disturbance never happened and the scenario proves nothing.
+# A smaller spread would leave the disturbance unproven.
 MIN_DISTURBANCE_MS: Final[float] = 70.0
-# Without the buffer an undisturbed signal measures 54 to 59 ms, and one that waits for a sound track 250 to 300 ms.
 MAX_UNBUFFERED_PACE_MS: Final[float] = 100.0
 
-
-# Signal quality and recovery from loss
 
 def baseline(rig: Rig, report: Report) -> None:
     """Starts without input, takes live, and validates every destination end to end."""
@@ -247,8 +241,6 @@ def destination_loss(rig: Rig, report: Report) -> None:
     check_continuous(report, "RTMP last session", recordings[-1], is_dts_recomputed=rig.is_rtmp_dts_recomputed)
 
 
-# Live commands and audio routing
-
 def operator_commands(rig: Rig, report: Report) -> None:
     """Drives every live command and checks its effect on the received signal."""
     capture = on_air(rig)
@@ -328,8 +320,6 @@ def audio_mapping(rig: Rig, report: Report) -> None:
     check_channels(report, "SRT after the restart", restored, expected_positions(shuffled))
     check_tail(report, "SRT after going back to the file", capture, expected_tracks(4), "reset.ts")
 
-
-# Delay, buffering and stalls
 
 def long_delay(rig: Rig, report: Report) -> None:
     """While a longer delay fills up nothing is sent; that must not look like a dead receiver."""
@@ -485,10 +475,8 @@ def stuck_encoder(rig: Rig, report: Report) -> None:
 
 
 def pace_through(rig: Rig, disturb: Callable[[Rig], None]) -> float:
-    """Disturbs the signal five times and returns peak-to-peak `arrival_ms - pts_ms` spread (ms).
-
-    Relies on `pace.py` (buffer-level arrival times, PTS order so B-frames stay 0).
-    Raises `ValueError` if no pictures arrive after the disturbance starts.
+    """Return the spread in arrival time minus display time, in ms.
+    Use pictures in display order so reordering cannot look like uneven delivery.
     """
     started_ms = time.monotonic() * 1000
     for _ in range(5):
@@ -521,8 +509,6 @@ def steady_pace(rig: Rig, report: Report, disturb: Callable[[Rig], None], signal
     report.check("no frame missed its slot", dropped == 0, f"{dropped} frames")
     finish(report, rig)
 
-
-# Missing or unsupported audio
 
 def lost_sound(rig: Rig, report: Report) -> None:
     """Sound that stops under a live picture raises an alarm, for all tracks or for one, and clears it."""
@@ -623,11 +609,9 @@ def unmapped_sound(rig: Rig, report: Report) -> None:
     finish(report, rig)
 
 
-# Isolation between destinations
-
 def failing_neighbour(rig: Rig, report: Report) -> None:
     """A listener whose port is taken must not cost the other destination its regular keyframes."""
-    # Longer than the time between two attempts, or the extra keyframes would hide among the regular ones.
+    # Space retries far enough apart to see extra keyframes.
     rig.config.write_text(rig.config.read_text().replace("gop_frames: 60", "gop_frames: 120"))
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
         taken.bind(("0.0.0.0", rig.srt_port))
@@ -665,8 +649,6 @@ def fade_through_mapping(rig: Rig, report: Report) -> None:
     silent = min(at for at, level in levels if at > last_full and level < SILENCE_DB)
     report.check("the fade takes its time", abs(silent - last_full - 0.9 * fade_s) < 0.3, f"{silent - last_full:.2f} s")
 
-
-# Restart, alarms and events
 
 def kept_off_air(rig: Rig, report: Report) -> None:
     """What the operator stopped stays stopped when the engine restarts, until the operator starts it."""
@@ -772,7 +754,7 @@ def alarms_and_events(rig: Rig, report: Report) -> None:
     rig.wait_for(lambda: ("input_lost", None) in alarms(), 5, "alarm before the first picture")
     rig.start_sender(60)
     rig.wait_live()
-    # Registered with `keeps_state=False` (empty `BME_STATE_DIR`), so `MappingStorage::Disabled` keeps `state_not_saved` active (`crates/core/src/alarms.rs`).
+    # With storage disabled, the unsaved-state alarm remains active.
     rig.wait_for(lambda: alarms() == {("state_not_saved", None)}, 8, "alarms end")
     rig.wait_for(lambda: "input_srt" in rig.status() and "srt" in rig.destination("srt"), 5, "SRT connections measured")
     link = rig.status()["input_srt"]
@@ -817,8 +799,6 @@ def alarms_and_events(rig: Rig, report: Report) -> None:
     report.check("nothing without the token", rig.request("GET", "/v1/events", token="x" * 20)[0] == 401)
     finish(report, rig)
 
-
-# Connection modes and input levels
 
 def waiting_peers(rig: Rig, report: Report) -> None:
     """A silent client must not keep the sender out, and a late receiver must get the present, not the past."""
@@ -876,14 +856,11 @@ def full_range_input(rig: Rig, report: Report) -> None:
                  f"{shown}, expected {tuple(round(e, 1) for e in expected)}")
 
 
-# Scenario selection and command line
-
-# Pair of `(scenario_fn, rig_kwargs)` registered in `scenarios()`.
 Scenario = tuple[Callable[[Rig, Report], None], dict[str, object]]
 
 
 def scenarios(encoder: str) -> dict[str, Scenario]:
-    """Returns the registry of acceptance scenarios supported on `encoder` (`x264`, `openh264`, `nvenc`)."""
+    """Select cases that the chosen encoder can run."""
     # OpenH264 has no B-frames; only x264 encodes fields.
     bframes = 0 if encoder == "openh264" else 2
     available: dict[str, Scenario] = {
@@ -940,7 +917,7 @@ def scenarios(encoder: str) -> dict[str, Scenario]:
 
 
 def run_scenario(index: int, name: str, scenario: Scenario, encoder: str) -> tuple[str, Report, float]:
-    """Executes one scenario on its own port block and catches runtime failures into its `Report`."""
+    """Keep each scenario on its own ports and report errors alongside failed checks."""
     run, options = scenario
     report = Report()
     started = time.monotonic()
@@ -953,7 +930,6 @@ def run_scenario(index: int, name: str, scenario: Scenario, encoder: str) -> tup
 
 
 def main() -> int:
-    """CLI entry point: parses flags, pre-builds feeds, runs scenarios in parallel, returns exit code."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoder", choices=("x264", "openh264", "nvenc"), default="x264")
     parser.add_argument("--jobs", type=int, default=1, help="scenarios at once; each needs about 3 CPU cores")

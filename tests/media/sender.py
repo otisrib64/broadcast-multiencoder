@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""Synthetic 16-channel SRT/MPEG-TS sender with A/V sync markers.
-
-Generates an SMPTE color-bar video stream (1080p59.94, 720p59.94, or 1080i59.94)
-and eight stereo AAC audio tracks carrying prime identification tones from channels.py.
-Once per second, inserts a white brightness flash and a 3 kHz beep on channel 1 at the
-same PTS (Presentation Timestamp) so measure_sync.py can measure end-to-end A/V offset.
-Supports optional clock drift (in ppm) and offline output to a file via `file:PATH`.
+"""Send color bars and 16 tones over SRT or save them in a file.
+Each of eight stereo tracks carries two different tones. A flash and
+a beep on channel 1 let the receiver compare picture and sound timing.
 """
 from __future__ import annotations
 
@@ -34,18 +30,16 @@ Format = Literal["p", "i"]
 
 SAMPLES_PER_BUFFER: Final[int] = 480
 BEEP_FREQUENCY_HZ: Final[float] = 3_000.0
-# Sync marker beep duration (ns; 40 ms).
 BEEP_DURATION_NS: Final[int] = 40_000_000
-# Base flash duration (ns; ~1 frame at 59.94p, or 1 field at 59.94i).
+# About one full picture at 59.94 frames per second.
 FLASH_DURATION_NS: Final[int] = 16_683_333
-# Buffering allowance on per-channel and output audio queues (ns; 2 s).
 AUDIO_QUEUE_DURATION_NS: Final[int] = 2_000_000_000
-# GStreamer caps string for a single unpositioned 48 kHz float32 mono channel.
+# A single channel with no assigned speaker position.
 AUDIO_MONO_CAPS: Final[str] = (
     "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=1,"
     "channel-mask=(bitmask)0x0000000000000000"
 )
-# Removes buffer/byte caps so early queuing does not stall interleave within the 2 s duration window.
+# Limit the wait by time so a channel can queue while others start.
 AUDIO_QUEUE: Final[str] = (
     "queue max-size-buffers=0 max-size-bytes=0 "
     f"max-size-time={AUDIO_QUEUE_DURATION_NS}"
@@ -54,12 +48,7 @@ AUDIO_QUEUE: Final[str] = (
 
 @dataclass(frozen=True)
 class Config:
-    """Validated sender CLI configuration.
-
-    `destination` is an srt:// caller URI or `file:PATH`; `duration_seconds` is requested
-    runtime (s); `compensate_aac_delay_samples` is AAC priming removed (samples);
-    `height` is 720 or 1080 (pixels); `clock_ppm` is simulated clock error in parts per million.
-    """
+    """Sender settings. Clock error is in parts per million and delay in samples per channel."""
     destination: str
     duration_seconds: float
     format: Format
@@ -70,11 +59,7 @@ class Config:
 
 @dataclass(frozen=True)
 class BufferCounts:
-    """Exact source buffer counts producing an integer number of frames (even for interlaced).
-
-    `input_frames` is total 59.94p source frames; `audio_buffers` is 10 ms audio buffers;
-    `actual_duration_seconds` is the resulting stream duration (s).
-    """
+    """Source pictures and 10 ms audio blocks needed to cover the requested duration."""
     input_frames: int
     audio_buffers: int
     actual_duration_seconds: float
@@ -116,10 +101,7 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def normalize_destination(destination: str) -> str:
-    """Normalize a destination into `file:PATH` or an `srt://...mode=caller` URI.
-
-    Raises ValueError on whitespace or an explicit non-caller SRT mode.
-    """
+    """Keep file paths and set up the sender to initiate network connections."""
     if any(ch.isspace() for ch in destination):
         raise ValueError("--destination must not contain whitespace")
     if destination.startswith("file:"):
@@ -135,10 +117,6 @@ def normalize_destination(destination: str) -> str:
 
 
 def read_config() -> Config:
-    """Parse CLI arguments into a validated Config.
-
-    Raises ValueError for invalid destinations or `--format i` with `--height 720`.
-    """
     args = create_parser().parse_args()
     video_format: Format = args.format
     if video_format == "i" and args.height != 1080:
@@ -154,11 +132,7 @@ def read_config() -> Config:
 
 
 def calculate_counts(config: Config) -> BufferCounts:
-    """Compute source frame and 10 ms audio buffer counts for `config`.
-
-    Rounds up to a whole 59.94 fps frame count, and forces an even frame count for
-    interlaced output so every pair of input frames forms one complete interlaced frame.
-    """
+    """Round up to whole pictures. Interlaced output needs two source pictures per frame."""
     frames = math.ceil(config.duration_seconds * 60_000 / 1_001)
     if config.format == "i" and frames % 2 != 0:
         frames += 1
@@ -171,10 +145,7 @@ def output_rate(video_format: Format) -> tuple[int, int]:
 
 
 def calculate_markers(config: Config, actual_duration: float) -> tuple[int, ...]:
-    """Return once-per-second sync marker timestamps (ns) aligned to output frame boundaries.
-
-    Excludes markers at or past `actual_duration` so every emitted marker fits in the stream.
-    """
+    """Schedule each whole-second marker on the next frame boundary, in ns."""
     numerator, denominator = output_rate(config.format)
     markers: list[int] = []
     for second in range(1, math.ceil(actual_duration)):
@@ -186,10 +157,7 @@ def calculate_markers(config: Config, actual_duration: float) -> tuple[int, ...]
 
 
 def pair_selection_matrix(pair: int) -> str:
-    """Build a GStreamer `audioconvert mix-matrix` selecting one stereo pair from 16 channels.
-
-    `pair` is 0..7 and picks zero-based channels `(2*pair, 2*pair+1)` at unity gain (1.0).
-    """
+    """Select stereo pair 0 to 7 from the 16 channels without changing levels."""
     channels = (pair * 2, pair * 2 + 1)
     rows = []
     for selected_channel in channels:
@@ -202,11 +170,7 @@ def pair_selection_matrix(pair: int) -> str:
 
 
 def video_description(config: Config, counts: BufferCounts) -> str:
-    """Builds the GStreamer video branch feeding `ts_mux.sink_256` (PID 256).
-
-    Encodes 16:9 BT.709 H.264 at 8 Mbps with a 1 s GOP (60 frames at 59.94p, 30 at
-    29.97i). `config-interval=-1` repeats SPS/PPS headers on every keyframe.
-    """
+    """Encode color bars with a running clock. A brightness change creates each flash."""
     raster = f"width={config.height * 16 // 9},height={config.height}"
     caps_p = (
         f"video/x-raw,format=I420,{raster},framerate=60000/1001,"
@@ -233,7 +197,7 @@ def video_description(config: Config, counts: BufferCounts) -> str:
             "x264enc tune=zerolatency speed-preset=ultrafast threads=2 "
             f"bitrate=8000 key-int-max={keyint}{interlaced}",
             "h264parse config-interval=-1",
-            # Annex B byte stream, 1 coded frame (access unit) per buffer.
+            # Keep each encoded picture in one buffer.
             "video/x-h264,stream-format=byte-stream,alignment=au",
             "queue name=video_output_queue",
             "ts_mux.sink_256",
@@ -243,10 +207,7 @@ def video_description(config: Config, counts: BufferCounts) -> str:
 
 
 def tone_source_description(index: int, counts: BufferCounts) -> str:
-    """Build the GStreamer branch for one prime identification tone (0-based `index` 0..15).
-
-    Channel 1 (index 0) feeds `audio_channel_1` so the sync beep can be summed onto it.
-    """
+    """Generate one identifying tone. Channel 1 also carries the timing beep."""
     target = "audio_channel_1." if index == 0 else f"queue name=channel_{index + 1}"
     return (
         "audiotestsrc wave=sine is-live=true "
@@ -257,11 +218,7 @@ def tone_source_description(index: int, counts: BufferCounts) -> str:
 
 
 def beep_description(counts: BufferCounts) -> str:
-    """Build the muted 3 kHz sync-beep branch at volume 0.1 (-20 dBFS), summed into channel 1 only.
-
-    Unlike tests/e2e/far_end.py (which adds the beep to every channel), sync measurement here
-    targets channel 1 (position 0).
-    """
+    """Mix a 3 kHz tone into channel 1 only. It stays muted between markers."""
     return (
         "audiotestsrc wave=sine is-live=true "
         f"freq={BEEP_FREQUENCY_HZ} volume=0.1 samplesperbuffer={SAMPLES_PER_BUFFER} "
@@ -285,10 +242,7 @@ def audio_sources_description(counts: BufferCounts) -> list[str]:
 
 
 def audio_outputs_description() -> list[str]:
-    """Builds eight stereo AAC-LC branches (192 kbps, PIDs 257..264) with priming compensation.
-
-    Uses stereo channel-mask `0x3` (L+R) instead of unpositioned `0x0`.
-    """
+    """Encode eight stereo pairs and adjust each for the initial AAC delay."""
     caps = (
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2,"
         "channel-mask=(bitmask)0x0000000000000003"
@@ -303,11 +257,7 @@ def audio_outputs_description() -> list[str]:
 
 
 def create_pipeline(config: Config, counts: BufferCounts) -> Gst.Pipeline:
-    """Construct the complete MPEG-TS sender GStreamer pipeline and link channels in order.
-
-    For `file:` destinations, switches sources to `is-live=false` so encoding runs as fast
-    as possible without real-time pacing. Raises RuntimeError if parsing or linking fails.
-    """
+    """Connect sources to the sender. File output can run faster than real time."""
     caps_16 = (
         "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=16,"
         "channel-mask=(bitmask)0x0000000000000000"
@@ -339,8 +289,7 @@ def create_pipeline(config: Config, counts: BufferCounts) -> Gst.Pipeline:
 
 def link_channels_to_interleave(pipeline: Gst.Pipeline) -> None:
     """Link `channel_1`..`channel_16` to `audio_16ch` sink pads in explicit numeric order."""
-    # interleave numbers channels by pad request order, not by sink_N name;
-    # parse_launch varies that order, so request pads in a fixed 1..16 order.
+    # The order of requests decides the channel numbers. Make it explicit.
     interleave = get_element(pipeline, "audio_16ch")
     for channel in range(1, len(CHANNEL_FREQUENCIES_HZ) + 1):
         source = get_element(pipeline, f"channel_{channel}").get_static_pad("src")
@@ -376,11 +325,7 @@ def schedule_step_control(
     markers_ns: tuple[int, ...],
     duration_ns: int,
 ) -> None:
-    """Bind step-function automation (0.0 -> 1.0 -> 0.0) on an element property.
-
-    Each marker turns `prop_name` to 1.0 (absolute scale) for `duration_ns` nanoseconds.
-    Raises RuntimeError if GStreamer refuses a control point or binding.
-    """
+    """Set the property to one for each marker's duration and zero between markers."""
     controller = GstController.InterpolationControlSource.new()
     controller.set_property("mode", GstController.InterpolationMode.NONE)
     points = [(0, 0.0)]
@@ -399,9 +344,7 @@ def schedule_step_control(
 
 
 def flash_duration_ns(video_format: Format) -> int:
-    """Return the video flash pulse duration (ns): 1 frame (p) or 2 fields (i)."""
-    # In 1080i the flash covers both fields of a frame; a single 59.94p frame
-    # would become a single field and might be missed in interlaced output.
+    """Keep an interlaced flash visible in both fields so neither misses it."""
     return FLASH_DURATION_NS * (2 if video_format == "i" else 1)
 
 
@@ -411,9 +354,6 @@ def schedule_markers(
     video_format: Format,
 ) -> None:
     """Schedule simultaneous white video flashes and 3 kHz audio beeps at `markers_ns`."""
-    # is-live sources use running-time and segments starting at zero, so their
-    # PTS share the same origin as the stream-time consumed by controllers.
-    # In `file:` mode `is-live=false` likewise starts timestamps at zero.
     flash = get_element(pipeline, "flash")
     beep = get_element(pipeline, "beep_vol")
     schedule_step_control(flash, "brightness", markers_ns, flash_duration_ns(video_format))
@@ -431,11 +371,7 @@ def log_markers(markers_ns: tuple[int, ...]) -> None:
 
 
 def drifting_clock(ppm: int) -> Gst.Clock:
-    """A clock like another machine's: it starts together with ours and slowly walks away.
-
-    `set_calibration(internal, external, rate_num, rate_denom)` anchors both clocks at `now`
-    and scales speed by `(1_000_000 + ppm) / 1_000_000`.
-    """
+    """Start at the local time and run faster or slower by the given parts per million."""
     clock = Gst.SystemClock(name="drifting")
     now = clock.get_internal_time()
     clock.set_calibration(now, now, 1_000_000 + ppm, 1_000_000)
@@ -443,11 +379,7 @@ def drifting_clock(ppm: int) -> Gst.Clock:
 
 
 def run_pipeline(pipeline: Gst.Pipeline) -> int:
-    """Play `pipeline` until EOS, error, SIGINT, or SIGTERM, returning 0 on EOS or 1 on error.
-
-    Blocks on the GLib main loop and tears the pipeline down to NULL once PLAYING starts.
-    Raises RuntimeError before entering teardown if transitioning to PLAYING fails immediately.
-    """
+    """Wait for the stream to finish or fail. A shutdown signal requests a clean end."""
     loop = GLib.MainLoop()
     result = {"code": 0}
 

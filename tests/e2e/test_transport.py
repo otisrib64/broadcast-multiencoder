@@ -1,8 +1,5 @@
-"""Unit tests for `tests/e2e/transport.py`.
-
-Builds minimal synthetic 188-byte MPEG-TS packets in memory and verifies that
-continuity errors, PCR regressions, duplicate tolerance, 33-bit wrap shifting,
-audio track dropping, PES DTS-vs-PCR checks, and cross-track alignment work.
+"""Build small transport streams in memory to test the packet checks.
+Known clock values and gaps let us test errors without a live sender.
 """
 from pathlib import Path
 

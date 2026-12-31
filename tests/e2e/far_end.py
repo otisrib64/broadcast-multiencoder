@@ -43,7 +43,6 @@ from transport import analyze_transport
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "media"))
 from channels import CHANNEL_FREQUENCIES_HZ, TONE_VOLUME_LINEAR  # noqa: E402
 
-# Five long-running test programs covering codecs, interlaced/progressive, delays, buffering, and contingency.
 PROGRAMS: Final[tuple[Case, ...]] = (
     Case("bunny", "1080p5994", 8, "straight", (0, 0), ("h264", "h264"), 2, "native", "off", "freeze"),
     Case("match", "1080i5994", 16, "shuffled", (0, 200), ("h265", "av1"), 2, "native", "on"),
@@ -57,7 +56,7 @@ FAULTY: Final[str] = "program1"
 UNEVEN: Final[str] = "program5"
 # Default interval (s) between injected faults on `FAULTY`.
 FAULT_EVERY_S: Final[float] = 600
-# Excludes segments starting after `last_fault` for this many seconds, and bounds recovery wait time (s).
+# Time in seconds to allow for recovery after a fault.
 RECOVERY_S: Final[float] = 30
 # Interval (s) between live audio-mapping toggles on shuffled programs.
 REROUTE_EVERY_S: Final[float] = 150
@@ -165,11 +164,8 @@ def marker_period(case: Case) -> Fraction:
 
 
 def signal_command(case: Case, sources: Path) -> list[str]:
-    """Builds an infinite looping FFmpeg command with synced flashes and 3 kHz beeps on every channel.
-
-    Adds the beep to all channels (unlike `tests/media/sender.py` and
-    `combinations.py`, which place it on channel 1 only) so shuffled outputs
-    still carry a beep in position 0 for sync checks.
+    """Loop the picture with a beep on every channel at each flash.
+    The first output still carries the marker after a mix change.
     """
     picture, video = picture_input(case.picture, sources)
     if picture == "pattern":
@@ -207,10 +203,8 @@ def pace_command(uri: str, passphrase: str) -> list[str]:
 
 
 def decoded_window(path: Path) -> Path:
-    """Eight seconds to look at closely. Copying packets instead would move the sound of an MP4 by up to one AAC frame.
-
-    Note: re-encoding with `libx264 -qp 10` without `-flags +ildct+ilme` drops
-    interlaced flags before `measure_offsets` runs.
+    """Decode and re-encode eight seconds to check sound and picture together.
+    The copy does not request interlaced encoding.
     """
     window = path.with_name(f"{path.stem}_window.nut")
     # Low priority: the checks may lag, the senders on the same machine may not.
@@ -235,7 +229,6 @@ class Program:
         self.is_shuffled = False
         self.last_reroute = 0.0
         first, *others = SHUFFLED[self.case.channels]
-        # The highest tone would mask the beep in the first position, where sync is measured.
         self.shuffled_order = (*others, first)
 
     def start_receiver(self) -> None:
@@ -348,7 +341,7 @@ class Program:
         if started < self.args.started or self.is_stopping or has_fault:
             path.unlink(missing_ok=True)
             return
-        # The minute of a change has both orders: picture and continuity still count, channels do not.
+        # A recording across a routing change has two valid channel orders.
         has_reroute = started < self.last_reroute + REROUTE_MARGIN_S
         self.pool.submit(self._check, output, path, None if has_reroute else self.is_shuffled)
 
@@ -399,10 +392,8 @@ class Program:
                 leftover.unlink()
 
     def _check_tones(self, output: str, window: Path, report: Report) -> None:
-        """Checks each channel's dominant FFT bin is within 1% of its tone and RMS > half nominal.
-
-        Clock catch-up shifts pitch by up to 0.25%, outside the exact analyzer's band.
-        Does not detect low-level crosstalk or unwanted sums.
+        """Check that the strongest tone is within 1% of the expected frequency
+        and that the channel is loud enough. A quieter extra tone can pass.
         """
         expected = [CHANNEL_FREQUENCIES_HZ[n - 1] for n in self.srt_order(False)] if output == "SRT" else CHANNEL_FREQUENCIES_HZ[:2]
         heard = decode_channels(window, len(expected) // 2, 0, 8)

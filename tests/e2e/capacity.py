@@ -26,7 +26,7 @@ from bench import cpu_seconds, record_feed, replay_feed
 from rig import CheckFailed, Rig
 from transport import analyze_timeline
 
-# Starting TCP/UDP port allocated in blocks of 10 per concurrent program engine (same base as soak.py).
+# Each program needs its own ports. Avoid running soak.py on the same ports.
 BASE_PORT: Final[int] = 26000
 # Maximum number of destinations per program; pre-populates BME_CAP_0..7 env vars.
 MAX_EXTRA: Final[int] = 8
@@ -45,10 +45,7 @@ GPU_FIELDS: Final[str] = "encoder.stats.sessionCount,utilization.encoder,utiliza
 
 @dataclass(frozen=True)
 class Case:
-    """Capacity test shape: concurrent `programs`, video `profiles` and `destinations` per program.
-
-    `codec` defaults to `"h264"`; `preset` is the NVENC speed/quality preset (defaults to `"p5"`).
-    """
+    """Number of programs and the video profiles and outputs each one runs."""
     programs: int
     profiles: int
     destinations: int
@@ -110,11 +107,8 @@ def machine_cpu() -> tuple[int, int]:
 
 
 def measure(rigs: list[Rig], case: Case, feed: Path, seconds: float) -> dict[str, object]:
-    """Runs all engines in `rigs` together for `seconds` (s) and returns GPU, CPU, and health stats.
-
-    `dropped_by_program` and `frames_dropped` are deltas over `seconds`; `failures` is
-    cumulative. AV1 has no MPEG-TS capture (`longest_step_ms` stays 0); for H.264/H.265,
-    only `v:0` on the SRT capture is timeline-checked.
+    """Measure all programs together. Frame counts cover the sample interval,
+    but failures include startup. AV1 has no SRT recording to check for gaps.
     """
     captures = []
     for rig in rigs:
@@ -165,10 +159,8 @@ def measure(rigs: list[Rig], case: Case, feed: Path, seconds: float) -> dict[str
 
 
 def is_clean(case: Case, result: dict) -> bool:
-    """True when drops, failures, and non-`input_sync` alarms are zero and video steps stay <= `FRAME_MS + 1` ms.
-
-    `input_sync` is ignored because FFmpeg `-re` pacing is uneven. For AV1,
-    `longest_step_ms` is always 0 (no SRT capture).
+    """Require all outputs to stream without drops, failures or long video gaps.
+    A zero gap for AV1 means no measurement.
     """
     # FFmpeg sends the feed in uneven steps, and the engine says so.
     alarms = set(result["alarms"]) - {"input_sync"}

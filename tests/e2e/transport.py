@@ -1,9 +1,6 @@
-"""MPEG-TS transport checks and fault-injection helpers on raw captures.
-
-Checks continuity counters, Program Clock Reference (PCR) spacing and
-regressions, DTS/PTS vs PCR timing, muxrate, and per-stream timelines for
-both live acceptance runs and unit tests. Also rewrites MPEG-TS bytes to
-inject clock wraps, stray timestamps, stalled tracks, and missing audio.
+"""Inspect recordings of MPEG transport streams and change them for failure tests.
+A stream consists of 188-byte packets. Each packet has an identifier (PID)
+that tells the receiver which stream or table the packet belongs to.
 """
 from __future__ import annotations
 
@@ -14,7 +11,7 @@ from pathlib import Path
 from typing import Final
 
 PACKET: Final[int] = 188
-# 13-bit Packet Identifier (PID) reserved for null stuffing packets in constant-bitrate MPEG-TS muxes.
+# Empty packets with this ID fill unused space in a fixed-rate stream.
 NULL_PID: Final[int] = 0x1FFF
 # Frequency of the 27 MHz PCR (Program Clock Reference) embedded in adaptation fields.
 PCR_HZ: Final[int] = 27_000_000
@@ -51,11 +48,8 @@ def _pcr(packet: bytes) -> int | None:
 
 
 def decode_time(packet: bytes) -> int | None:
-    """Returns the 90 kHz DTS (or PTS when DTS is absent) of a PES start packet, or `None`.
-
-    PES (Packetized Elementary Stream) wraps coded video or audio inside TS packets.
-    Only inspects packets with the Payload Unit Start Indicator (PUSI) and a
-    payload containing a PES start code with a PTS (and optional DTS) field.
+    """Read the decode time (DTS) at the start of a media packet, in 90 kHz ticks.
+    Use the display time (PTS) if needed. Return None without a usable time.
     """
     # 0x40: PUSI (Payload Unit Start Indicator); 0x10: has_payload; 0x20: has_adaptation.
     if not packet[1] & 0x40 or not packet[3] & 0x10:
@@ -74,12 +68,9 @@ def decode_time(packet: bytes) -> int | None:
 
 
 def analyze_transport(path: Path) -> TransportReport:
-    """Inspects raw MPEG-TS packets for continuity, PCR, PES timing, and average muxrate.
-
-    Units: `max_pcr_gap_ms` (ms), `muxrate_kbps` (kbps), `null_ratio` (0..1).
-    Locks on only two `0x47` bytes 188 bytes apart, skips timed PES packets before
-    the first PCR, and measures average (not instantaneous) muxrate between the
-    first and last PCR.
+    """Check packet order and compare media times with the sender clock (PCR).
+    Two sync bytes establish packet boundaries. Timing checks start at the first
+    clock mark. The reported bit rate is an average across the measured interval.
     """
     data = path.read_bytes()
     start = next(i for i in range(PACKET) if data[i] == 0x47 and data[i + PACKET] == 0x47)
@@ -97,7 +88,7 @@ def analyze_transport(path: Path) -> TransportReport:
         # 0x10: has_payload.
         if packet[3] & 0x10:
             previous = last_packets.get(pid)
-            # ISO 13818-1 2.4.3.3 allows a packet to be sent twice with the same continuity counter (low 4 bits, mask 0x0F).
+            # Allow one repeat with the same packet counter.
             is_repeat = previous == packet
             if previous and not is_repeat and packet[3] & 0x0F != (previous[3] + 1) % 16:
                 errors += 1
@@ -188,10 +179,7 @@ def _pid(packet: bytes) -> int:
 
 
 def _is_sound(packet: bytes) -> bool:
-    """Returns True if `packet` starts an MPEG audio PES packet (stream IDs 0xC0..0xDF).
-
-    Does not match `0xBD` (`private_stream_1`, e.g., AC-3).
-    """
+    """Recognize MPEG audio stream IDs, excluding private streams such as AC-3."""
     header = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
     return bool(packet[1] & 0x40) and packet[header:header + 3] == b"\0\0\1" and 0xC0 <= packet[header + 3] < 0xE0
 
@@ -222,10 +210,9 @@ def stall_sound_track(data: bytes, index: int, every_s: float, stall_s: float) -
 
 
 def drop_sound(data: bytes, start_s: float, end_s: float, index: int | None = None, keep_every_s: float | None = None) -> bytes:
-    """Removes one sound track, or all of them, for a while. The program map goes on announcing them.
-
-    With `keep_every_s` one packet of sound still gets through at that interval. The packets that stay are
-    numbered without a gap, so that the receiver does not discard them.
+    """Hide selected sound without changing the list of tracks.
+    Renumber the remaining packets so the receiver sees no gap in the count.
+    Set keep_every_s to let occasional sound through.
     """
     out = bytearray(data)
     starts = range(0, len(out) - PACKET + 1, PACKET)
@@ -273,11 +260,8 @@ class TimelineReport:
 
 
 def aligned_audio(reference: tuple[float, ...], track: tuple[float, ...]) -> bool:
-    """One AAC packet may be missing at either end, never in the middle.
-
-    A live capture can stop mid-group, and a destination can open partway through
-    the first one. Remaining timestamps must match within `REMUX_ROUNDING_S` (1 ms).
-    Note: dropping either first element allows a constant 1-packet shift to pass.
+    """Allow one missing packet at each end because a recording can cut through
+    a group of tracks. This also allows a one-packet shift throughout.
     """
     starts = ((reference, track), (reference[1:], track), (reference, track[1:]))
     return any(_same_until_the_last(a, b) for a, b in starts)
@@ -290,12 +274,9 @@ def _same_until_the_last(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
 
 
 def analyze_timeline(path: Path, selector: str, is_dts_recomputed: bool = False) -> TimelineReport:
-    """Checks packet timestamp monotonicity and max step within one stream via `ffprobe`.
-
-    DTS (not PTS) must increase strictly because B-frames reorder PTS. When the
-    recorder recomputed DTS, checks sorted PTS and drops the last `REORDERED_PICTURES`
-    (4) frames. Ignores packets without `pts_time`. Units: `timestamps`/`duration_s` (s),
-    `max_gap_ms` (ms). Raises `ValueError` with fewer than two timed packets.
+    """Measure time between frames in decode order. If the recorder rebuilt those
+    times, sort by display time and omit the last four pictures to allow for
+    reordering. At least two timestamps must remain.
     """
     command = ["ffprobe", "-v", "error", "-select_streams", selector, "-show_entries",
                "packet=pts_time,dts_time", "-of", "json", str(path)]

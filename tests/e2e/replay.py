@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Sends a recorded transport stream over SRT, byte for byte, paced by its own PCR.
-
+"""Send a recorded transport stream over SRT at the pace of its clock marks.
+Playback ends at the file end or the time limit, whichever comes first.
 Usage: replay.py URI FILE SECONDS
-Used by `rig.py` to feed cached MPEG-TS fixtures into `bme-engine` without live
-encoding CPU overhead. `alignment=7` packs 7 x 188-byte TS packets per UDP datagram.
 """
 from __future__ import annotations
 

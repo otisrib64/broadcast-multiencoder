@@ -21,12 +21,8 @@ LOCALHOST = "127.0.0.1"
 
 
 def main() -> None:
-    """Runs the single-client bidirectional UDP impairment loop indefinitely.
-
-    Tracks only the most recent sender address on `listen_port`, so one relay
-    instance serves one SRT caller/listener pair at a time. Uses a fixed PRNG
-    seed (`1`) for repeatable loss and jitter patterns; jitter adds a uniform
-    non-negative delay in `[0, jitter]` ms (asymmetric, never subtracts delay).
+    """Relay packets in both directions for one caller at a time.
+    A fixed random seed makes loss and extra delay easier to reproduce.
     """
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("listen_port", type=int)

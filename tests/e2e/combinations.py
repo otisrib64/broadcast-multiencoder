@@ -258,10 +258,8 @@ destinations:
 
 
 def check_picture(report: Report, name: str, capture: Path, case: Case, codec: str) -> None:
-    """Checks codec, 16:9 raster, and uninterrupted video/audio timelines.
-
-    Allows `FLV_ROUNDING_MS` (1 ms) on top of nominal period (or even silence-fill
-    steps during an opening audio delay). Does not check pixel quality, scan flags, or sync.
+    """Check the codec, picture size and gaps between frames.
+    A delay at startup can change the spacing of silent audio frames.
     """
     check_codec(report, name, capture, codec)
     shown = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
@@ -290,10 +288,8 @@ def has_steady_steps(timestamps: tuple[float, ...], opening_s: float, opening_ms
 
 
 def check_delay(report: Report, name: str, capture: Path, case: Case, marker_ms: float = 1000) -> None:
-    """Checks measured audio-minus-video offset matches `audio_ms - video_ms` modulo `marker_ms`.
-
-    Needs at least three matched markers, each within one frame of the slower rate
-    (input or output). Wrapping modulo `marker_ms` hides whole-period errors; checks position 0 only.
+    """Compare the requested delay with at least three flash and beep pairs.
+    The first channel is tested. A whole marker period of error goes undetected.
     """
     video_ms, audio_ms = case.delays
     # The meter pairs each flash with the nearest beep, so a longer delay shows less whole periods.

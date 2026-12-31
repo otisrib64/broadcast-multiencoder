@@ -1,8 +1,5 @@
-"""Hangs one thread of a running process, as an overloaded GPU hangs only the encoder. Linux only.
-
-Uses `ptrace(PTRACE_SEIZE)` + `PTRACE_INTERRUPT` rather than `SIGSTOP` so only
-the target thread freezes while the rest of `bme-engine` (supervisor, API,
-other destinations) keeps running.
+"""Pause one Linux thread to simulate a stuck encoder.
+The rest of the process must keep running so the supervisor can detect the stall.
 """
 from __future__ import annotations
 
@@ -52,11 +49,8 @@ def _dies_within(thread: int, seconds: float) -> bool:
 
 
 def stall(thread: int, seconds: float) -> None:
-    """Blocks the caller while pausing only `thread` for `seconds` s (or until it exits).
-
-    Detaches on completion or exception unless the thread exits during the stall
-    (reaping it via `_dies_within` instead of calling `PTRACE_DETACH`). On Linux,
-    tracing another process requires permissive `yama/ptrace_scope` or `CAP_SYS_PTRACE`.
+    """Wait for the pause to end or the thread to exit.
+    This requires permission to trace the test process.
     """
     _ptrace(PTRACE_SEIZE, thread)
     try:

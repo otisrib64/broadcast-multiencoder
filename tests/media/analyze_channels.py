@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Analyze discrete audio channel identity, routing, and gain via FFT tones.
-
-Probes all audio tracks in a media file with ffprobe, verifies track and channel counts
-against an `expected.json` spec, decodes each track to float32 PCM, and measures every
-prime test tone from channels.py. Reports loss, swap, unwanted sum, or gain out of range.
+"""Check which test tones reached each recorded audio channel and at what level.
+The expected mix lists the tones that belong together. A missing tone
+on one channel may turn up on another.
 """
 from __future__ import annotations
 
@@ -24,17 +22,14 @@ from channels import CHANNEL_FREQUENCIES_HZ
 
 FFPROBE_TIMEOUT_SECONDS: Final[float] = 30.0
 FFMPEG_TIMEOUT_SECONDS: Final[float] = 120.0
-# Seconds skipped from the start of each track to avoid startup transients and priming.
+# Skip the start while the encoder fills its buffers.
 INITIAL_SKIP_SECONDS: Final[float] = 0.5
 ANALYSIS_DURATION_SECONDS: Final[float] = 4.0
-# Minimum steady-state audio required after INITIAL_SKIP_SECONDS (s).
 MIN_ANALYSIS_SECONDS: Final[float] = 0.25
-# Zero-padding factor for the Hann-windowed FFT: smooths amplitude drop for tones
-# between FFT frequency bins without increasing true frequency resolution.
+# Padding helps estimate the level of a tone between frequency bins.
 FFT_ZERO_PADDING: Final[int] = 4
 FLOOR_DBFS: Final[float] = -200.0
 
-# Classification labels assigned per channel; any issue marks the channel failed.
 Issue = Literal["swap", "unwanted sum", "loss", "gain out of range"]
 
 
@@ -293,10 +288,7 @@ def validate_topology(
     media_tracks: Sequence[MediaTrack],
     expected: Expected,
 ) -> tuple[str, ...]:
-    """Compare probed audio track and channel counts against `expected`.
-
-    Returns human-readable failure descriptions, or an empty tuple when topology matches.
-    """
+    """List differences in track and channel counts."""
     issues: list[str] = []
     if len(media_tracks) != len(expected.tracks):
         issues.append(
@@ -315,10 +307,7 @@ def validate_topology(
 
 
 def decode_track(path: Path, track: MediaTrack) -> TrackSamples:
-    """Decode one audio stream to interleaved little-endian float32 PCM via FFmpeg.
-
-    Raises MediaError on missing binary, timeout, non-zero exit, or incomplete frames.
-    """
+    """Decode one track as floats, with channels alternating in each sample frame."""
     command = [
         "ffmpeg",
         "-nostdin",
@@ -380,10 +369,7 @@ def select_steady_segment(
     values: NDArray[np.float32],
     sample_rate: int,
 ) -> NDArray[np.float32]:
-    """Slice up to ANALYSIS_DURATION_SECONDS after INITIAL_SKIP_SECONDS.
-
-    Raises MediaError if less than MIN_ANALYSIS_SECONDS remains.
-    """
+    """Skip startup and raise MediaError if too little audio remains to measure."""
     start = round(INITIAL_SKIP_SECONDS * sample_rate)
     count = round(ANALYSIS_DURATION_SECONDS * sample_rate)
     end = min(values.shape[0], start + count)
@@ -400,11 +386,9 @@ def measure_frequency_levels(
     sample_rate: int,
     frequencies_hz: Sequence[int],
 ) -> tuple[FrequencyLevel, ...]:
-    """Measure peak amplitude (dBFS) near each target frequency using a Hann-windowed FFT.
-
-    Searches ±`2 * sample_rate / signal.size` Hz around each tone (±0.5 Hz for a 4 s window)
-    to cover the Hann main lobe. Blind spot: pitch shifts larger than that radius (such as
-    clock-recovery catch-up up to 0.25%) can shift a valid tone outside the search band.
+    """Find each tone's peak in dB relative to full scale (dBFS).
+    For four seconds of audio we search within 0.5 Hz of the target.
+    A pitch change can move the tone outside that range.
     """
     window = np.hanning(signal.size)
     fft_size = signal.size * FFT_ZERO_PADDING
@@ -481,10 +465,8 @@ def classify_measurement(
     present: Mapping[int, set[tuple[int, int]]],
     leakage_db: float,
 ) -> ChannelResult:
-    """Classifies one channel as OK, loss, swap, unwanted sum, and/or gain out of range.
-
-    If an expected tone missing here appears on another channel, `was_swapped` is set and
-    suppresses `"unwanted sum"` (and `"loss"` whenever any tone is present here).
+    """A missing tone found elsewhere counts as a swap.
+    In that case, ignore extra tones here and report loss only if none are heard.
     """
     levels = level_map(measurement)
     expected = {item.freq_hz: item.gain_db for item in measurement.contributions}
@@ -529,11 +511,8 @@ def analyze_samples(
     tolerance_db: float | None = None,
     leakage_db: float = -60.0,
 ) -> tuple[ChannelResult, ...]:
-    """Measures and classifies every channel against all identification tones.
-
-    Defaults: 1.0 dB gain tolerance for AAC (0.5 dB otherwise), -60.0 dBFS leakage floor.
-    Inspects one steady window (up to 4 s after 0.5 s skip); misses phase inversion,
-    events outside that window, and noise outside the checked tone bins.
+    """Check a single stretch of each channel for the known tones.
+    This misses phase reversals, other frequencies and faults outside that stretch.
     """
     by_index = {track.index: track for track in tracks}
     frequencies = identification_frequencies(expected)

@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
-"""Sends a recorded transport stream over SRT, paced by its own PCR, and catches up slowly after a stall.
-
-An encoder that hung must still make the pictures it owes, so it sends them somewhat faster than real
-time. `replay.py` sends everything it owes at once, which the engine handles by another path.
-With a speed of 1 it never catches up, like a route that became longer.
-
+"""Replay a recording over SRT and control how fast it catches up after a pause.
+At speed 1 the delay stays. Higher speeds gradually reduce the backlog.
 Usage: catch_up.py URI FILE SECONDS SPEED
 """
 from __future__ import annotations
@@ -23,7 +19,7 @@ from gi.repository import Gst  # noqa: E402
 PACKET: Final[int] = 188
 # SRT/UDP payload size: 7 TS packets (1316 bytes) fits inside a 1500-byte Ethernet MTU.
 CHUNK: Final[int] = 7 * PACKET
-# Wall-clock sleep gap (s) treated as an external stall (e.g. SIGSTOP/SIGCONT) rather than normal pacing.
+# A gap this long counts as a stall.
 STALL_S: Final[float] = 0.1
 
 
@@ -35,9 +31,8 @@ def pcr_s(packet: bytes) -> float | None:
 
 
 def schedule(stream: bytes) -> list[tuple[int, float]]:
-    """(offset, seconds since the first PCR) of every chunk, spread evenly between references.
-
-    Blind spot: assumes monotonic PCRs (does not unwrap across the 26.5 h 33-bit rollover).
+    """Pair each file offset with seconds since the first sender clock mark (PCR).
+    Assumes the clock does not wrap during the recording.
     """
     marks = [(at, pcr) for at in range(0, len(stream), PACKET) if (pcr := pcr_s(stream[at:at + PACKET])) is not None]
     first_s = marks[0][1]

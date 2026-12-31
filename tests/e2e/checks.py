@@ -1,9 +1,6 @@
-"""Shared acceptance checks for live programs and their recordings.
-
-Sits between `run.py` / `combinations.py` / `far_end.py` and the low-level
-probes in `transport.py`, `tests/media/analyze_channels.py`,
-`tests/media/measure_sync.py`, and `ffprobe`/`ffmpeg`. Every check records
-PASS/FAIL lines on a `Report` rather than raising on failed assertions.
+"""Check a running program and the media recorded at its outputs.
+The test picture flashes when the sound beeps. Each audio channel
+has a different tone so a recording can reveal swapped channels.
 """
 from __future__ import annotations
 
@@ -23,17 +20,17 @@ from transport import aligned_audio, analyze_timeline, analyze_transport
 FRAME_MS: Final[dict[bool, float]] = {False: 1001 / 60, True: 1001 / 30}
 # Nominal AAC-LC frame period (ms): 1024 samples at 48 kHz (`crates/core/src/contracts.rs`).
 AAC_FRAME_MS: Final[float] = 1024 / 48
-# FLV (Flash Video) / RTMP timestamps truncate to integer milliseconds, adding up to 1 ms of step jitter.
+# RTMP stores whole milliseconds, so adjacent frame intervals can differ by 1 ms.
 FLV_ROUNDING_MS: Final[float] = 1.0
-# Expected constant MPEG-TS muxrate (kbps; CBR pads with null packets) when `BME_TEST_FIXED_RATE=1`.
+# Expected total stream rate in kbit/s for the fixed-rate test.
 MUXRATE_KBPS: Final[dict[int, int]] = {8: 8000, 16: 9000}
-# Max gap between consecutive PCRs (Program Clock References, 27 MHz MPEG-TS clock), per ISO 13818-1; `soak.py` enforces 40.5 ms.
+# Maximum gap between sender clock marks (PCR). The soak test uses 40.5 ms.
 MAX_PCR_GAP_MS: Final[float] = 100.0
-# Mean luma (`YAVG`, 0..255) above which a frame counts as live picture rather than black/slate.
+# The test uses black as its standby picture. Brighter frames count as live.
 BLACK_LUMA: Final[float] = 20.0
-# RMS audio level (dBFS) above which an audio frame is treated as non-silent.
+# Audio above this level counts as sound. Zero dBFS is full scale.
 SILENCE_DB: Final[float] = -80.0
-# Maximum allowed skew (s) between picture and sound transitions in `live_spans`.
+# How far apart sound and picture may switch, in seconds.
 MAX_SWITCH_SKEW_S: Final[float] = 0.1
 
 
@@ -53,12 +50,8 @@ class Report:
 
 
 def check_transport(report: Report, capture: Path, channels: int = 8) -> None:
-    """Checks raw MPEG-TS packet health on an SRT capture via `analyze_transport`.
-
-    Requires zero continuity-counter (CC) errors, monotonic PCR spaced at most `MAX_PCR_GAP_MS`
-    (100 ms; engine configures 20 ms VBR / 40 ms CBR in `destination.rs`), and all timed
-    PES (Packetized Elementary Stream) packets at or after the preceding PCR. When `BME_TEST_FIXED_RATE=1`,
-    also checks average muxrate is within 0.1% of `MUXRATE_KBPS[channels]` (kbps).
+    """Check packet numbering, clock gaps and frames arriving past their decode time.
+    For fixed-rate output, compare the average rate with the requested rate.
     """
     ts = analyze_transport(capture)
     report.check("SRT: continuity counters", ts.continuity_errors == 0, f"{ts.continuity_errors} errors")
@@ -73,11 +66,8 @@ def check_transport(report: Report, capture: Path, channels: int = 8) -> None:
 
 def check_continuous(report: Report, name: str, capture: Path, interlaced: bool = False,
                      is_dts_recomputed: bool = False, pairs: int = 4) -> None:
-    """The output never skips: one frame period between consecutive units, start to end.
-
-    DTS (Decoding Timestamp) orders decoding; PTS (Presentation Timestamp) orders display.
-    Allows `FLV_ROUNDING_MS` (1 ms) on top of the nominal period. For SRT captures,
-    also checks secondary audio tracks `a:1..a:{pairs-1}` stay aligned with `a:0`.
+    """Check that frame times advance without gaps longer than a frame plus 1 ms.
+    For SRT, also compare each sound track to the first.
     """
     limits = {"v:0": FRAME_MS[interlaced], "a:0": AAC_FRAME_MS}
     if name.startswith("SRT"):
@@ -96,10 +86,8 @@ def check_continuous(report: Report, name: str, capture: Path, interlaced: bool 
 
 
 def check_keyframe_pace(report: Report, name: str, capture: Path) -> None:
-    """A keyframe out of turn takes bits from the pictures around it.
-
-    Checks that spacing between video keyframe PTS values varies by less than 0.02 s
-    (does not check the GOP — Group of Pictures — length itself). Raises `ValueError` with fewer than two keyframes.
+    """Compare intervals between keyframes, where playback can start.
+    Requires two or more. This checks regularity, not the intended interval.
     """
     packets = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "json", str(capture)],
@@ -119,10 +107,8 @@ def check_codec(report: Report, name: str, capture: Path, codec: str) -> None:
 
 
 def check_scan(report: Report, capture: Path, interlaced: bool) -> None:
-    """Fields woven into progressive frames look like success to every other check.
-
-    Checks `interlaced_frame` on decoded frames in the first 2 s only (ignores field order
-    and later scan changes).
+    """Check the interlaced flag in the first two seconds of decoded video.
+    Timing checks alone can miss a change in scan type.
     """
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+2",
@@ -135,11 +121,7 @@ def check_scan(report: Report, capture: Path, interlaced: bool) -> None:
 
 
 def check_channels(report: Report, name: str, capture: Path, expected: dict) -> None:
-    """Runs `tests/media/analyze_channels.py` to check tone identity, routing, and level.
-
-    Uses `analyze_channels.py` defaults (1.0 dB AAC tolerance, -60 dBFS leakage floor)
-    over at most 4 s after skipping the first 0.5 s.
-    """
+    """Check which tones reach each output channel and how loud they are."""
     path = capture.with_suffix(".expected.json")
     path.write_text(json.dumps(expected))
     ok, output = run_tool("analyze_channels.py", str(capture), str(path))
@@ -147,10 +129,8 @@ def check_channels(report: Report, name: str, capture: Path, expected: dict) -> 
 
 
 def measure_offsets(capture: Path, beep_position: int = 0) -> list[float]:
-    """Runs `tests/media/measure_sync.py` and returns audio-minus-video offsets in ms.
-
-    `beep_position` is the 0-based channel carrying the 3 kHz beep (two per stereo track).
-    Raises `CheckFailed` if the JSON report is not written. Ignores unmatched markers.
+    """Return beep time minus flash time in ms for matched pairs.
+    Count channels from zero. A missing report raises CheckFailed.
     """
     path = capture.with_suffix(".sync.json")
     _, output = run_tool("measure_sync.py", str(capture), "--json", str(path),
@@ -162,12 +142,8 @@ def measure_offsets(capture: Path, beep_position: int = 0) -> list[float]:
 
 def check_sync(report: Report, name: str, capture: Path, interlaced: bool = False, added_ms: float = 0,
                beep_position: int = 0) -> None:
-    """Checks flash-to-beep A/V sync matches `added_ms` (positive = late audio) within one frame.
-
-    Needs at least three matched markers. The one-frame budget (`FRAME_MS[interlaced]`)
-    covers frame-lock hysteresis (0.75 frame in `timeline.rs`), the young-session audio
-    servo restart limit (2 ms in `servo.rs`), and 1 ms meter resolution. Checks only
-    `beep_position`; offsets equal to whole 1 s marker periods are invisible.
+    """Require three or more pairs, each less than one frame from the requested delay.
+    Positive delay means sound comes later.
     """
     offsets = [o - added_ms for o in measure_offsets(capture, beep_position)]
     worst = max((abs(o) for o in offsets), default=float("inf"))
@@ -214,12 +190,8 @@ def _bridged(spans: list[tuple[float, float]], pause_s: float) -> list[tuple[flo
 
 def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 0,
                pause_s: float = 0) -> list[tuple[float, float]]:
-    """Spans of live picture (s, relative to earliest decoded frame) from `YAVG > BLACK_LUMA`.
-
-    Checks that live audio (`0:a:0`) starts within `MAX_SWITCH_SKEW_S` (0.1 s) of picture
-    and stops before `v_end + audio_delay_s + MAX_SWITCH_SKEW_S`; on loss, sound stops first
-    by design while the last frame is held. Bridges silent gaps up to `pause_s` (s) caused
-    by delay or buffer changes. Ignores secondary audio tracks.
+    """Return intervals of visible picture in seconds from the first picture or sound.
+    Compare them with the first sound track, allowing pauses up to pause_s.
     """
     luma = _luma(capture)
     volume = _levels(capture, "0:a:0", "-af",
@@ -236,11 +208,7 @@ def live_spans(report: Report, name: str, capture: Path, audio_delay_s: float = 
 
 
 def finish(report: Report, rig: Rig) -> None:
-    """Logs stats, stops the engine via SIGTERM, and checks exit code 0 and log redaction.
-
-    API response redaction is checked separately in `alarms_and_events`. Sleeps 0.5 s
-    afterwards to let sockets settle.
-    """
+    """Check for a clean shutdown and look for the test token, passphrase and key in the log."""
     status = rig.status() or {}
     report.info("engine", {k: status.get("liveness", {}).get(k) for k in (
         "ingest_frames_dropped_total", "audio_clipped_samples_total", "process_open_fds", "process_rss_bytes")})
@@ -254,10 +222,7 @@ def finish(report: Report, rig: Rig) -> None:
 
 
 def on_air(rig: Rig) -> Path:
-    """Starts RTMP server, SRT receiver, and engine; waits until both destinations stream.
-
-    Returns the path to the SRT capture file being written.
-    """
+    """Wait for both outputs to stream and return the SRT recording path."""
     rig.start_rtmp_server()
     capture = rig.start_srt_receiver()
     time.sleep(0.5)
@@ -274,10 +239,7 @@ def position_mapping(destination: str, channels: Sequence[int]) -> dict:
 
 
 def check_tail(report: Report, name: str, capture: Path, expected: dict, window: str) -> None:
-    """Checks channel identity on a 3 s slice ending 0.5 s before the last live luma span.
-
-    Assumes the last live span ends at least 3.5 s after the first decoded frame.
-    """
+    """Check three seconds of sound ending half a second before the last live picture."""
     luma = _luma(capture)
     end = _live_spans(luma, BLACK_LUMA)[-1][1] - luma[0][0]
     check_channels(report, name, cut(capture, end - 3.5, 3, window), expected)

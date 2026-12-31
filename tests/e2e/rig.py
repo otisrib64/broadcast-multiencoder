@@ -1,9 +1,6 @@
-"""Test rig: real SRT sender, real bme-engine process, real SRT/RTMP receivers.
-
-Central harness used by `run.py`, `combinations.py`, `far_end.py`, and
-`capacity.py` to generate cached synthetic MPEG-TS test feeds, write engine
-YAML configs, spawn isolated peer processes, drive the HTTP control API, and
-slice recorded captures.
+"""Run a test program with a sender and receivers on local ports.
+Each scenario gets a directory for its configuration, recordings and logs.
+Scenarios can reuse the same recorded input to save CPU time.
 """
 from __future__ import annotations
 
@@ -22,15 +19,14 @@ from typing import Final
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 TOKEN: Final[str] = "e2e-test-token-0123456789"
-# 720 lets a 2-core CI runner keep real time; the interlaced scenario is always 1080i.
+# CI uses smaller progressive pictures. Interlaced input stays at 1080 lines.
 PROGRESSIVE_HEIGHT: Final[int] = int(os.environ.get("BME_E2E_HEIGHT", "1080"))
-# Duration (s) of the cached synthetic feed; scenarios requesting 40 or 60 s end or kill the sender early, while long_sound_delay (34 s) can hit EOS at 32 s if wait_live is slow.
+# A longer sender timeout cannot extend this recording.
 FEED_SECONDS: Final[int] = 32
-# Shared passphrase for SRT (UDP transport with ARQ and a fixed latency window; listener waits, caller connects).
 PASSPHRASE: Final[str] = "e2e-passphrase-42"
 # UID/GID of the non-root `app` user inside `docker/Dockerfile.engine`.
 IMAGE_USER_ID: Final[int] = 10001
-# Stream key for RTMP / eRTMP (TCP streaming; Enhanced RTMP adds H.265 and AV1), checked for log leaks.
+# The log check looks for this test key.
 STREAM_KEY: Final[str] = "e2e-secret-key"
 # May be a whole command line, e.g. "docker run ... <image> bme-engine", to test a built image.
 ENGINE_COMMAND: Final[list[str]] = shlex.split(os.environ.get("BME_ENGINE", "bme-engine"))
@@ -52,10 +48,8 @@ class CheckFailed(AssertionError):
 
 def program_yaml(encoder: str, interlaced: bool, deinterlace: bool, bframes: int, recovery_ms: int, calls_sender: bool,
                  srt_codec: str = "h264", rtmp_codec: str = "h264", channels: int = 8) -> str:
-    """Builds a `config_version: 1` YAML program with one SRT input and SRT + RTMP outputs.
-
-    Interlaced TFF splits each frame into two alternating fields (top field first);
-    GOP is the number of frames between keyframes.
+    """Describe one SRT input and two outputs, one SRT and one RTMP.
+    For interlaced pictures the top set of alternating lines arrives first.
     """
     scan = "1080i5994" if interlaced else f"{PROGRESSIVE_HEIGHT}p5994"
     height = 1080 if interlaced and not deinterlace else PROGRESSIVE_HEIGHT
@@ -113,11 +107,7 @@ destinations:
 
 
 def feed(interlaced: bool) -> Path:
-    """The synthetic signal, encoded once per run and before any engine starts.
-
-    Encoding it live competes with the engine for CPU; the sender then falls behind real time,
-    and a healthy engine looks like it drops frames.
-    """
+    """Cache the test signal so encoding it live cannot slow down the engine."""
     height = 1080 if interlaced else PROGRESSIVE_HEIGHT
     path = Path(os.environ.get("BME_E2E_OUT", "out/e2e")).resolve() / f"feed-{height}{'i' if interlaced else 'p'}.ts"
     if not path.exists():
@@ -132,7 +122,7 @@ def feed(interlaced: bool) -> Path:
 
 
 def rollover_feed() -> Path:
-    """Caches a copy of the progressive feed whose 33-bit PCR/PTS/DTS wrap after `ROLLOVER_AFTER_S` s."""
+    """Move the sender clock close to its 33-bit rollover."""
     source = feed(interlaced=False)
     path = source.with_name(f"{source.stem}-rollover.ts")
     if not path.exists():
@@ -169,7 +159,7 @@ def stalled_track_feed(index: int = 3) -> Path:
 
 
 def feed_without_sound(name: str, *losses: dict[str, float | int]) -> Path:
-    """Caches a progressive feed with one or more `transport.drop_sound` outage specs applied."""
+    """Cache the recording with the requested audio outages."""
     source = feed(interlaced=False)
     path = source.with_name(f"{source.stem}-{name}.ts")
     if not path.exists():
@@ -188,7 +178,7 @@ def private_sound_feed() -> Path:
 
 
 def latm_sound_feed() -> Path:
-    """AAC in LATM (Low-overhead MPEG-4 Audio Transport Multiplex), as used by ISDB-T and DVB-T2 (Japanese/Brazilian and European digital TV standards)."""
+    """Package AAC in LATM to exercise the alternate decoder path."""
     return recoded_sound_feed("latm-sound", "-c:a", "aac", "-b:a", "128k", "-mpegts_flags", "+latm")
 
 
@@ -205,12 +195,12 @@ def recoded_sound_feed(name: str, *options: str) -> Path:
     return path
 
 
-# Y, U, V as decoded, before anyone interprets them (full range uses 0..255 luma; broadcast limited uses 16..235).
+# Full-range brightness runs from 0 to 255. The output should map it to 16 through 235.
 FULL_RANGE_COLOR: Final[tuple[int, int, int]] = (200, 100, 160)
 
 
 def full_range_feed() -> Path:
-    """One flat color, sent as full range the way a badly set up OBS does."""
+    """Send one flat color marked as full range."""
     path = feed(interlaced=False).with_name("feed-full-range.ts")
     if not path.exists():
         luma, blue, red = FULL_RANGE_COLOR
@@ -226,7 +216,7 @@ def full_range_feed() -> Path:
 
 
 def contribution_feed() -> Path:
-    """The interlaced signal in 4:2:2 10-bit, as contribution encoders send it. GPUs do not decode it."""
+    """A 10-bit interlaced source with color samples shared by two neighboring pixels."""
     source = feed(interlaced=True)
     path = source.with_name(f"{source.stem}-422-10bit.ts")
     if not path.exists():
@@ -242,13 +232,13 @@ def contribution_feed() -> Path:
 
 
 def cpu_times() -> tuple[int, int]:
-    """Total and idle jiffies of the whole machine."""
+    """Total and idle CPU ticks across the machine."""
     fields = [int(value) for value in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
     return sum(fields), fields[3] + fields[4]
 
 
 class Rig:
-    """Context manager owning ports, temp directory, config, and subprocesses for one scenario."""
+    """Keep one scenario's files, ports and processes together."""
 
     def __init__(self, name: str, port: int, encoder: str, *, interlaced: bool = False, deinterlace: bool = False,
                  bframes: int = 0, recovery_ms: int = 500, record_rtmp: bool = True,
@@ -310,13 +300,13 @@ class Rig:
             )
 
     def start_network(self) -> None:
-        """Spawns bidirectional `bad_network.py` UDP relays in front of both SRT input and output."""
+        """Route both SRT connections through relays that delay or lose packets."""
         for name, listen, target in (("input_network", self.sender_port, self.in_port),
                                      ("output_network", self.output_port, self.srt_port)):
             self._spawn(name, [sys.executable, "tests/e2e/bad_network.py", str(listen), str(target), *self.network])
 
     def start_engine(self, *options: str) -> None:
-        """Starts `ENGINE_COMMAND` with scenario env vars and blocks up to 10 s for `/v1/status`."""
+        """Start the engine and wait up to 10 s for its status endpoint."""
         output = f"srt://:{self.srt_port}?latency={self.output_latency_ms}" if self.is_output_listener else (
             f"srt://127.0.0.1:{self.output_port}?mode=caller&latency={self.output_latency_ms}")
         env = {
@@ -331,7 +321,7 @@ class Rig:
         self.wait_for(lambda: self.status() is not None, 10, "engine API up")
 
     def start_srt_receiver(self, capture: str = "srt.ts") -> Path:
-        """Spawns `gst-launch-1.0 srtsrc ! filesink` writing raw MPEG-TS to `self.dir / capture`."""
+        """Save the SRT output as a transport stream."""
         path = self.dir / capture
         self._spawn("srt_receiver", [
             "gst-launch-1.0", "-q", "srtsrc", f"uri=srt://127.0.0.1:{self.srt_port}?mode={'caller' if self.is_output_listener else 'listener'}",
@@ -340,21 +330,18 @@ class Rig:
         return path
 
     def start_pace_receiver(self) -> None:
-        """Spawns `pace.py` as an SRT listener logging `(arrival_ms, pts_ms)` per video PES.
-
-        Relies on `pace.py`'s hardcoded `latency=120` ms rather than `self.output_latency_ms`.
-        """
+        """Measure picture timing with a fixed 120 ms receive window."""
         uri = f"srt://127.0.0.1:{self.srt_port}?mode=listener&passphrase={PASSPHRASE}"
         self._spawn("pace_receiver", [sys.executable, "tests/e2e/pace.py", uri])
 
     def output_pictures(self) -> list[tuple[float, float]]:
-        """(arrival, PTS) of every picture the pace receiver got, in ms."""
+        """Arrival and display times of received pictures, in ms."""
         lines = (self.dir / "pace_receiver.log").read_text().splitlines()
         pairs = [line.split() for line in lines[:-1]]
         return [(float(pair[0]), float(pair[1])) for pair in pairs if len(pair) == 2]
 
     def start_rtmp_server(self) -> None:
-        """Spawns local MediaMTX on `self.rtmp_port`, optionally recording segments as TS or fMP4."""
+        """Start the local RTMP server with optional recording."""
         config = self.dir / "mediamtx.yml"
         config.write_text(f"""
 rtmpAddress: 127.0.0.1:{self.rtmp_port}
@@ -374,19 +361,19 @@ paths:
         self._spawn("rtmp_server", ["mediamtx", str(config)])
 
     def rtmp_recordings(self) -> list[Path]:
-        """Returns sorted recorded RTMP segment files matching `self.recording` (`ts` or `mp4`)."""
+        """List recorded RTMP segments in file name order."""
         return sorted(self.dir.glob(f"rtmp/**/*.{self.recording}"))
 
     def _input_uri(self) -> str:
         return f"srt://127.0.0.1:{self.sender_port}?mode={'listener' if self.calls_sender else 'caller'}&passphrase={PASSPHRASE}"
 
     def start_sender(self, seconds: float, source: Path | None = None) -> None:
-        """Spawns `replay.py` to stream `source` (or the default scenario feed) for `seconds` s."""
+        """Replay the chosen input for at most the requested number of seconds."""
         recorded = source or self._feed()
         self._spawn("sender", [sys.executable, "tests/e2e/replay.py", self._input_uri(), str(recorded), str(seconds)])
 
     def start_slow_sender(self, seconds: float, catch_up_speed: float) -> None:
-        """Spawns `catch_up.py` to stream the scenario feed and recover from stalls at `catch_up_speed`x."""
+        """After a pause, send at the requested multiple of normal speed."""
         self._spawn("sender", [sys.executable, "tests/e2e/catch_up.py", self._input_uri(), str(self._feed()),
                                str(seconds), str(catch_up_speed)])
 
@@ -396,17 +383,17 @@ paths:
         return rollover_feed() if self.has_rollover else feed(self.interlaced)
 
     def start_silent_client(self) -> None:
-        """Spawns `silent_client.py`, which opens an SRT session without sending any bytes."""
+        """Connect to the input without sending data."""
         self._spawn("silent_client", [sys.executable, "tests/e2e/silent_client.py", self._input_uri()])
 
     def start_growing_sender(self, seconds: float) -> None:
-        """Spawns `growing_sender.py`, which adds four stereo AAC tracks one by one in reverse PID order."""
+        """Introduce four stereo tracks in descending order of packet ID."""
         destination = f"srt://127.0.0.1:{self.sender_port}?mode=caller&passphrase={PASSPHRASE}"
         self._spawn("sender", [
             sys.executable, "tests/e2e/growing_sender.py", destination, str(PROGRESSIVE_HEIGHT), str(seconds)])
 
     def engine_process(self) -> int:
-        """The engine itself: what was started may be `docker run`."""
+        """Find the engine process even when a wrapper launched it."""
         for folder in Path("/proc").glob("[0-9]*"):
             try:
                 command = (folder / "cmdline").read_bytes().split(b"\0")
@@ -428,7 +415,7 @@ paths:
         return self.processes[name].wait(timeout=timeout)
 
     def request(self, method: str, path: str, body: object = None, token: str = TOKEN, program: str = "pgm1") -> tuple[int, dict]:
-        """Sends an HTTP JSON request to the engine API and returns `(status_code, parsed_json)`."""
+        """Return the HTTP status code and decoded JSON."""
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.api_port}{path}", method=method,
             data=None if body is None else json.dumps(body).encode(),
@@ -441,33 +428,26 @@ paths:
             return error.code, json.loads(error.read() or b"{}")
 
     def status(self) -> dict | None:
-        """Returns the decoded `GET /v1/status` payload, or `None` on `OSError`.
-
-        Does not catch `json.JSONDecodeError`/`ValueError` on malformed bodies.
-        """
+        """Return None on an I/O error. Invalid JSON still raises an error."""
         try:
             return self.request("GET", "/v1/status")[1]
         except OSError:
             return None
 
     def destination(self, name: str) -> dict:
-        """Returns the status dict for destination `name`, or a stub with state `unknown`.
-
-        Returns the stub when `self.status()` is falsy or no entry matches `name`;
-        raises `KeyError` if a truthy status dict omits `"destinations"`.
-        """
+        """Use the unknown state if status is unavailable or the name is missing."""
         status = self.status() or {"destinations": []}
         return next((d for d in status["destinations"] if d["id"] == name), {"state": {"state": "unknown"}})
 
     def command(self, command: str, **fields: object) -> dict:
-        """Posts to `/v1/command` and returns the JSON response; raises `CheckFailed` on non-200."""
+        """Return the engine reply or raise CheckFailed for a non-200 status."""
         code, body = self.request("POST", "/v1/command", {"command": command, **fields})
         if code != 200:
             raise CheckFailed(f"command {command}: HTTP {code} {body}")
         return body
 
     def wait_for(self, condition: Callable[[], bool], timeout: float, label: str) -> float:
-        """Polls `condition` every 50 ms until True (returning elapsed s) or raises `CheckFailed`."""
+        """Poll every 50 ms. Return elapsed seconds or raise CheckFailed on timeout."""
         started = time.monotonic()
         while time.monotonic() - started < timeout:
             engine = self.processes.get("engine")
@@ -479,13 +459,13 @@ paths:
         raise CheckFailed(f"timeout after {timeout}s waiting for: {label}; status={self.status()}")
 
     def wait_streaming(self, *names: str, timeout: float = 8) -> None:
-        """Waits up to `timeout` s per destination for each named destination to enter `streaming`."""
+        """Allow each output up to timeout seconds to start streaming."""
         for name in names:
             self.wait_for(lambda n=name: self.destination(n)["state"]["state"] == "streaming",
                           timeout, f"{name} streaming")
 
     def wait_live(self, timeout: float = 15) -> float:
-        """Waits until neither contingency slate nor freeze is active; returns elapsed s."""
+        """Return seconds waited for live video to replace a freeze or standby picture."""
         def is_live() -> bool:
             liveness = (self.status() or {}).get("liveness", {})
             return not (liveness.get("contingency_slate_active", True) or liveness.get("contingency_freeze_active"))
@@ -493,12 +473,12 @@ paths:
         return self.wait_for(is_live, timeout, "live on air")
 
     def stop_engine(self) -> int:
-        """Sends SIGTERM to the engine and waits up to 10 s for exit; returns the exit code."""
+        """Allow ten seconds for shutdown after SIGTERM. Return the exit code."""
         self.signal("engine", signal.SIGTERM)
         return self.wait_exit("engine", 10)
 
     def events(self, operation: str) -> list[dict]:
-        """Returns all JSON log lines from `engine.log` whose `operation` equals `operation`."""
+        """Read log entries for one operation."""
         lines = self.engine_log.read_text().splitlines()
         parsed = [json.loads(line) for line in lines if line.startswith("{")]
         return [event for event in parsed if event.get("operation") == operation]
@@ -513,12 +493,12 @@ def expected_positions(channels: Sequence[int]) -> dict:
 
 
 def expected_tracks(pairs: int) -> dict:
-    """Expected channel spec for `pairs` consecutive straight-mapped stereo tracks (channels 1..2*pairs)."""
+    """Adjacent channels form stereo pairs, starting with channels 1 and 2."""
     return expected_positions(range(1, 2 * pairs + 1))
 
 
 def expected_mix() -> dict:
-    """Expected RTMP stereo mix spec: L = ch1 (0 dB) + ch5 (-6 dB), R = ch2 (0 dB)."""
+    """Expect channel 1 plus quieter channel 5 on the left and channel 2 on the right."""
     left = create_channel(1)
     fifth = create_channel(5)["contributions"][0]
     left["contributions"].append({"freq_hz": fifth["freq_hz"], "gain_db": fifth["gain_db"] - 6})
@@ -526,16 +506,15 @@ def expected_mix() -> dict:
 
 
 def run_tool(script: str, *args: str) -> tuple[bool, str]:
-    """Runs `tests/media/<script>` with `args` (120 s timeout) and returns `(ok, combined_output)`."""
+    """Allow a media check 120 s. Return success and combined output."""
     command = [sys.executable, f"tests/media/{script}", *args]
     result = subprocess.run(command, capture_output=True, text=True, timeout=120, cwd=ROOT)
     return result.returncode == 0, (result.stdout + result.stderr).strip()
 
 
 def cut(source: Path, start_s: float, seconds: float, name: str) -> Path:
-    """Copies a window (relative to the first packet) for tools that need steady live content.
-
-    Stream copy starts at the previous keyframe: the result may begin up to one GOP early.
+    """Copy part of the recording without re-encoding.
+    The cut can begin early at a picture that can start playback.
     """
     target = source.with_name(name)
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start_s), "-i", str(source),

@@ -1,8 +1,5 @@
-"""Unit tests for FFT channel-identity and gain classification (analyze_channels.py).
-
-Tests loss, swap, unwanted sum, leakage, and AAC tolerance logic on synthesized 48 kHz
-PCM without invoking FFmpeg. `DURATION_SECONDS = 1.5` leaves 1.0 s after skipping the
-0.5 s startup transient (`INITIAL_SKIP_SECONDS`).
+"""Check how the receiver reports missing, misplaced or mixed tones.
+Use generated samples so the tests need no recordings.
 """
 from __future__ import annotations
 
