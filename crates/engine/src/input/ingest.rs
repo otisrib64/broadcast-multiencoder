@@ -70,6 +70,7 @@ pub struct IngestMonitor {
     clock_delay_ns: AtomicI64,
     sessions: AtomicU64,
     degraded: Mutex<Option<String>>,
+    scan_mismatch: Mutex<Option<String>>,
     format_error: Mutex<Option<String>>,
     srt: Mutex<Option<SrtLinkStatus>>,
 }
@@ -93,6 +94,7 @@ impl IngestMonitor {
             clock_delay_ns: AtomicI64::new(0),
             sessions: AtomicU64::new(0),
             degraded: Mutex::new(None),
+            scan_mismatch: Mutex::new(None),
             format_error: Mutex::new(None),
             srt: Mutex::default(),
         }
@@ -132,6 +134,7 @@ impl IngestMonitor {
         let reasons: Vec<String> = no_sound
             .into_iter()
             .chain(lock(&self.degraded).clone())
+            .chain(lock(&self.scan_mismatch).clone())
             .collect();
         if reasons.is_empty() {
             return IngestHealth::Locked;
@@ -190,6 +193,24 @@ impl IngestMonitor {
 
     fn set_degraded(&self, reason: Option<String>) {
         *lock(&self.degraded) = reason;
+    }
+
+    fn check_scan_type(&self, is_interlaced: bool, expects_interlaced: bool) {
+        *lock(&self.scan_mismatch) = (is_interlaced != expects_interlaced).then(|| {
+            format!(
+                "input is {}, configuration expects {}",
+                if is_interlaced {
+                    "interlaced"
+                } else {
+                    "progressive"
+                },
+                if expects_interlaced {
+                    "interlaced"
+                } else {
+                    "progressive"
+                },
+            )
+        });
     }
 }
 
@@ -279,6 +300,7 @@ impl Ingest {
         self.monitor.last_bytes_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.client_since_ms.store(NEVER, Ordering::Relaxed);
         self.monitor.set_degraded(None);
+        *lock(&self.monitor.scan_mismatch) = None;
         *lock(&self.monitor.srt) = None;
         let pipeline = match &self.endpoint {
             InputSource::Srt(peer) => self.build_session(peer)?,
@@ -366,21 +388,8 @@ impl Ingest {
         let Some(info) = info else { return };
         // Runs after deinterlacing, so deinterlaced 1080i is expected to be progressive here.
         let expects_interlaced = self.interlaced && !self.deinterlace;
-        if info.is_interlaced() != expects_interlaced {
-            self.monitor.set_degraded(Some(format!(
-                "input is {}, configuration expects {}",
-                if info.is_interlaced() {
-                    "interlaced"
-                } else {
-                    "progressive"
-                },
-                if expects_interlaced {
-                    "interlaced"
-                } else {
-                    "progressive"
-                },
-            )));
-        }
+        self.monitor
+            .check_scan_type(info.is_interlaced(), expects_interlaced);
     }
 
     fn receive_audio(
@@ -560,6 +569,36 @@ mod tests {
         assert_eq!(monitor.tracks_without_sound(), Some(vec![0]));
         assert!(matches!(monitor.health(), IngestHealth::Degraded { .. }));
         monitor.mark_sound(0);
+        assert_eq!(monitor.health(), IngestHealth::Locked);
+    }
+
+    #[test]
+    fn clears_scan_mismatch_while_preserving_other_warnings() {
+        gst::init().unwrap();
+        let monitor = IngestMonitor::new(ProgramClock::start(), &[]);
+        let other = "unsupported stream data ignored";
+        let mismatch = "input is interlaced, configuration expects progressive";
+        monitor.mark_frame();
+        monitor.set_degraded(Some(other.into()));
+        monitor.check_scan_type(true, false);
+        assert_eq!(
+            monitor.health(),
+            IngestHealth::Degraded {
+                reason: format!("{other}; {mismatch}"),
+            }
+        );
+        monitor.check_scan_type(false, false);
+        assert_eq!(
+            monitor.health(),
+            IngestHealth::Degraded { reason: other.into() }
+        );
+        monitor.set_degraded(None);
+        monitor.check_scan_type(true, false);
+        assert_eq!(
+            monitor.health(),
+            IngestHealth::Degraded { reason: mismatch.into() }
+        );
+        monitor.check_scan_type(false, false);
         assert_eq!(monitor.health(), IngestHealth::Locked);
     }
 

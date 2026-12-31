@@ -19,6 +19,7 @@ Upgrade the engines before `bme-control`: an older engine refuses `if_revision`.
 ### Fixed
 - Reject audio blocks more than 3 s ahead before they count as track arrivals or returns.
 - Keep a copy of a rejected audio mapping beside the state file before replacing it.
+- Clear an input scan mismatch when the scan type matches again, keeping other warnings.
 
 ## [0.3.0] - 2026-12-30 (pre-release)
 
