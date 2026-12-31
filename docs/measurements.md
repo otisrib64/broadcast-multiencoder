@@ -210,6 +210,21 @@ Encoder use was 61% (median) and 91% (highest), with up to 11 sessions, and the 
 
 Senders and receivers were software, in the same machine, with a test signal. A real contribution encoder, a real network, and a platform for hours are still to be tried, off air first.
 
+## 0.3.1 on the card
+
+RTX 4070 Ti, 31 December 2026. The engine of 0.3.1 over the published 0.3.0 image, first without and then with the new scaling filter.
+
+| Test | Without the new filter | As released |
+|---|---|---|
+| `hanging_encoder`, `stuck_encoder`, `uneven_sender`, `uneven_track`, `baseline_progressive`, 12 times each, alone on the card | 60 of 60 | 60 of 60 |
+| Five programs, sent and recorded by another container | 1 h 57 min | 0 h 58 min |
+| One-minute recordings that passed | all 1078 | all 526 |
+| Failures caused in program 1, and recovered | 23 of 23 | 11 of 11 |
+| End-to-end scenarios next to the five programs | 314 runs, all passed | 152 runs, all passed |
+| Highest encoder use and temperature | 89%, 51 °C | 86%, 48 °C |
+
+This is much shorter than the night of 0.3.0. Senders and receivers were software, in the same machine.
+
 ## Memory after reconnections
 
 An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.
