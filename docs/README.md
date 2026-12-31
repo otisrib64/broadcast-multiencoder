@@ -21,6 +21,7 @@ New to broadcasting? Start with the [glossary](glossary.md) and [How it works](.
 
 | I want to | Read |
 |---|---|
+| Build a dashboard | [Dashboard guide](dashboard.md) and [working examples](../examples/api/README.md) |
 | Control a program from Companion or a script | [API](api.md) and [OpenAPI schema](../crates/control/openapi.yaml) |
 | Follow live state or replay past events | [WebSocket snapshots](api.md#live-state) and [event history and streaming](api.md#events) |
 | Monitor the encoder | [Alarms](api.md#alarms) and [Prometheus metrics](api.md#prometheus) |

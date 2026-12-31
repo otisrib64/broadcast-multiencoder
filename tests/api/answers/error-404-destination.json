@@ -1,0 +1,8 @@
+{
+ "method": "POST",
+ "path": "/api/v1/programs/pgm1/destinations/nope/stop",
+ "status": 404,
+ "body": {
+  "error": "destination 'nope' not found in program 'pgm1'"
+ }
+}

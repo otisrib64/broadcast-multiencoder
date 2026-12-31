@@ -1,0 +1,159 @@
+{
+ "method": "GET",
+ "path": "/api/v1/programs/pgm1/config",
+ "status": 200,
+ "body": {
+  "config_version": 1,
+  "program": {
+   "id": "pgm1",
+   "name": "E2E"
+  },
+  "input": {
+   "type": "srt",
+   "mode": "listener",
+   "port_env": "IN_PORT",
+   "url_env": null,
+   "passphrase_env": "IN_PASS",
+   "latency_ms": 200,
+   "reserve_ms": 150,
+   "video": {
+    "format": "720p5994",
+    "field_order": "tff",
+    "color": "bt709-limited"
+   },
+   "audio_map": [
+    {
+     "track": 0,
+     "channel": 0,
+     "to": 1
+    },
+    {
+     "track": 0,
+     "channel": 1,
+     "to": 2
+    },
+    {
+     "track": 1,
+     "channel": 0,
+     "to": 3
+    },
+    {
+     "track": 1,
+     "channel": 1,
+     "to": 4
+    },
+    {
+     "track": 2,
+     "channel": 0,
+     "to": 5
+    },
+    {
+     "track": 2,
+     "channel": 1,
+     "to": 6
+    },
+    {
+     "track": 3,
+     "channel": 0,
+     "to": 7
+    },
+    {
+     "track": 3,
+     "channel": 1,
+     "to": 8
+    }
+   ]
+  },
+  "channels": {},
+  "delays": {
+   "video_ms": 0,
+   "audio_ms": 0
+  },
+  "output_buffer": {
+   "enabled": false,
+   "ms": 50
+  },
+  "contingency": {
+   "freeze": null,
+   "slate": null,
+   "failover_confirm_ms": 1000,
+   "recovery_confirm_ms": 500,
+   "recovery": "automatic",
+   "audio": "silence"
+  },
+  "on_restart": "resume",
+  "video_profiles": {
+   "h264": {
+    "codec": "h264",
+    "encoder": "x264",
+    "resolution": "1280x720",
+    "fps": "60000/1001",
+    "interlaced": "preserve",
+    "chroma": "yuv420",
+    "rate_control": "cbr",
+    "bitrate_kbps": 6000,
+    "vbv_buffer_ms": 1000,
+    "gop_frames": 60,
+    "preset": "p5",
+    "tune": "hq",
+    "bframes": 0,
+    "lookahead": 0,
+    "output_color": null
+   }
+  },
+  "destinations": [
+   {
+    "id": "srt",
+    "protocol": "srt",
+    "url_env": "SRT_URL",
+    "key_env": null,
+    "passphrase_env": "SRT_PASS",
+    "video_profile": "h264",
+    "audio_format": "aac-4x2",
+    "transport_bitrate_kbps": null,
+    "tracks": [],
+    "reconnect": {
+     "initial_backoff_ms": 500,
+     "max_backoff_ms": 2000
+    }
+   },
+   {
+    "id": "rtmp",
+    "protocol": "rtmp",
+    "url_env": "RTMP_URL",
+    "key_env": "RTMP_KEY",
+    "passphrase_env": null,
+    "video_profile": "h264",
+    "audio_format": null,
+    "transport_bitrate_kbps": null,
+    "tracks": [
+     {
+      "name": "mix",
+      "codec": "aac",
+      "bitrate_kbps": 192,
+      "L": [
+       {
+        "channel": 1,
+        "gain_db": 0.0
+       },
+       {
+        "channel": 5,
+        "gain_db": -6.0
+       }
+      ],
+      "R": [
+       {
+        "channel": 2,
+        "gain_db": 0.0
+       }
+      ]
+     }
+    ],
+    "reconnect": {
+     "initial_backoff_ms": 500,
+     "max_backoff_ms": 2000
+    }
+   }
+  ]
+ }
+}
