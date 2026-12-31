@@ -1,7 +1,5 @@
-//! Shared error type for `bme-core` and engine command boundaries.
-//!
-//! Returned during YAML/JSON config loading, SRT/RTMP URI validation, live audio
-//! and delay command validation, and command rejection once engine shutdown begins.
+//! Problems reported when loading a program or changing it on air.
+//! Both services use these errors to explain which setting or command was refused.
 
 use thiserror::Error;
 
@@ -16,11 +14,11 @@ pub enum CoreError {
     #[error("invalid RTMP URI: {0}")]
     InvalidRtmpUri(String),
 
-    /// Interlaced video draws half-frames per field; ITU-R BT.2100 HDR forbids interlacing.
+    /// The configuration rejects high dynamic range (HDR) with interlaced video.
     #[error("interlaced HDR is prohibited by ITU-R BT.2100 (format={format}, color={color})")]
     ProhibitedInterlacedHdr { format: String, color: String },
 
-    /// Classic RTMP lacks HDR signaling; HDR needs Enhanced RTMP (`ertmp`) or SRT.
+    /// A destination using classic RTMP cannot request HDR here.
     #[error("classic RTMP destination '{destination}' cannot carry HDR color '{color}'; use eRTMP or SRT")]
     ProhibitedClassicRtmpHdr { destination: String, color: String },
 
@@ -48,20 +46,20 @@ pub enum CoreError {
     )]
     InvalidBitrate { profile: String, bitrate_kbps: u32 },
 
-    /// Video Buffering Verifier size (ms) outside `100..=10_000`; caps short-term bitrate spikes.
+    /// Decoder buffer size expressed in milliseconds of video.
     #[error(
         "invalid VBV buffer {vbv_buffer_ms}ms in profile '{profile}': must be in 100..=10000ms"
     )]
     InvalidVbvBufferMs { profile: String, vbv_buffer_ms: u32 },
 
-    /// Fixed muxrate (constant container bitrate) applies only to MPEG-TS over SRT, not FLV/RTMP.
+    /// Only SRT can request a fixed rate for the combined sound and picture.
     #[error("transport_bitrate_kbps is only supported on MPEG-TS (srt) destinations, not '{protocol}' in '{destination}'")]
     UnsupportedTransportBitrate {
         destination: String,
         protocol: String,
     },
 
-    /// Fixed MPEG-TS bitrate (kbps) leaves <5% headroom for packet headers, tables, and padding.
+    /// The combined rate must allow 5% extra for headers, timing and padding.
     #[error("transport_bitrate_kbps ({transport_kbps} kbps) in '{destination}' is below minimum {min_required_kbps} kbps (video + audio + 5% MPEG-TS overhead)")]
     TransportBitrateTooLow {
         destination: String,
@@ -69,7 +67,7 @@ pub enum CoreError {
         min_required_kbps: u32,
     },
 
-    /// Config must reference an uppercase env var name, never an inline URL, key, or passphrase.
+    /// Use the name of an environment variable for a URL, key or passphrase.
     #[error("invalid env var reference in '{field}': must be uppercase ASCII identifier, never a literal URL or secret")]
     InvalidEnvVarRef { field: String },
 

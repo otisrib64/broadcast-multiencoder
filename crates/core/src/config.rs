@@ -1,10 +1,7 @@
-//! Parse one program before starting input, encoders and destinations.
-//! Start at `ProgramConfig::from_yaml_str` for parsing and validation.
-//! Fields ending in `_env` name environment variables read at engine startup.
-//! Names start with an uppercase ASCII letter or underscore and contain only
-//! uppercase ASCII letters, digits, or underscores.
-//! The schema also covers settings reserved for future use. The engine checks
-//! which inputs and encoder settings it can run in `bme-engine`'s `ensure_supported`.
+//! One program file describes the input, encoders and destinations.
+//! Fields ending in `_env` name environment variables. Use uppercase ASCII
+//! letters, digits and underscores, with no leading digit.
+//! The engine checks which parsed settings it supports before starting.
 
 mod validation;
 
@@ -43,7 +40,7 @@ pub struct ProgramConfig {
     /// Defaults to resuming eligible destinations at startup.
     #[serde(default)]
     pub on_restart: RestartPolicy,
-    /// Recipes keyed by name. Destinations using the same key share one video encoder.
+    /// Destinations using the same profile name share a video encoder.
     pub video_profiles: BTreeMap<String, VideoProfile>,
     /// At least one output. Each ID must be unique within the program.
     pub destinations: Vec<DestinationConfig>,
@@ -64,9 +61,9 @@ pub struct ProgramMeta {
 pub enum InputType {
     Srt,
     Decklink,
-    /// Reserved; refused by `bme-engine`'s `ensure_supported`.
+    /// Reserved for future inputs.
     Ndi,
-    /// Reserved; refused by `bme-engine`'s `ensure_supported`.
+    /// Reserved for future inputs.
     St2110,
 }
 
@@ -91,13 +88,12 @@ pub struct InputConfig {
     /// Optional variable holding an SRT passphrase of 10 to 79 bytes.
     #[serde(default)]
     pub passphrase_env: Option<String>,
-    /// SRT receive window (UDP retransmission buffer) in milliseconds, 0 to 10,000.
-    /// Defaults to 300. Separate from the mixer's `reserve_ms`.
+    /// Time for SRT to recover lost packets, 0 to 10,000 ms. Defaults to 300.
     #[serde(default = "default_latency_ms")]
     pub latency_ms: u32,
-    /// Mixer timing allowance in milliseconds, 100 to 1,000. Defaults to 150.
-    /// Counts later arrivals (still accepted if a frame slot is free) and adds
-    /// to output pacing when the output buffer is enabled.
+    /// Mixer allowance for late input, 100 to 1,000 ms. Defaults to 150.
+    /// A late picture can still use a free slot. The output buffer adds this
+    /// allowance to its wait when enabled.
     #[serde(default = "default_reserve_ms")]
     pub reserve_ms: u32,
     pub video: InputVideoConfig,
@@ -123,8 +119,8 @@ fn default_reserve_ms() -> u32 {
     150
 }
 
-/// The engine accepts only limited-range BT.709 (standard HD color space).
-/// Limited (TV) range maps 8-bit luma to 16–235 instead of full-range 0–255.
+/// The engine accepts limited-range BT.709, the HD color standard.
+/// Black is 16 and white is 235 on an 8-bit brightness scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorSpace {
     #[serde(rename = "bt709-limited", alias = "sdr-bt709")]
@@ -184,13 +180,12 @@ impl InputVideoConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioMapEntry {
-    /// Zero-based position (0 to 63) by ascending audio packet identifier (PID) for SRT.
-    /// Each PID identifies one stream in the incoming transport.
-    /// DeckLink carries all embedded channels on track zero.
+    /// Input track, starting at zero. SRT sorts audio streams by packet ID
+    /// (PID) and accepts positions 0 to 63. DeckLink uses track zero.
     pub track: u16,
     /// Zero-based channel inside the track, 0 to 63 for SRT or 0 to 15 for DeckLink.
     pub channel: u16,
-    /// One-based discrete program channel.
+    /// Program channel, numbered from one.
     pub to: u16,
 }
 
@@ -285,14 +280,14 @@ pub enum VideoCodec {
 #[serde(rename_all = "snake_case")]
 pub enum VideoEncoder {
     Nvenc,
-    /// GPL; present only in the QA image.
+    /// CPU encoder included in the QA image.
     X264,
-    /// BSD CPU encoder: progressive, constrained baseline. Zero-GPL fallback without a GPU.
+    /// CPU encoder for progressive video in the production image.
     Openh264,
 }
 
-/// Preserve keeps both fields at the input size and frame rate. Deinterlace
-/// composes one progressive picture per field before output rate conversion.
+/// Preserve keeps both fields at the input size and rate. Deinterlace
+/// builds one complete picture per field before changing the output rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterlacePolicy {
@@ -321,16 +316,14 @@ pub enum ChromaSubsampling {
     Yuv444,
 }
 
-/// One video encoding recipe. The engine validates all recipes and builds only
-/// those selected by a destination.
+/// The engine checks all video profiles but builds only those used by a destination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoProfile {
     pub codec: VideoCodec,
     pub encoder: VideoEncoder,
     pub resolution: Resolution,
-    /// Output *frame* rate: `1080i59.94` is `30000/1001` because interlaced
-    /// broadcast names state field rate and two fields make one frame.
+    /// Full frames per second. `1080i5994` has two fields per frame, so use `30000/1001`.
     pub fps: FrameRate,
     pub interlaced: InterlacePolicy,
     #[serde(default)]
@@ -342,8 +335,8 @@ pub struct VideoProfile {
     /// NVENC and x264 use 1,000 ms if omitted.
     #[serde(default)]
     pub vbv_buffer_ms: Option<u32>,
-    /// Group of pictures (GOP) length in frames, 1 to 600. A requested keyframe
-    /// can start a new group early.
+    /// Frames per group of pictures (GOP), 1 to 600. A keyframe lets a receiver
+    /// start decoding and can start the next group early.
     pub gop_frames: u32,
     /// NVENC speed and quality setting, `p1` (fastest) through `p7` (highest quality).
     /// Required even for CPU encoders, which ignore it.
@@ -355,8 +348,8 @@ pub struct VideoProfile {
     /// Maximum 7 for NVENC, 16 for x264 and zero for OpenH264.
     #[serde(default)]
     pub bframes: u8,
-    /// Future frames the encoder inspects to improve rate control at the cost of delay.
-    /// Zero by default; maximum 32 for NVENC, 250 for x264 and zero for OpenH264.
+    /// Frames inspected ahead to control bitrate. This adds delay. Defaults to zero.
+    /// Maximum 32 for NVENC, 250 for x264 and zero for OpenH264.
     #[serde(default)]
     pub lookahead: u8,
     /// None inherits the input color for destination checks.
@@ -405,10 +398,9 @@ pub struct DestinationConfig {
     /// Shorthand for consecutive stereo pairs. Mutually exclusive with nonempty tracks.
     #[serde(default)]
     pub audio_format: Option<AudioLayout>,
-    /// Optional fixed SRT transport rate in kbps. Must cover video plus audio
-    /// and at least 5% overhead. None selects variable transport rate. Fixed
-    /// muxrate can push the stream clock (PCR, Program Clock Reference) ahead of
-    /// decoding time (`bme-engine` warns on startup).
+    /// Optional fixed SRT transport rate in kbit/s. Allow at least 5% above the
+    /// combined video and audio rate. The engine warns that a fixed rate can put
+    /// the stream clock (PCR) ahead of the time to decode a frame.
     #[serde(default)]
     pub transport_bitrate_kbps: Option<u32>,
     /// Explicit stereo mixes in delivery order. RTMP and Enhanced RTMP permit one track.
@@ -419,9 +411,8 @@ pub struct DestinationConfig {
     pub reconnect: Option<ReconnectPolicy>,
 }
 
-/// Pack consecutive program channels into stereo AAC pairs (AAC is a lossy audio
-/// codec, encoded here as stereo at 48 kHz). Pair one carries channels 1 and 2 at
-/// unity gain. The layouts produce four or eight pairs.
+/// Pack consecutive channels into four or eight stereo pairs. The first pair
+/// plays channels 1 and 2 at their original levels. Each pair uses AAC audio at 48 kHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioLayout {
     #[serde(rename = "aac-4x2")]
@@ -466,8 +457,8 @@ pub struct AudioTrackMix {
 pub struct ChannelContribution {
     /// One-based program channel up to the declared channel count.
     pub channel: u16,
-    /// Finite gain in decibels with no lower bound. Zero preserves amplitude. Each
-    /// gain and the combined gain for repeated channels must be at most +24 dB.
+    /// Gain in decibels. Zero keeps the original level. Each gain must be finite.
+    /// The +24 dB limit also applies after combining repeated channels.
     pub gain_db: f64,
 }
 
@@ -477,7 +468,7 @@ pub struct ChannelContribution {
 pub struct ReconnectPolicy {
     /// Positive first retry base in milliseconds, at most the maximum base.
     pub initial_backoff_ms: u64,
-    /// Upper bound before jitter. The final wait can exceed it.
+    /// Maximum base wait. Random variation can make the actual wait longer.
     pub max_backoff_ms: u64,
 }
 
@@ -490,9 +481,9 @@ impl Default for ReconnectPolicy {
     }
 }
 
-/// Return the retry wait in milliseconds. Attempts zero and one use the initial
-/// base. Double at most 20 times and cap the base before adding ±20% jitter.
-/// `jitter_unit` is in `[0.0, 1.0]` (`0.5` yields zero jitter).
+/// Wait in ms. Attempts zero and one use the initial value. Double at most
+/// 20 times, then cap the result. A `jitter_unit` from 0 to 1 adjusts this by
+/// −20% to +20% so callers need not all retry at once.
 pub fn next_backoff_ms(policy: ReconnectPolicy, attempt: u32, jitter_unit: f64) -> u64 {
     let shift = attempt.saturating_sub(1).min(20);
     let factor = 1u64 << shift;
@@ -533,8 +524,7 @@ impl ProgramConfig {
         Ok(cfg)
     }
 
-    /// Read a UTF-8 file synchronously and validate its contents. Read errors
-    /// include the file path. Parse and configuration errors propagate.
+    /// Read and validate a UTF-8 file synchronously. Read errors include the path.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path_ref = path.as_ref();
         let raw = fs::read_to_string(path_ref).map_err(|e| CoreError::Io {
@@ -544,7 +534,7 @@ impl ProgramConfig {
         Self::from_yaml_str(&raw)
     }
 
-    /// Highest declared discrete audio channel index (minimum 2; validation caps indices at 64).
+    /// Highest named or mapped channel, with a minimum of two and a validated maximum of 64.
     pub fn declared_channel_count(&self) -> u16 {
         let max_named = self.channels.keys().copied().max().unwrap_or(0);
         let max_mapped = self
@@ -567,15 +557,14 @@ impl ProgramConfig {
         (0..pairs).map(discrete_pair).collect()
     }
 
-    /// Total elementary audio bitrate (kbps) carried by a destination.
+    /// Combined audio rate in kbit/s before packaging.
     pub fn destination_audio_bitrate_kbps(&self, dest: &DestinationConfig) -> u32 {
         self.destination_tracks(dest)
             .iter()
             .fold(0, |total, track| total.saturating_add(track.bitrate_kbps))
     }
 
-    /// Whether interlaced fields survive to the encoders. Returns `false` if any
-    /// profile disagrees; validation enforces agreement on interlaced input.
+    /// Keep interlaced video only if every profile requests it.
     pub fn output_interlaced(&self) -> bool {
         self.input.video.is_interlaced()
             && self

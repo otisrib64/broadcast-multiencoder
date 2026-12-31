@@ -1,7 +1,5 @@
-//! Check the parsed program before resolving endpoints or starting media.
-//! Checks run in order. The caller receives the first configuration error.
-//! A transport stream combines video, audio, timing and program tables.
-//! Resolution evenness is checked when parsing; encoder, HDR and chroma limits live in `bme-engine`.
+//! Check the whole program before opening inputs or outputs. Return the first error.
+//! The engine checks support for the chosen hardware and codecs separately.
 
 use std::collections::HashSet;
 
@@ -21,8 +19,7 @@ const MIN_CONFIRM_MS: u64 = 100;
 const MAX_CONFIRM_MS: u64 = 60_000;
 const MAX_GOP_FRAMES: u32 = 600;
 const MAX_INPUT_LATENCY_MS: u32 = 10_000;
-/// The minimum leaves room for decoding (up to 66 ms measured at 1080i).
-/// The maximum stays below the program’s raw video queue limit.
+/// Leave time for decoding and stay below the raw picture queue limit.
 const INPUT_RESERVE_MS: std::ops::RangeInclusive<u32> = 100..=1_000;
 const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
@@ -79,7 +76,6 @@ impl ProgramConfig {
         if self.config_version != SUPPORTED_CONFIG_VERSION {
             return Err(CoreError::UnsupportedConfigVersion(self.config_version));
         }
-        // BT.2100 defines HDR as progressive only.
         if self.input.video.is_interlaced() && self.input.video.color.is_hdr() {
             return Err(CoreError::ProhibitedInterlacedHdr {
                 format: self.input.video.format.to_string(),
@@ -136,7 +132,7 @@ impl ProgramConfig {
                 format!("must be in {INPUT_RESERVE_MS:?}"),
             ));
         }
-        // `route_to_bus` writes directly without mixing at ingest, so two sources cannot share a target.
+        // Each source writes directly to its channel. A second source would overwrite the first.
         let mut routed = HashSet::with_capacity(input.audio_map.len());
         for entry in &input.audio_map {
             validate_channel(entry.to)?;
@@ -233,7 +229,7 @@ impl ProgramConfig {
         if !self.input.video.is_interlaced() {
             return Ok(());
         }
-        // Deinterlacing runs once on the shared input canvas before encoders branch.
+        // All encoders share the picture after the input fields have been combined.
         let first_policy = self.video_profiles.values().next().map(|p| p.interlaced);
         if first_policy != Some(profile.interlaced) {
             return reject("interlaced", "all profiles must share one policy".into());
@@ -241,8 +237,7 @@ impl ProgramConfig {
         if profile.interlaced == InterlacePolicy::Deinterlace {
             return Ok(());
         }
-        // Measured on an RTX 4070 Ti: the GPU has no field encoding, and GStreamer then weaves both
-        // fields into progressive frames without any error.
+        // Only the x264 path supports keeping both fields here.
         if profile.encoder != VideoEncoder::X264 {
             return reject(
                 "interlaced",
@@ -299,7 +294,6 @@ impl ProgramConfig {
                 });
             };
             let effective_color = profile.output_color.unwrap_or(self.input.video.color);
-            // Classic FLV/RTMP has no HDR signaling.
             if dest.protocol == DestinationProtocol::Rtmp && effective_color.is_hdr() {
                 return Err(CoreError::ProhibitedClassicRtmpHdr {
                     destination: dest.id.clone(),
@@ -401,7 +395,7 @@ impl ProgramConfig {
                 }
                 validate_gain_db(&field, contrib.gain_db)?;
             }
-            // A channel named twice adds up, and the API refuses the sum it would then show.
+            // Apply the same gain limit to the combined level that the API will report.
             let summed = TrackMapping::from(track);
             for contrib in summed.left.iter().chain(&summed.right) {
                 validate_gain_db(&field, contrib.gain_db)?;

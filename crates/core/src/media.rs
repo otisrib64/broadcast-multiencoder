@@ -1,10 +1,6 @@
-//! Typed media formats parsed at the YAML boundary (`1080i5994`, `60000/1001`, `1920x1080`).
-//!
-//! Used by `ProgramConfig` during validation and by `bme-engine` when matching capture caps
-//! and configuring encoders. Broadcast names encode *field* rate for interlaced formats (two
-//! alternating half-height fields per full frame); `VideoFormat` always stores full-frame rate.
-//! Encoders use 4:2:0 chroma subsampling (half color resolution on both axes), so dimensions
-//! must be even.
+//! Parse sizes and rates for program files and capture checks. Interlaced video
+//! sends alternating lines in two fields. Its name gives fields per second,
+//! but the engine counts complete frames per second.
 
 use std::fmt;
 use std::str::FromStr;
@@ -24,7 +20,7 @@ pub struct FrameRate {
 }
 
 impl FrameRate {
-    /// Constructs a rational rate without normalizing or checking `den > 0`. Callers must ensure `den > 0`.
+    /// Pass a nonzero denominator. Equality compares both numbers without reducing the fraction.
     pub const fn new(num: u32, den: u32) -> Self {
         Self { num, den }
     }
@@ -60,7 +56,7 @@ impl fmt::Display for FrameRate {
     }
 }
 
-/// Even-dimension raster size (4:2:0 chroma requires even width and height).
+/// Picture size in pixels. Even sides let each 2×2 block share color samples (4:2:0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Resolution {
@@ -99,8 +95,7 @@ impl fmt::Display for Resolution {
     }
 }
 
-/// Broadcast raster name such as `1080i5994`. For interlaced names the trailing
-/// number is the field rate, so `frame_rate` is half of it (`1080i5994` = 30000/1001).
+/// In `1080i5994`, 59.94 fields per second give 30000/1001 full frames per second.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct VideoFormat {
@@ -108,11 +103,11 @@ pub struct VideoFormat {
     pub resolution: Resolution,
     /// `true` for interlaced formats (only `1080i50`, `1080i5994`, and `1080i60` are accepted).
     pub interlaced: bool,
-    /// Full frames per second (half the named field rate when `interlaced` is `true`).
+    /// Full frames per second.
     pub frame_rate: FrameRate,
 }
 
-/// Maps broadcast rate suffixes; `2398`, `2997`, and `5994` are NTSC `N*1000/1001` rates.
+/// The suffixes 2398, 2997 and 5994 stand for 24, 30 and 60 times 1000/1001.
 fn nominal_rate(digits: &str) -> Option<FrameRate> {
     Some(match digits {
         "2398" => FrameRate::new(24_000, 1001),

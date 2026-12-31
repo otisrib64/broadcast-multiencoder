@@ -1,9 +1,6 @@
-//! Which discrete program channels feed each stereo output track, for every destination.
-//!
-//! A discrete channel is one independent mono audio channel (`1..=64`) on the 48 kHz
-//! internal bus. Each destination carries one or more stereo tracks mixed from those
-//! channels. `bme-engine` validates live updates with this module before persisting
-//! them via `MappingStore` and ramping mixer gains without clicks.
+//! Each program has up to 64 independent mono channels. A stereo track mixes
+//! some of those channels into the left speaker and some into the right.
+//! The engine checks live edits here before saving and applying them.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +8,7 @@ use crate::config::{AudioTrackMix, ChannelContribution, ProgramConfig};
 use crate::contracts::{validate_gain_db, validate_ramp_ms, AudioGainMatrix};
 use crate::error::CoreError;
 
-/// Default gain-ramp (ms) for `ResetAudioMapping` and omitted `AudioMappingUpdate.ramp_ms`.
+/// Time in ms to ease into a reset or a replacement mix when no time is given.
 pub const DEFAULT_RAMP_MS: u32 = 20;
 
 /// Channels mixed into the two positions of one stereo track, as in the YAML `tracks`.
@@ -29,7 +26,7 @@ pub struct TrackMapping {
 #[serde(deny_unknown_fields)]
 pub struct DestinationMapping {
     pub id: String,
-    /// Stereo tracks in configured order; length is fixed while encoders are running.
+    /// Track order and count follow the running encoders.
     pub tracks: Vec<TrackMapping>,
 }
 
@@ -39,7 +36,7 @@ pub struct DestinationMapping {
 pub struct AudioMappingUpdate {
     /// Non-empty list of destinations to replace, each appearing at most once.
     pub destinations: Vec<DestinationMapping>,
-    /// Linear crossfade duration in ms (`0..=MAX_RAMP_MS`); defaults to `DEFAULT_RAMP_MS` (20 ms).
+    /// Time to move from the old levels to the new ones, 0 to 5,000 ms. Defaults to 20.
     #[serde(default = "default_ramp_ms")]
     pub ramp_ms: u32,
 }
@@ -48,16 +45,13 @@ fn default_ramp_ms() -> u32 {
     DEFAULT_RAMP_MS
 }
 
-/// Whether persisted state would survive a restart.
-///
-/// Reused for both live audio mappings (`AudioMappingStatus.storage`, via `MappingStore`)
-/// and stopped destinations (`RecoveryStatus.stops`, via `StopStore`).
+/// Disk state for either the audio mix or the list of stopped destinations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MappingStorage {
     /// The engine runs without a state directory (`BME_STATE_DIR` unset or empty).
     Disabled,
-    /// A snapshot is queued or being written on the background state-writer thread.
+    /// Waiting for a background write to finish.
     Saving,
     /// The latest snapshot has been atomically written to disk.
     Saved,
@@ -65,7 +59,7 @@ pub enum MappingStorage {
     Failed,
 }
 
-/// Persistence state and current live audio mappings reported in `EngineStatus`.
+/// Current mix and whether it was saved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMappingStatus {
     pub storage: MappingStorage,
@@ -73,14 +67,14 @@ pub struct AudioMappingStatus {
     pub destinations: Vec<DestinationMapping>,
 }
 
-/// The mapping of a whole program. Always valid for the configuration it came from.
+/// All destination mixes for one program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioMapping {
     channels: u16,
     destinations: Vec<DestinationMapping>,
 }
 
-/// The YAML may name a channel twice on one side, and both gains add up.
+/// Repeated channels combine by adding signal amplitudes, not decibels.
 fn merge_repeated(side: &[ChannelContribution]) -> Vec<ChannelContribution> {
     let mut merged: Vec<ChannelContribution> = Vec::with_capacity(side.len());
     for next in side {
@@ -125,8 +119,7 @@ fn validate_side(side: &[ChannelContribution], channels: u16) -> Result<(), Core
 }
 
 impl AudioMapping {
-    /// Builds the initial live mapping from `cfg`. Sums duplicate channels via `merge_repeated`
-    /// (unlike API updates via `replace`, which reject duplicates).
+    /// Combine repeated channels on each side when loading YAML. Live edits reject repeats.
     pub fn from_config(cfg: &ProgramConfig) -> Self {
         let destinations = cfg
             .destinations
@@ -194,9 +187,7 @@ impl AudioMapping {
         Ok(())
     }
 
-    /// The mapping after changing one gain. A muted channel leaves the mapping.
-    ///
-    /// `gain_db` is validated even when `muted` is `true`, and has no lower bound.
+    /// Muting removes the channel from this side. The supplied gain must still be valid.
     pub fn with_gain(&self, update: &AudioGainMatrix) -> Result<Self, CoreError> {
         update.validate()?;
         if update.input_channel > self.channels {

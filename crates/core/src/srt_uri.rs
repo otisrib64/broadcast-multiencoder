@@ -1,17 +1,12 @@
-//! SRT and RTMP/RTMPS URI validation and default SRT latency injection.
-//!
-//! Called by `bme-engine::settings` before passing URIs to `srtsrc`, `srtsink`, or `rtmp2sink`.
-//! SRT (Secure Reliable Transport) runs over UDP and retransmits lost packets within a fixed
-//! latency window (in ms), set via `latency`, `rcvlatency`, or `peerlatency`. Rejects query keys
-//! without `=` (which can crash `gst-plugins-bad`) and characters unsafe in pipeline strings.
+//! Check stream addresses before the engine hands them to the media library.
+//! SRT allows time to resend lost packets. Outgoing connections get a default
+//! window when the address has no explicit latency option.
 
 use crate::error::CoreError;
 
-/// At 120 ms, plain SRT lost packets on a network with 2% loss and short cuts; at 300 ms, none.
 pub const DEFAULT_SRT_LATENCY_MS: u32 = 300;
 
-/// Allowlisted libsrt / GStreamer `srtsrc` query option keys safe to mention in error messages.
-/// Prevents leaking secrets when an operator mistypes a passphrase without `=`.
+/// Only echo known option names. A malformed key could contain a secret.
 const KNOWN_SRT_QUERY_KEYS: &[&str] = &[
     "conntimeo",
     "drifttracer",
@@ -58,8 +53,8 @@ fn has_forbidden_pipeline_chars(uri: &str) -> bool {
         .any(|c| matches!(c, '"' | '\'' | '\n' | '\r' | ' '))
 }
 
-/// Validates an SRT URI against `gst-plugins-bad` segfaults (query key without `=`),
-/// `#` fragment stripping bypasses, and pipeline injection characters.
+/// Check the scheme, reject quotes, spaces, line breaks and fragments,
+/// and require `=` in each nonempty query part. Values are not checked here.
 pub fn validate_srt_uri(uri: &str) -> Result<&str, CoreError> {
     if !uri.starts_with("srt://") {
         return Err(CoreError::InvalidSrtUri(
@@ -98,16 +93,14 @@ pub fn validate_srt_uri(uri: &str) -> Result<&str, CoreError> {
     Ok(uri)
 }
 
-/// Adds `DEFAULT_SRT_LATENCY_MS` if no lowercase latency option (`latency`, `rcvlatency`,
-/// `peerlatency`) is present (even with an empty value like `?latency=`). GStreamer's default is
-/// 125 ms. Call `validate_srt_uri` first.
+/// Call after validation. Even an empty `latency`, `rcvlatency` or `peerlatency`
+/// prevents the default. Names must be lowercase.
 pub fn with_default_srt_latency(uri: &str) -> String {
     let query = uri.split_once('?').map(|(_, query)| query);
     let chooses_window = query.is_some_and(|query| {
         query
             .split('&')
             .filter_map(|param| param.split_once('='))
-            // Case-sensitive check against standard lowercase SRT parameter names.
             .any(|(key, _)| matches!(key, "latency" | "rcvlatency" | "peerlatency"))
     });
     if chooses_window {
@@ -121,7 +114,7 @@ pub fn with_default_srt_latency(uri: &str) -> String {
     format!("{uri}{separator}latency={DEFAULT_SRT_LATENCY_MS}")
 }
 
-/// Validates an RTMP/RTMPS URI against scheme and pipeline injection characters.
+/// Check the RTMP or RTMPS prefix and reject quotes, spaces and line breaks.
 pub fn validate_rtmp_uri(uri: &str) -> Result<&str, CoreError> {
     if !(uri.starts_with("rtmp://") || uri.starts_with("rtmps://")) {
         return Err(CoreError::InvalidRtmpUri(

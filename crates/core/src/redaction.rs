@@ -1,9 +1,6 @@
-//! Best-effort pattern redaction for secrets appearing in URLs and error messages.
-//!
-//! Shared by `bme-engine` and `bme-control` before logging diagnostics or returning HTTP
-//! errors. Regex-only matching is fail-open on unrecognized patterns; in `bme-engine`,
-//! `settings::Redactor` first strips known configured secret values verbatim. Does not
-//! redact HTTP `Bearer` tokens (`BME_API_TOKEN`).
+//! Filter recognizable secrets in diagnostic text from either service.
+//! The engine can also hide configured values with `settings::Redactor`.
+//! Keep bearer tokens out of this text. These patterns do not cover them.
 
 use std::sync::OnceLock;
 
@@ -33,8 +30,8 @@ fn rtmp_key_regex() -> &'static Regex {
     })
 }
 
-/// Redacts RTMP/RTMPS stream keys, SRT passphrases/streamids, and URL userinfo (`user:pass@`)
-/// by replacing them with `[REDACTED]`. Safe to call on arbitrary error text.
+/// Hide URL credentials, SRT passphrases and stream IDs, and RTMP or RTMPS keys.
+/// Unrecognized text passes through unchanged.
 pub fn redact_secrets(input: &str) -> String {
     let step1 = userinfo_regex().replace_all(input, "${1}[REDACTED]@");
     let step2 = srt_secret_regex().replace_all(&step1, "${1}=[REDACTED]");

@@ -1,9 +1,6 @@
-//! Wire contract between `bme-engine` (source of truth) and `bme-control`.
-//!
-//! Defines the JSON types exchanged on `GET /v1/status` and `POST /v1/command`.
-//! `bme-control` holds no program state of its own and forwards these commands directly.
-//! Broadcast units (dBFS, priming delay, GOP, access unit, SRT latency) are documented
-//! where each type first uses them.
+//! JSON shared by the engine and control service. The engine answers
+//! status reads at `GET /v1/status` and takes commands at `POST /v1/command`.
+//! Control caches status and forwards commands.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,48 +11,47 @@ use crate::delay::{DelayConfig, OutputBufferConfig};
 use crate::error::CoreError;
 
 pub const CANONICAL_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
-/// AAC frame length; also the FFmpeg AAC encoder priming delay (leading filter-warmup samples
-/// emitted before real audio, 21.333 ms at 48 kHz).
+/// Samples per AAC audio frame. The encoder also needs one frame to warm up,
+/// about 21 ms at 48 kHz.
 pub const AAC_FRAME_SAMPLES: u32 = 1024;
-/// Discrete channel index ceiling on the internal bus (independent mono audio channels `1..=64`).
+/// Highest channel number in the program's shared set of mono channels.
 pub const MAX_DISCRETE_CHANNELS: u16 = 64;
-/// Matrix gain ceiling: anything above is an operator typo, not a mix.
+/// Maximum boost in decibels.
 pub const MAX_GAIN_DB: f64 = 24.0;
-/// Longest click-free gain ramp accepted.
+/// Longest allowed transition between audio levels, in milliseconds.
 pub const MAX_RAMP_MS: u32 = 5_000;
 
-/// Explicit media health for an ingest source (never inferred from black/silence).
+/// Input health follows arriving frames. A black picture or recorded silence still counts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IngestHealth {
-    /// Video age `< 500 ms`, no format or degradation error is active, and every mapped audio
-    /// track delivered within `1 s` (coded silence counts).
+    /// A picture arrived within 500 ms and no input problem is reported.
+    /// A missing audio track has a one-second grace period when video returns.
     Locked,
-    /// Format or scan-type mismatch, missing audio, or an unsupported stream degraded ingest.
+    /// Wrong picture format, missing sound or an unsupported stream.
     Degraded { reason: String },
-    /// No video frame yet, or none for at least 500 ms. `since_ms` is an elapsed age in ms,
-    /// unlike `Alarm.since_ms` (a Unix timestamp).
+    /// No picture yet or none for 500 ms. `since_ms` is the elapsed time
+    /// since the last picture or program start.
     Lost { since_ms: u64 },
 }
 
-/// Contingency switching mode exposed to Bitfocus Companion and Web UI.
+/// What to show when pictures disappear or return.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContingencyMode {
-    /// Automatically switches between live input and freeze/slate on loss and recovery.
+    /// Switch automatically between live video and a frozen or standby picture.
     #[default]
     Auto,
-    /// Forces the backup slate image (or black when no slate PNG is configured) on air.
+    /// Show the slate (a backup image, or black if none is configured).
     ForceSlate,
     /// Forces live input selection regardless of automatic failover timers.
     ForceLive,
 }
 
-/// Gain/mute update for one live mix cell of a destination track.
+/// Adjust one input channel on one side of a stereo output track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioGainMatrix {
-    /// Target destination identifier matching `DestinationConfig::id`.
     pub destination_id: String,
     /// Zero-based index into the destination's `tracks`.
     #[serde(default)]
@@ -64,16 +60,16 @@ pub struct AudioGainMatrix {
     pub input_channel: u16,
     /// 1 = left, 2 = right.
     pub output_channel: u16,
-    /// Gain in decibels; must be finite and `<= MAX_GAIN_DB` (24.0 dB).
+    /// Finite change in decibels, at most +24 dB. Zero keeps the original level.
     pub gain_db: f64,
-    /// When `true`, removes this channel's contribution from the mix cell.
+    /// Remove the channel from this side of the mix.
     pub muted: bool,
-    /// Linear ramp duration in ms (`0..=MAX_RAMP_MS`) to avoid audible clicks.
+    /// Time to reach the new level, 0 to 5,000 ms. Zero changes it immediately.
     pub ramp_ms: u32,
 }
 
 impl AudioGainMatrix {
-    /// Validates channels, gain, and ramp. Note: `gain_db` has no lower bound.
+    /// Check channel numbers, gain and transition time. Gain has no lower bound.
     pub fn validate(&self) -> Result<(), CoreError> {
         if !(1..=MAX_DISCRETE_CHANNELS).contains(&self.input_channel) {
             return Err(CoreError::InvalidChannelNumber {
@@ -112,24 +108,24 @@ pub(crate) fn validate_gain_db(field: &str, gain_db: f64) -> Result<(), CoreErro
     ))
 }
 
-/// Isolated destination lifecycle states.
+/// Connection state of a single output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum DestinationState {
     /// Off air by operator command, `StayOffAir` policy, or unreadable stop file.
     Stopped,
-    /// Opening the pipeline or waiting for the first byte to be accepted by the peer.
+    /// Opening the connection or waiting for the first bytes to go out.
     Connecting,
-    /// Connected and delivering bytes to the peer.
+    /// The output has started sending data.
     Streaming,
-    /// Session failed; waiting before retrying (`last_error_redacted` has secrets stripped).
+    /// Waiting to retry after a failure.
     Reconnecting {
         attempt: u32,
-        /// Wait duration (ms) before the next retry attempt (not a Unix timestamp).
+        /// Wait before retrying, in ms.
         next_retry_ms: u64,
         last_error_redacted: String,
     },
-    /// Flushing end-of-stream before releasing the destination pipeline.
+    /// Closing the output.
     Stopping,
 }
 
@@ -142,29 +138,30 @@ pub enum DestinationAction {
     Reconnect,
 }
 
-/// Media-progress liveness snapshot (HTTP 200 OK alone is never liveness).
+/// Check whether media is moving even when the HTTP service answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LivenessMetrics {
-    /// Milliseconds since the last decoded input frame; `None` until the first frame arrives.
+    /// Age of the last accepted input picture in ms. `None` before the first.
     pub input_last_frame_age_ms: Option<u64>,
-    /// Age (ms) since fan-out last received a video unit from the oldest profile; `None` until all send one.
+    /// Time in ms since the least recent video profile delivered a frame
+    /// for distribution. `None` until every used profile has sent one.
     pub encoded_last_packet_age_ms: Option<u64>,
     /// `true` while the backup slate image (or black) is on air.
     pub contingency_slate_active: bool,
     /// `true` while a held input frame is on air after input loss.
     #[serde(default)]
     pub contingency_freeze_active: bool,
-    /// Total ingest sessions opened since engine start (monotonic).
+    /// Input attempts since engine start, including setup failures.
     pub ingest_sessions_total: u64,
-    /// Input frames rejected for excessive lead (`> 3 s`), arriving past `reserve_ms` (late frames
-    /// with a free slot still play), or overflowing the raw queue.
+    /// Counts pictures over 3 s ahead, arrivals past the reserve and raw queue
+    /// drops. A late picture can still play if its time slot is free.
     pub ingest_frames_dropped_total: u64,
     /// Input audio blocks that arrived late or too far ahead of the program clock.
     pub ingest_audio_late_total: u64,
     /// Raw audio blocks dropped at the AAC encoder input queue.
     #[serde(default)]
     pub audio_encoder_drops_total: u64,
-    /// Output samples clamped to `[-1.0, 1.0]` or replaced from `NaN` during stereo mixing.
+    /// Samples limited to the range −1 to 1 or replaced because they were NaN.
     pub audio_clipped_samples_total: u64,
     /// Open file descriptors from `/proc/self/fd` (0 when procfs is absent).
     pub process_open_fds: u64,
@@ -172,15 +169,15 @@ pub struct LivenessMetrics {
     pub process_rss_bytes: u64,
 }
 
-/// Severity grade for input A/V sync offset and packet arrival jitter.
-/// Drops back to a lower level only after staying calmer for `5 s` (`CALM_MS`).
+/// Sound and picture timing. During monitoring, severity falls only after
+/// five seconds of lower readings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncLevel {
-    /// Within tolerance (offset below `max(20 ms, 1 frame)` and jitter below 50 ms).
+    /// Within timing limits.
     #[default]
     Steady,
-    /// Offset at or above `max(20 ms, 1 frame)` or jitter at or above 50 ms.
+    /// Offset reaches 20 ms or one frame, whichever is longer, or jitter reaches 50 ms.
     Attention,
     /// Offset at or above twice the attention threshold.
     Alert,
@@ -190,9 +187,9 @@ pub enum SyncLevel {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputSyncStatus {
     pub level: SyncLevel,
-    /// Added by the engine between sound and picture, without the configured delays. Positive: sound late.
+    /// Timing difference added by the engine before configured delays. Positive means sound is late.
     pub av_offset_ms: f64,
-    /// Program Clock Reference (PCR) arrival-delay spread (max minus min) over the last second.
+    /// Spread of packet delays over the last second, measured from sender clock marks (PCR).
     pub jitter_ms: f64,
     /// Timing corrections too large to spread over time.
     pub clock_jumps_total: u64,
@@ -202,45 +199,42 @@ pub struct InputSyncStatus {
     pub frames_repeated_total: u64,
 }
 
-/// The output buffer and how evenly the encoder delivers. Swing is measured even while it is off.
-///
-/// An access unit is one compressed video or audio frame; the multiplexer combines them into one
-/// output container stream.
+/// How long encoded frames wait before distribution. An access unit is one
+/// compressed picture or audio frame. Timing variation is measured even with buffering off.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OutputBufferStatus {
-    /// Whether fixed-timestamp release pacing is currently enabled.
+    /// Whether the engine schedules each frame for a fixed time after its timestamp.
     pub enabled: bool,
     /// Configured buffer margin in ms (`20..=2_000`).
     pub ms: u32,
-    /// Exponential moving average (~1 s at 60 fps) wait time (ms) for the first video profile only,
-    /// excluding configured delay. Clears when fan-out applies a delay or output-buffer change (not
-    /// a process restart); multiplexer wait makes total added latency slightly smaller.
+    /// Smoothed wait in ms for the first video profile, excluding configured delay.
+    /// Resets when the distributor applies new delay or buffer settings.
     pub holding_ms: f64,
-    /// Shortest wait since the buffer or delays were set; negative: something left late.
-    /// `None` until measured (buffer enabled, after 5 s warm-up).
+    /// Smallest timing margin in ms. Negative means late. `None` until a buffered
+    /// frame is measured after the five-second warm-up.
     pub lowest_margin_ms: Option<f64>,
     /// Units that left late because the buffer was too short.
     pub late_units_total: u64,
-    /// Widest per-stream arrival margin spread (ms) over the last 30–60 s (two 30 s windows),
-    /// before the buffer.
+    /// Largest spread in arrival margins for any one stream across the current
+    /// and previous 30-second windows.
     pub swing_ms: f64,
     /// Highest swing since the start or since the buffer or the delays were set.
     pub highest_swing_ms: f64,
 }
 
-/// Statistics for an SRT (Secure Reliable Transport) link, a UDP protocol that retransmits
-/// lost packets within a fixed latency window. Counters reset on each new connection.
+/// SRT gives lost packets time to be sent again. Counts restart on each connection.
+/// With several receivers, each field reports its own highest value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct SrtLinkStatus {
-    /// Round-trip time (ms). With several receivers on one listener, the worst value of each.
+    /// Time in ms for a message to reach the peer and a reply to return.
     pub rtt_ms: f64,
-    /// Agreed with the other side: the higher of the two requests.
+    /// Agreed recovery window in ms.
     pub latency_ms: u32,
     /// Packets reported lost on the wire since this connection opened.
     pub packets_lost: u64,
     /// Packets resent to recover losses since this connection opened.
     pub packets_retransmitted: u64,
-    /// Too late to be of use: heard or seen as a fault.
+    /// Packets discarded because they arrived too late or could no longer arrive in time.
     pub packets_dropped: u64,
 }
 
@@ -251,11 +245,11 @@ pub struct DestinationStatus {
     pub state: DestinationState,
     pub bytes_sent_total: u64,
     pub failures_total: u64,
-    /// Access units (single encoded video/audio frames) dropped while the gate is closed (before the
-    /// first keyframe or whole GOP tails while congested, never mid-GOP holes), for negative shifted
-    /// timestamps on a rebased RTMP session, or when refused by the muxer adapter.
+    /// Encoded frames discarded during congestion or while waiting for a picture
+    /// that can start playback. Also counts negative times after an RTMP restart
+    /// and frames the stream packager refuses.
     pub dropped_units_total: u64,
-    /// Absent for RTMP and while nothing is connected.
+    /// Absent for RTMP or when SRT statistics are unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srt: Option<SrtLinkStatus>,
 }
@@ -264,7 +258,7 @@ pub struct DestinationStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum PreviousRun {
-    /// The first run, or no `BME_STATE_DIR` to remember it in.
+    /// No readable record, including a first start or disabled storage.
     #[default]
     Unknown,
     Clean,
@@ -276,17 +270,17 @@ pub enum PreviousRun {
     Interrupted,
 }
 
-/// What a restart does, and what the last one was about.
+/// Startup policy, saved stops and the last recorded outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryStatus {
     pub on_restart: RestartPolicy,
-    /// Persistence state for stopped destinations (reuses `MappingStorage` via `StopStore`).
+    /// Whether the list of stopped destinations was saved.
     pub stops: MappingStorage,
     pub previous_run: PreviousRun,
 }
 
 impl Default for RecoveryStatus {
-    /// An engine that does not report it.
+    /// Defaults for older engines that omit recovery details.
     fn default() -> Self {
         Self {
             on_restart: RestartPolicy::Resume,
@@ -309,30 +303,28 @@ pub struct EngineStatus {
     pub liveness: LivenessMetrics,
     pub input_sync: InputSyncStatus,
     pub destinations: Vec<DestinationStatus>,
-    /// Instantaneous sample peak of the most recent mixed audio bus buffer per channel in dBFS
-    /// (0-based index = discrete channel `1..=N`; 0 = full scale, floor -120 dBFS).
+    /// Peak of each channel in the latest mixed block. Index zero is channel one.
+    /// In dBFS, 0 is full scale and silence reads −120.
     #[serde(default)]
     pub audio_peak_dbfs: Vec<f32>,
     pub audio_mapping: AudioMappingStatus,
     #[serde(default)]
     pub recovery: RecoveryStatus,
-    /// The connection of an SRT input; absent while nobody sends.
+    /// Absent without input SRT statistics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_srt: Option<SrtLinkStatus>,
     #[serde(default)]
     pub alarms: Vec<Alarm>,
 }
 
-/// Command accepted by `bme-engine` at `POST /v1/command`.
-///
-/// `Start`, `Stop`, and `Destination` signal destination threads asynchronously (HTTP waits up to
-/// 1 s for stop persistence). `SetDelays` and `SetOutputBuffer` enqueue onto the fan-out thread.
-/// `SetContingency` and the audio commands apply in-process; audio commands also queue an async
-/// state-file write.
+/// The engine accepts these commands at `POST /v1/command`. Output workers
+/// act separately. For start, stop and destination commands the HTTP handler
+/// waits up to a second for pending stop saves. Mix edits queue a save when
+/// storage is enabled. The distributor applies delay and buffer changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum EngineCommand {
-    /// Puts every destination on air.
+    /// Ask every destination to start.
     Start,
     /// Takes every destination off air; ingest and encoding keep running.
     Stop,
@@ -348,7 +340,7 @@ pub enum EngineCommand {
     SetGain {
         update: AudioGainMatrix,
     },
-    /// Replaces whole mappings at once, on every track in the same instant.
+    /// Replace all tracks of the listed destinations together.
     SetAudioMapping {
         update: AudioMappingUpdate,
     },
