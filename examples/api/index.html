@@ -1,0 +1,204 @@
+<!doctype html>
+<!--
+  The smallest page that shows the rules of docs/dashboard.md. Example, not a product.
+  Served by server.mjs. It reads the state once per second and shows events as they come.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Encoder example</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 1rem auto; max-width: 60rem; padding: 0 1rem; }
+  section { border: 1px solid #bbb; border-radius: 6px; margin: 1rem 0; padding: 0 1rem 1rem; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border-bottom: 1px solid #ddd; padding: .4rem; text-align: left; }
+  button { font: inherit; padding: .3rem .8rem; }
+  meter { width: 100%; }
+  .good { color: #0a6b2d; }
+  .warning { color: #8a4b00; }
+  .critical { color: #b00020; font-weight: bold; }
+  .meters { display: grid; gap: .5rem; grid-template-columns: repeat(auto-fill, minmax(6rem, 1fr)); }
+  .old { filter: grayscale(1); opacity: .5; }
+  #connection { font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>Encoder example</h1>
+<p id="connection" role="status">Connecting…</p>
+<p id="command" role="alert"></p>
+<main id="state">
+  <h2>Alarms</h2>
+  <ul id="alarms"></ul>
+  <div id="programs"></div>
+</main>
+<h2>Events</h2>
+<ol id="events" reversed></ol>
+
+<script type="module">
+const REFRESH_MS = 1000;
+const REQUEST_TIMEOUT_MS = 10000;
+const OLD_AFTER_MS = 5000;
+const EVENTS_SHOWN = 30;
+const EVENTS_RETRY_MS = 3000;
+
+const find = (id) => document.getElementById(id);
+let lastAnswerAt = 0;
+let isCommandRunning = false;
+
+// textContent never reads its value as HTML, so names and errors cannot inject code.
+function element(tag, text = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+async function ask(path, method = "GET") {
+  const answer = await fetch(`/api/v1${path}`, { method, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  const body = await answer.json();
+  if (!answer.ok) throw new Error(body.error);
+  return body;
+}
+
+function describePicture(liveness) {
+  if (liveness.contingency_slate_active) return ["Slate on air", "critical"];
+  if (liveness.contingency_freeze_active) return ["Frozen picture", "critical"];
+  return ["Live picture", "good"];
+}
+
+function describeDestination(state) {
+  if (state.state === "streaming") return ["Streaming", "good"];
+  // The operator wanted this one. It is not a fault and must not look like one.
+  if (state.state === "stopped") return ["Stopped: stays off until Start", ""];
+  if (state.state === "reconnecting") return [`Reconnecting, attempt ${state.attempt}`, "critical"];
+  return [state.state, "warning"];
+}
+
+async function command(path, question) {
+  if (!confirm(question)) return;
+  isCommandRunning = true;
+  find("command").textContent = "Waiting for the engine…";
+  try {
+    await ask(path, "POST");
+    find("command").textContent = "";
+  } catch (error) {
+    // The command may have worked even so. The next refresh shows what is true.
+    find("command").textContent = `No confirmation: ${error.message}. Check the state below.`;
+  }
+  isCommandRunning = false;
+  await refresh();
+}
+
+function commandButton(programId, destination) {
+  const isStopped = destination.state.state === "stopped";
+  const action = isStopped ? "start" : "stop";
+  const button = element("button", isStopped ? "Start" : "Stop");
+  button.disabled = isCommandRunning;
+  const path = `/programs/${encodeURIComponent(programId)}/destinations/${encodeURIComponent(destination.id)}/${action}`;
+  const question = isStopped
+    ? `Put ${destination.id} of ${programId} on air?`
+    : `Take ${destination.id} of ${programId} off air? It stays off until somebody starts it.`;
+  button.onclick = () => command(path, question);
+  return button;
+}
+
+function destinationTable(programId, destinations) {
+  const table = element("table");
+  for (const destination of destinations) {
+    const row = table.insertRow();
+    row.insertCell().append(destination.id);
+    row.insertCell().append(element("span", ...describeDestination(destination.state)));
+    row.insertCell().append(commandButton(programId, destination));
+  }
+  return table;
+}
+
+function soundMeters(peaks) {
+  const meters = element("div", "", "meters");
+  peaks.forEach((peak, index) => {
+    const label = element("label", `Channel ${index + 1}`);
+    const meter = element("meter");
+    // Most of the scale, down to -120, is silence for the ear.
+    Object.assign(meter, { min: -60, max: 0, high: -6, value: peak });
+    label.append(meter, `${peak.toFixed(0)} dBFS`);
+    meters.append(label);
+  });
+  return meters;
+}
+
+function programSection(program) {
+  const section = element("section");
+  section.append(element("h2", program.name));
+  if (program.engine.link !== "online") {
+    section.append(element("p", `State unknown: engine ${program.engine.link}`, "critical"));
+    return section;
+  }
+  const { status } = program.engine;
+  const input = status.ingest_health.status;
+  section.append(
+    element("p", ...describePicture(status.liveness)),
+    element("p", `Input: ${input}`, input === "locked" ? "good" : "critical"),
+    destinationTable(program.id, status.destinations),
+    soundMeters(status.audio_peak_dbfs),
+  );
+  return section;
+}
+
+function alarmItem(alarm) {
+  const place = [alarm.program, alarm.destination].filter(Boolean).join(" / ");
+  return element("li", `${alarm.severity}: ${place}: ${alarm.reason}`, alarm.severity);
+}
+
+async function refresh() {
+  const [programs, alarms] = await Promise.all([ask("/programs"), ask("/alarms")]);
+  lastAnswerAt = Date.now();
+  find("programs").replaceChildren(...programs.map(programSection));
+  find("alarms").replaceChildren(...(alarms.length > 0 ? alarms.map(alarmItem) : [element("li", "None", "good")]));
+}
+
+// A number that no longer moves must never look alive.
+function showAge() {
+  const isOld = Date.now() - lastAnswerAt > OLD_AFTER_MS;
+  find("state").className = isOld ? "old" : "";
+  find("connection").className = isOld ? "critical" : "good";
+  find("connection").textContent = isOld ? "No data. The state below is old." : "Connected";
+}
+
+async function keepRefreshing() {
+  try {
+    if (!isCommandRunning) await refresh();
+  } catch (error) {
+    console.error(error);
+  }
+  showAge();
+  setTimeout(keepRefreshing, REFRESH_MS);
+}
+
+function addEvent(text, className) {
+  find("events").prepend(element("li", text, className));
+  while (find("events").children.length > EVENTS_SHOWN) find("events").lastChild.remove();
+}
+
+// After a lost connection the browser tries again by itself. After an error answer, such as
+// 502 while bme-control restarts, it gives up: then we ask again from the last event we had.
+function showEvents(lastId = "") {
+  const [runId, after] = lastId.split(".");
+  const events = new EventSource(`/api/v1/events/stream${lastId && `?run_id=${runId}&after=${after}`}`);
+  events.onmessage = ({ data, lastEventId }) => {
+    lastId = lastEventId;
+    const event = JSON.parse(data);
+    addEvent(`${new Date(event.at_ms).toLocaleTimeString()} ${event.program ?? ""} ${event.type}`);
+  };
+  events.addEventListener("missed", ({ data }) => addEvent(`${JSON.parse(data).events} events are gone`, "warning"));
+  events.onerror = () => {
+    if (events.readyState === EventSource.CLOSED) setTimeout(showEvents, EVENTS_RETRY_MS, lastId);
+  };
+}
+
+setInterval(showAge, REFRESH_MS);
+keepRefreshing();
+showEvents();
+</script>
+</body>
+</html>
