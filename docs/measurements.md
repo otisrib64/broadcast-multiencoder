@@ -192,7 +192,23 @@ Twenty cases of hangs, delays, and clock jumps, 24 or 25 runs of each per versio
 
 **This was not the code of the release.** The battery ran on the revision `test: measure how many programs one card carries`. About 14 fixes came after it, from another review: requests for keyframes, alarms, the state on disk, and the way the engine ends. The release passed the unit tests, and the end-to-end tests of CI with software encoders.
 
-Still to run on the card with the release: `hanging_encoder`, which needs a faster machine than the virtual machine where it failed, `stuck_encoder`, and two hours of everything at once. Run them before you put 0.3.0 on air.
+The release itself ran on the card in the next night: see [the released image](#the-released-030-image-on-the-card).
+
+## The released 0.3.0 image on the card
+
+RTX 4070 Ti, night of 30 to 31 December 2026, with the published image `ghcr.io/otisrib64/broadcast-multiencoder:0.3.0`.
+
+| Test | Result |
+|---|---|
+| `hanging_encoder`, `stuck_encoder`, `uneven_sender`, `uneven_track`, `baseline_progressive`, each alone on the card | 12 of 12 each |
+| Five programs, sent and recorded by another container, for 6 h 07 min | 3401 one-minute recordings, all passed |
+| One failure every 5 min in program 1: sender lost, receiver lost, sender hung | 73 of 73 recovered |
+| All 42 end-to-end scenarios in turn, next to the five programs | 986 runs, all passed |
+| Memory from the first minutes to the end | 4 to 6 MB more in the four programs without failures; 610 to 662 MB in the one with failures |
+
+Encoder use was 61% (median) and 91% (highest), with up to 11 sessions, and the card stayed at 51 °C or less. The four programs without failures dropped no input frame.
+
+Senders and receivers were software, in the same machine, with a test signal. A real contribution encoder, a real network, and a platform for hours are still to be tried, off air first.
 
 ## Memory after reconnections
 
