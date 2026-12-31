@@ -1,0 +1,229 @@
+{
+ "method": "GET",
+ "path": "/api/v1/programs",
+ "status": 200,
+ "body": [
+  {
+   "id": "pgm1",
+   "name": "E2E",
+   "channel_count": 8,
+   "destinations": [
+    {
+     "id": "srt",
+     "protocol": "srt",
+     "video_bitrate_kbps": 6000,
+     "transport_bitrate_kbps": null
+    },
+    {
+     "id": "rtmp",
+     "protocol": "rtmp",
+     "video_bitrate_kbps": 6000,
+     "transport_bitrate_kbps": null
+    }
+   ],
+   "engine": {
+    "link": "online",
+    "status": {
+     "program_id": "pgm1",
+     "uptime_ms": 24285,
+     "delays": {
+      "video_ms": 0,
+      "audio_ms": 0
+     },
+     "output_buffer": {
+      "enabled": false,
+      "ms": 50,
+      "holding_ms": 0.0,
+      "lowest_margin_ms": null,
+      "late_units_total": 0,
+      "swing_ms": 285.9,
+      "highest_swing_ms": 285.9
+     },
+     "contingency_mode": "auto",
+     "ingest_health": {
+      "status": "lost",
+      "since_ms": 7743
+     },
+     "liveness": {
+      "input_last_frame_age_ms": 7743,
+      "encoded_last_packet_age_ms": 9,
+      "contingency_slate_active": true,
+      "contingency_freeze_active": false,
+      "ingest_sessions_total": 2,
+      "ingest_frames_dropped_total": 0,
+      "ingest_audio_late_total": 0,
+      "audio_encoder_drops_total": 0,
+      "audio_clipped_samples_total": 0,
+      "process_open_fds": 31,
+      "process_rss_bytes": 211816448
+     },
+     "input_sync": {
+      "level": "steady",
+      "av_offset_ms": 0.0,
+      "jitter_ms": 0.0,
+      "clock_jumps_total": 0,
+      "frames_skipped_total": 0,
+      "frames_repeated_total": 0
+     },
+     "destinations": [
+      {
+       "id": "srt",
+       "state": {
+        "state": "streaming"
+       },
+       "bytes_sent_total": 20047004,
+       "failures_total": 0,
+       "dropped_units_total": 0,
+       "srt": {
+        "rtt_ms": 0.07,
+        "latency_ms": 120,
+        "packets_lost": 0,
+        "packets_retransmitted": 0,
+        "packets_dropped": 0
+       }
+      },
+      {
+       "id": "rtmp",
+       "state": {
+        "state": "reconnecting",
+        "attempt": 6,
+        "next_retry_ms": 1977,
+        "last_error_redacted": "rtmp2sink6: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline7/GstRtmp2Sink:rtmp2sink6)"
+       },
+       "bytes_sent_total": 13003482,
+       "failures_total": 7,
+       "dropped_units_total": 2
+      }
+     ],
+     "audio_peak_dbfs": [
+      -120.0,
+      -120.0,
+      -120.0,
+      -120.0,
+      -120.0,
+      -120.0,
+      -120.0,
+      -120.0
+     ],
+     "audio_mapping": {
+      "storage": "saved",
+      "destinations": [
+       {
+        "id": "srt",
+        "tracks": [
+         {
+          "L": [
+           {
+            "channel": 1,
+            "gain_db": 0.0
+           }
+          ],
+          "R": [
+           {
+            "channel": 2,
+            "gain_db": 0.0
+           }
+          ]
+         },
+         {
+          "L": [
+           {
+            "channel": 3,
+            "gain_db": 0.0
+           }
+          ],
+          "R": [
+           {
+            "channel": 4,
+            "gain_db": 0.0
+           }
+          ]
+         },
+         {
+          "L": [
+           {
+            "channel": 5,
+            "gain_db": 0.0
+           }
+          ],
+          "R": [
+           {
+            "channel": 6,
+            "gain_db": 0.0
+           }
+          ]
+         },
+         {
+          "L": [
+           {
+            "channel": 7,
+            "gain_db": 0.0
+           }
+          ],
+          "R": [
+           {
+            "channel": 8,
+            "gain_db": 0.0
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "id": "rtmp",
+        "tracks": [
+         {
+          "L": [
+           {
+            "channel": 1,
+            "gain_db": 0.0
+           },
+           {
+            "channel": 5,
+            "gain_db": -6.0
+           }
+          ],
+          "R": [
+           {
+            "channel": 2,
+            "gain_db": 0.0
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     "recovery": {
+      "on_restart": "resume",
+      "stops": "saved",
+      "previous_run": {
+       "result": "unknown"
+      }
+     },
+     "alarms": [
+      {
+       "code": "destination_down",
+       "severity": "critical",
+       "destination": "rtmp",
+       "reason": "rtmp2sink6: Connection refused: Could not connect to 127.0.0.1: Connection refused (../gst/rtmp2/gstrtmp2sink.c(1152): send_connect_error (): /GstPipeline:pipeline7/GstRtmp2Sink:rtmp2sink6)",
+       "since_ms": 1798729403055
+      },
+      {
+       "code": "input_lost",
+       "severity": "critical",
+       "reason": "no pictures arrive from the input",
+       "since_ms": 1798729403572
+      },
+      {
+       "code": "not_live",
+       "severity": "critical",
+       "reason": "the outputs show the slate (contingency mode Auto)",
+       "since_ms": 1798729404106
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

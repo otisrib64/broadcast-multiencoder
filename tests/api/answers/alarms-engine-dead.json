@@ -1,0 +1,14 @@
+{
+ "method": "GET",
+ "path": "/api/v1/alarms",
+ "status": 200,
+ "body": [
+  {
+   "program": "pgm1",
+   "code": "engine_unreachable",
+   "severity": "critical",
+   "reason": "engine unreachable: client error (Connect): tcp connect error: Connection refused (os error 111)",
+   "since_ms": 1798729411093
+  }
+ ]
+}

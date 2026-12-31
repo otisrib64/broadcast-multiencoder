@@ -52,11 +52,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: unit tests of the media analyzers
+      - name: unit tests of the media analyzers and of the API description
         run: |
           python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install --quiet numpy pytest
+          /tmp/venv/bin/pip install --quiet numpy pytest pyyaml jsonschema
           /tmp/venv/bin/pytest -q tests
+          python3 -m py_compile examples/api/watch.py
+          node --check examples/api/server.mjs
       - run: bash -n docker/*.sh bench/*.sh tests/e2e/*.sh
       - run: shellcheck docker/*.sh bench/*.sh tests/e2e/*.sh
       - run: docker compose -f docker/compose.example.yml --env-file .env.example config --quiet

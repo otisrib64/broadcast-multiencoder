@@ -1,0 +1,31 @@
+{
+ "method": "GET",
+ "path": "/api/v1/programs",
+ "status": 200,
+ "body": [
+  {
+   "id": "pgm1",
+   "name": "E2E",
+   "channel_count": 8,
+   "destinations": [
+    {
+     "id": "srt",
+     "protocol": "srt",
+     "video_bitrate_kbps": 6000,
+     "transport_bitrate_kbps": null
+    },
+    {
+     "id": "rtmp",
+     "protocol": "rtmp",
+     "video_bitrate_kbps": 6000,
+     "transport_bitrate_kbps": null
+    }
+   ],
+   "engine": {
+    "link": "unreachable",
+    "error": "engine unreachable: client error (Connect): tcp connect error: Connection refused (os error 111)",
+    "since_ms": 1798729411093
+   }
+  }
+ ]
+}

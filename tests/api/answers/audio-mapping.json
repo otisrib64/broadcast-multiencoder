@@ -1,0 +1,94 @@
+{
+ "method": "GET",
+ "path": "/api/v1/programs/pgm1/audio/mapping",
+ "status": 200,
+ "body": {
+  "storage": "saved",
+  "destinations": [
+   {
+    "id": "srt",
+    "tracks": [
+     {
+      "L": [
+       {
+        "channel": 1,
+        "gain_db": 0.0
+       }
+      ],
+      "R": [
+       {
+        "channel": 2,
+        "gain_db": 0.0
+       }
+      ]
+     },
+     {
+      "L": [
+       {
+        "channel": 3,
+        "gain_db": 0.0
+       }
+      ],
+      "R": [
+       {
+        "channel": 4,
+        "gain_db": 0.0
+       }
+      ]
+     },
+     {
+      "L": [
+       {
+        "channel": 5,
+        "gain_db": 0.0
+       }
+      ],
+      "R": [
+       {
+        "channel": 6,
+        "gain_db": 0.0
+       }
+      ]
+     },
+     {
+      "L": [
+       {
+        "channel": 7,
+        "gain_db": 0.0
+       }
+      ],
+      "R": [
+       {
+        "channel": 8,
+        "gain_db": 0.0
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "rtmp",
+    "tracks": [
+     {
+      "L": [
+       {
+        "channel": 1,
+        "gain_db": 0.0
+       },
+       {
+        "channel": 5,
+        "gain_db": -6.0
+       }
+      ],
+      "R": [
+       {
+        "channel": 2,
+        "gain_db": 0.0
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

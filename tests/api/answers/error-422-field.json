@@ -1,0 +1,8 @@
+{
+ "method": "PATCH",
+ "path": "/api/v1/programs/pgm1/delays",
+ "status": 422,
+ "body": {
+  "error": "Failed to deserialize the JSON body into the target type: video: unknown field `video`, expected `video_ms` or `audio_ms` at line 1 column 8"
+ }
+}

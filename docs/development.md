@@ -20,11 +20,11 @@ sudo apt-get install -y --no-install-recommends \
   gstreamer1.0-libav gstreamer1.0-plugins-bad
 ```
 
-For the Python unit tests, use Python 3 with NumPy and pytest. If those packages are already installed, run the tests with that interpreter. Otherwise create a virtual environment.
+For the Python unit tests, use Python 3 with NumPy, pytest, PyYAML and jsonschema. If those packages are already installed, run the tests with that interpreter. Otherwise create a virtual environment.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install numpy pytest
+.venv/bin/python -m pip install numpy pytest pyyaml jsonschema
 ```
 
 The live media tests also need GStreamer with Python bindings and the selected codecs, FFmpeg, ffprobe and MediaMTX. The [QA image](../docker/Dockerfile.qa) supplies them. Use Docker with Compose for the container tests.
@@ -129,6 +129,10 @@ PGM4_SRT_IN_PASSPHRASE=ci-only-input-4 \
   docker compose -f docker/compose.example.yml --env-file .env.example config --quiet
 docker compose -f docker/compose.demo.yml config --quiet
 ```
+
+### API description
+
+`tests/api/test_openapi.py` compares [openapi.yaml](../crates/control/openapi.yaml) with recorded answers and with its own examples. After a change of the API, [record the answers again](../tests/api/record_answers.py) and correct the description until the test passes.
 
 ### Demo smoke test
 
