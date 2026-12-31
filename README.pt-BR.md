@@ -37,7 +37,7 @@ O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Qu
 
 [Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
 
-**A caminho da 0.3.1**, ainda em revisão: código e documentos [reorganizados](https://github.com/otisrib64/broadcast-multiencoder/pull/31), um [guia para montar o seu próprio dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32) e uma API que [não deixa duas pessoas apagarem os ajustes de som uma da outra](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
+**A caminho da 0.3.1**, já no código, mas ainda sem versão lançada: código e documentos [reorganizados](https://github.com/otisrib64/broadcast-multiencoder/pull/31), um [guia para montar o seu próprio dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32) e uma API que [não deixa duas pessoas apagarem os ajustes de som uma da outra](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Qualidade de imagem, ao lado do OBS
 

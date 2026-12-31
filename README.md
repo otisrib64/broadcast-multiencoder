@@ -37,7 +37,7 @@ The published image itself ran this test, on 31 December 2026. Senders and recei
 
 [Full list of changes](CHANGELOG.md) · [Download 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
 
-**On the way to 0.3.1**, not merged yet: the code and the documents [reorganized](https://github.com/otisrib64/broadcast-multiencoder/pull/31), a [guide to build your own dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32), and an API that [does not let two people erase each other's sound edits](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
+**On the way to 0.3.1**, in the code but not in a release yet: the code and the documents [reorganized](https://github.com/otisrib64/broadcast-multiencoder/pull/31), a [guide to build your own dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32), and an API that [does not let two people erase each other's sound edits](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Picture quality, next to OBS
 
