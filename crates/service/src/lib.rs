@@ -1,11 +1,6 @@
-//! Process boundary shared by `bme-engine` and `bme-control`: bearer-token auth,
-//! fail-closed bind policy, shutdown signals, and single-line JSON logs.
-//!
-//! Sits around the HTTP APIs and outside the media path. Stderr writes run on a
-//! dedicated thread and never block encoding or streaming; event recording locks
-//! the `EventHistory` mutex and serializes JSON on the caller thread.
-//! Without `BME_API_TOKEN`, servers bind only to loopback and still reject
-//! cross-site browser requests.
+//! Both services use these access checks, shutdown signals and JSON logs.
+//! Without a token, bind only to this machine and check the request's Host
+//! and Origin. A separate thread writes logs so slow readers cannot stall video.
 
 pub mod events;
 
@@ -29,10 +24,9 @@ use serde_json::{json, Map, Value};
 
 use events::{unix_ms, Event};
 
-/// Env var holding the shared HTTP bearer token (at least 16 printable non-space ASCII chars).
+/// Environment variable for the token shared by the two HTTP services.
 pub const TOKEN_ENV: &str = "BME_API_TOKEN";
 const MIN_TOKEN_LEN: usize = 16;
-/// Several times the largest audio mapping.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
@@ -51,8 +45,7 @@ enum LogMessage {
     Flush(SyncSender<()>),
 }
 
-/// Writes lines from its own thread. Whoever reads our stderr may stop reading (a full disk under
-/// the container log, a paused terminal), and the write then blocks for as long as that lasts.
+/// A paused terminal or a full log disk can block the writer indefinitely.
 struct Logger {
     queue: SyncSender<LogMessage>,
     dropped: Arc<AtomicU64>,
@@ -78,7 +71,7 @@ impl Logger {
 
     fn flush(&self, timeout: Duration) {
         let (done, flushed) = sync_channel(1);
-        // Drop the flush if the queue is already full, so shutdown never hangs on a stuck reader.
+        // Never wait for queue space during shutdown.
         if self.queue.try_send(LogMessage::Flush(done)).is_ok() {
             let _ = flushed.recv_timeout(timeout);
         }
@@ -98,7 +91,7 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
         }
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 {
-            // Written to stderr only, not recorded in EventHistory.
+            // Report the loss directly to stderr without creating a history entry.
             let event = new_event(Level::Warn, "log_lines_dropped", json!({ "lines": lost }));
             let line = log_line(&event);
             let _ = writeln!(output, "{line}");
@@ -108,17 +101,15 @@ fn write_lines(mut output: impl Write, messages: &Receiver<LogMessage>, dropped:
 
 static STDERR: LazyLock<Logger> = LazyLock::new(|| Logger::start(std::io::stderr()));
 
-/// Queues one JSON log line for stderr and keeps it as an event.
-///
-/// Never blocks on stderr; briefly locks the event history mutex and serializes JSON
-/// (lazy init on first call).
+/// Record an event in memory even if the log queue is full. The caller
+/// formats JSON and locks the history but never waits for stderr.
 pub fn log_event(level: Level, operation: &str, fields: Value) {
     let event = new_event(level, operation, fields);
     STDERR.write(log_line(&event));
     events::history().record(event);
 }
 
-/// Call before the process exits, or the last lines are lost.
+/// Wait up to one second for queued lines. A full queue skips the wait.
 pub fn flush_logs() {
     STDERR.flush(Duration::from_secs(1));
 }
@@ -141,7 +132,6 @@ fn new_event(level: Level, operation: &str, fields: Value) -> Event {
     }
 }
 
-/// Formats the stderr JSON line, renaming `at_ms` -> `ts_ms` and `kind` -> `operation`.
 fn log_line(event: &Event) -> String {
     let mut line = Map::new();
     line.insert("ts_ms".into(), json!(event.at_ms));
@@ -151,12 +141,12 @@ fn log_line(event: &Event) -> String {
     Value::Object(line).to_string()
 }
 
-/// Shared bearer token. `Debug` is intentionally not implemented.
+/// Keep the shared token out of debug output.
 #[derive(Clone)]
 pub struct ApiToken(Arc<str>);
 
 impl ApiToken {
-    /// Validates `raw` as at least 16 printable ASCII non-space characters.
+    /// Require at least 16 visible ASCII characters with no spaces.
     pub fn new(raw: &str) -> Result<Self, String> {
         if raw.len() < MIN_TOKEN_LEN || !raw.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(format!(
@@ -175,14 +165,14 @@ impl ApiToken {
         }
     }
 
-    /// Formats the token as an HTTP `Authorization` header value (`Bearer <token>`).
+    /// Authorization header value including the `Bearer ` prefix.
     pub fn header_value(&self) -> String {
         format!("Bearer {}", self.0)
     }
 
     fn matches(&self, presented: &str) -> bool {
         let (expected, presented) = (self.0.as_bytes(), presented.as_bytes());
-        // Constant-time for equal-length tokens so timing does not reveal a matching prefix.
+        // For equal lengths, compare every byte even after a mismatch.
         expected.len() == presented.len()
             && expected
                 .iter()
@@ -211,8 +201,8 @@ fn is_loopback(authority: &Authority) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Browsers send `Origin` on cross-site requests and an attacker's name in `Host` after DNS
-/// rebinding. CLI clients usually omit `Origin` and send a loopback `Host` (allowed here).
+/// Check both headers so a remote page cannot use the local API by changing
+/// where its hostname points. Command-line clients can omit Origin.
 fn comes_from_this_machine(headers: &HeaderMap) -> bool {
     let text = |name| headers.get(name).map(|value| value.to_str().unwrap_or(""));
     let is_local_host = text(header::HOST)
@@ -232,19 +222,18 @@ async fn require_local_client(request: Request, next: Next) -> Response {
     (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response()
 }
 
-/// Requires the token on every route of `router`. `None` is possible on loopback only, and still
-/// refuses web pages: any site the operator visits could otherwise command the program.
+/// Check the bearer token on every route in this router. Without a token,
+/// check for local Host and Origin headers when present. Check the bind address separately.
 pub fn protect(router: Router, token: Option<ApiToken>) -> Router {
     let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
     let router = match token {
         Some(token) => router.layer(from_fn_with_state(token, require_token)),
         None => router.layer(from_fn(require_local_client)),
     };
-    // Outermost layer so non-JSON framework refusals (405/413/415/422) return JSON too.
+    // Wrap the other layers so clients also get JSON for framework errors.
     router.layer(from_fn(explain_errors_in_json))
 }
 
-/// What the framework itself refuses, such as a malformed body, it explains in plain text.
 async fn explain_errors_in_json(request: Request, next: Next) -> Response {
     let response = next.run(request).await;
     let status = response.status();
@@ -269,7 +258,7 @@ async fn explain_errors_in_json(request: Request, next: Next) -> Response {
     Response::from_parts(parts, body.into_body())
 }
 
-/// Refuses to expose an unauthenticated control surface beyond loopback.
+/// Require a token before listening beyond this machine.
 pub fn check_exposure(bind: SocketAddr, token: Option<&ApiToken>) -> Result<(), String> {
     if bind.ip().is_loopback() || token.is_some() {
         return Ok(());
