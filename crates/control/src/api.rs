@@ -28,7 +28,7 @@ use crate::metrics::render_prometheus;
 use crate::store::{ControlError, ControlStore};
 use crate::{ContingencyCommand, EngineError, ProgramAlarm, ProgramSummary};
 
-// Process-wide concurrency caps on live WebSocket state and SSE event readers (HTTP 429 above).
+// Each limit covers all routers in this process. Excess readers get HTTP 429.
 static STATE_READERS: Semaphore = Semaphore::const_new(64);
 static EVENT_READERS: Semaphore = Semaphore::const_new(64);
 /// Limit each WebSocket send or enqueue into the SSE channel.
@@ -43,7 +43,6 @@ impl IntoResponse for ControlError {
             Self::Engine(EngineError::Rejected(_)) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Engine(EngineError::Unreachable(_)) => StatusCode::BAD_GATEWAY,
         };
-        // Strip known URL/SRT/RTMP secret patterns before returning error text.
         let body = json!({ "error": bme_core::redact_secrets(&self.to_string()) });
         (status, Json(body)).into_response()
     }
@@ -51,10 +50,8 @@ impl IntoResponse for ControlError {
 
 type ProgramResult = Result<Json<ProgramSummary>, ControlError>;
 
-/// Builds the Companion, Web UI, and Prometheus router; only `/healthz` is open.
-///
-/// With `token = Some(_)`, every protected route requires a matching bearer token.
-/// With `token = None`, `bme_service::protect` still rejects non-loopback `Host`/`Origin`.
+/// Only `/healthz` bypasses access checks. Other routes require the configured
+/// bearer token. Without one, any Host or Origin must point to this machine.
 pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
     let api = Router::new()
         .route("/api/v1/programs", get(list_programs))
@@ -97,7 +94,7 @@ pub fn build_router(store: ControlStore, token: Option<ApiToken>) -> Router {
     protect(api, token).merge(health)
 }
 
-/// Liveness probe only; does not poll engines.
+/// Checks the service itself, even if all engines are down.
 async fn healthz(State(store): State<ControlStore>) -> impl IntoResponse {
     Json(json!({ "status": "ok", "programs": store.list_programs().len() }))
 }
@@ -126,7 +123,7 @@ async fn event_history(Query(query): Query<EventQuery>) -> Json<EventPage> {
     Json(query.read(history()))
 }
 
-/// Reads the loaded config straight from the engine (not mirrored in `ControlStore`).
+/// Read the engine's copy of the configuration. The local file may differ.
 async fn get_config(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -162,7 +159,7 @@ async fn set_contingency(
     store.execute(&id, command).await.map(Json)
 }
 
-/// Replaces both delays; omitted `video_ms` or `audio_ms` resets to 0 via `#[serde(default)]`.
+/// Omitted delays reset to zero, so send both values to keep one unchanged.
 async fn patch_delays(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -172,7 +169,7 @@ async fn patch_delays(
     store.execute(&id, command).await.map(Json)
 }
 
-/// Sets output buffer state; omitted `ms` resets to default 50 via `#[serde(default)]`.
+/// Omitting `ms` resets the buffer size to 50 ms.
 async fn patch_output_buffer(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -182,7 +179,7 @@ async fn patch_output_buffer(
     store.execute(&id, command).await.map(Json)
 }
 
-/// Updates or mutes one matrix cell (unlike `PUT /audio/mapping`, which replaces destinations).
+/// Change the level of one input on one side of a stereo track, or mute it.
 async fn patch_audio_matrix(
     State(store): State<ControlStore>,
     Path(id): Path<String>,
@@ -232,9 +229,7 @@ async fn prometheus_metrics(State(store): State<ControlStore>) -> impl IntoRespo
     ([(header::CONTENT_TYPE, content_type)], body)
 }
 
-/// Where the reader stopped: `Last-Event-ID`, sent by browsers, or the query as fallback.
-///
-/// Malformed `Last-Event-ID` values (not `<u64>.<u64>`) fall back to `query`.
+/// Resume after `Last-Event-ID` (run.event). Use the query if either number is missing or invalid.
 fn resume_point(headers: &HeaderMap, query: EventQuery) -> EventQuery {
     let last = headers.get("last-event-id").and_then(|id| id.to_str().ok());
     let ids = last.and_then(|id| id.split_once('.'));
@@ -248,7 +243,7 @@ fn resume_point(headers: &HeaderMap, query: EventQuery) -> EventQuery {
 
 enum StreamItem {
     Event(Arc<Event>),
-    /// So many events before the next one are no longer kept.
+    /// Events lost before the next available one.
     Missed(u64),
 }
 
@@ -277,7 +272,7 @@ impl EventReader {
             if let Some(item) = self.waiting.pop_front() {
                 return Some(item);
             }
-            // Clear pending watch notification before reading so concurrent records are not missed.
+            // Mark changes seen first so a write during the read still wakes us.
             self.changes.borrow_and_update();
             let page = self.next.read(history());
             self.next.run_id = Some(page.run_id);
@@ -360,7 +355,7 @@ async fn stream_events(mut socket: WebSocket, store: ControlStore) {
     loop {
         tokio::select! {
             changed = changes.changed() => {
-                // Sleep briefly so updates from independent program pollers share one snapshot.
+                // Group changes from several engines into one snapshot.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 changes.borrow_and_update();
                 if changed.is_err() || !send_snapshot(&mut socket, &store).await {

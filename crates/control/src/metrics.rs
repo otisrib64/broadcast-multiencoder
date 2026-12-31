@@ -1,8 +1,5 @@
-//! Prometheus text exposition (version 0.0.4): one contiguous block per metric family.
-//!
-//! Renders telemetry from the latest `ProgramSummary` snapshots served at `/metrics`.
-//! Live series vanish while an engine is unreachable so scrapers never graph stale values;
-//! only `bme_engine_up`, `bme_alarm_active`, and configured destination bitrates remain.
+//! Build the Prometheus text returned by `/metrics` from cached program state.
+//! Keep samples of the same metric together, including across programs.
 
 use std::fmt::Write;
 
@@ -10,13 +7,9 @@ use bme_core::{DestinationState, DestinationStatus, EngineStatus, IngestHealth, 
 
 use crate::{EngineLink, ProgramAlarm, ProgramSummary};
 
-/// Renders every program in Prometheus text format 0.0.4.
-///
-/// Live series disappear while an engine is unreachable instead of freezing at their last
-/// value; alert on `bme_engine_up == 0`. SRT link metrics are gauges because they reset on
-/// every connection. Float fields are rounded/clamped to `u64` (dropping sign on
-/// `bme_input_av_offset_ms`); `audio_peak_dbfs`, `recovery.*`, `srt.latency_ms`, and
-/// `srt.packets_retransmitted` are not exported here.
+/// Offline programs keep only engine availability, alarms and configured rates.
+/// Times round to whole milliseconds. The sound and picture offset loses its sign.
+/// Read status for peak audio levels, restart details, SRT latency and resend counts.
 pub fn render_prometheus(programs: &[ProgramSummary]) -> String {
     let mut out = String::with_capacity(8192);
     let up = programs
@@ -114,7 +107,6 @@ fn state_name(state: &DestinationState) -> &'static str {
     }
 }
 
-/// Escapes `\`, `"`, and newlines as required by the Prometheus text exposition format.
 fn escape_label(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -152,10 +144,7 @@ type ProgramMetric = (
     fn(&EngineStatus) -> Option<u64>,
 );
 
-/// Per-program metrics emitted only when `EngineLink::Online`.
-///
-/// For broadcast terms (access unit, ingest locked, output buffer/swing, slate/freeze,
-/// AV offset, PCR jitter, SRT/RTT, RSS), see `docs/glossary.md`.
+/// Live measurements require an online engine. See `docs/glossary.md` for signal terms.
 const PROGRAM_METRICS: [ProgramMetric; 28] = [
     (
         "bme_engine_uptime_ms",
@@ -332,11 +321,9 @@ const PROGRAM_METRICS: [ProgramMetric; 28] = [
 
 type DestinationMetric = (&'static str, &'static str, fn(&DestinationStatus) -> u64);
 
-/// Cumulative per-destination counters; none reset on reconnect.
-///
-/// `bme_destination_dropped_units_total` counts access units dropped while the gate is closed
-/// (before the first keyframe or whole GOP tails while congested), for negative shifted
-/// timestamps on a rebased RTMP session, or on refusals by the muxer adapter.
+/// Totals survive reconnects. Drops include waiting for a keyframe (a picture
+/// that can start playback), congestion, negative times after an RTMP restart
+/// and frames the stream packager refuses.
 const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
     (
         "bme_destination_bytes_sent_total",
@@ -357,7 +344,7 @@ const DESTINATION_COUNTERS: [DestinationMetric; 3] = [
 
 type LinkMetric = (&'static str, &'static str, fn(&SrtLinkStatus) -> u64);
 
-/// Per-SRT-destination link gauges; absent for RTMP or while no receiver is connected.
+/// Each SRT connection starts its own counts. Omit them when no statistics are available.
 const DESTINATION_LINKS: [LinkMetric; 3] = [
     (
         "bme_destination_srt_rtt_ms",

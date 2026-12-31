@@ -55,8 +55,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs> {
     Ok(cli)
 }
 
-/// Loads program configs (for static names, channel counts, bitrates, and local destination
-/// checks), builds engine clients, and validates that wiring is unambiguous.
+/// Local files supply program names and destinations even when an engine is down.
 fn build_store(cli: &CliArgs, token: Option<&ApiToken>) -> Result<ControlStore> {
     let configs = cli
         .config_paths
@@ -79,7 +78,6 @@ async fn serve(args: &[String]) -> Result<()> {
     let listener = TcpListener::bind(cli.bind)
         .await
         .with_context(|| format!("bind control API on {}", cli.bind))?;
-    // Poller tasks run detached and are aborted automatically when the runtime exits.
     store.spawn_pollers();
     log_event(
         Level::Info,
@@ -116,7 +114,6 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    // Wait up to 1 s for queued background log writes (skipped if the 1024-line queue is full).
     flush_logs();
     code
 }

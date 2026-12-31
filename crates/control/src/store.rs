@@ -21,36 +21,32 @@ use crate::{
     DestinationSummary, EngineClient, EngineError, EngineLink, ProgramAlarm, ProgramSummary,
 };
 
-/// Initial `Unreachable` reason before the first poll; prevents a spurious cleared alarm.
+/// Suppress a recovery event if the first poll succeeds.
 const NOT_POLLED_YET: &str = "not polled yet";
-/// Cadence between polls of each engine.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Together with `EVENT_PAGE` (100), matches the 2,000-event ring buffer kept by an engine.
+/// At 100 events per full page, 20 pages cover the engine's 2,000-event history.
 const MAX_PAGES_PER_POLL: usize = 20;
 
-/// Error returned by `ControlStore` lookups and command forwarding.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ControlError {
-    /// No loaded program config has this ID (mapped to HTTP 404).
+    /// Unknown program (HTTP 404).
     #[error("program '{0}' not found")]
     ProgramNotFound(String),
-    /// The command targeted a destination absent from the program config (mapped to HTTP 404).
+    /// Destination missing from the local configuration (HTTP 404).
     #[error("destination '{destination}' not found in program '{program}'")]
     DestinationNotFound {
-        /// Program ID from the request path or caller.
         program: String,
-        /// Missing destination ID from the request path or body.
         destination: String,
     },
-    /// The program exists in config, but no `--engine` URL was provided (mapped to HTTP 503).
+    /// No engine address for this program (HTTP 503).
     #[error("program '{0}' has no engine address configured")]
     EngineNotConfigured(String),
-    /// Error returned by the engine client (HTTP 422 on `Rejected`, HTTP 502 on `Unreachable`).
+    /// Engine refusal (HTTP 422) or no usable reply (HTTP 502).
     #[error(transparent)]
     Engine(#[from] EngineError),
 }
 
-/// Complete program map keyed by program ID for deterministic ordering in API snapshots.
+/// Keep programs in ID order in every snapshot.
 pub type Snapshot = BTreeMap<String, ProgramSummary>;
 
 fn summary_from_config(cfg: &ProgramConfig, engine: EngineLink) -> ProgramSummary {
@@ -94,7 +90,7 @@ struct Engine {
     commands: AtomicU64,
 }
 
-/// How far the events of one engine were read.
+/// Last engine event copied into local history.
 #[derive(Default)]
 struct EventCursor {
     run_id: u64,
@@ -102,7 +98,6 @@ struct EventCursor {
     is_failing: bool,
 }
 
-/// Shared handle to the control plane's cached program snapshots and engine clients.
 #[derive(Clone)]
 pub struct ControlStore {
     engines: Arc<BTreeMap<String, Engine>>,
@@ -111,10 +106,8 @@ pub struct ControlStore {
 }
 
 impl ControlStore {
-    /// Builds a store from loaded program configs and wired engine clients.
-    ///
-    /// Fails if a program ID is duplicated, an engine ID is duplicated, or an engine client
-    /// does not match any loaded config. Programs without a client start as `NotConfigured`.
+    /// Reject duplicate IDs and engines without matching programs.
+    /// Programs without an engine start as `NotConfigured`.
     pub fn new(configs: &[ProgramConfig], clients: Vec<EngineClient>) -> Result<Self, String> {
         let mut engines = BTreeMap::new();
         for client in clients {
@@ -168,9 +161,9 @@ impl ControlStore {
             .ok_or_else(|| ControlError::ProgramNotFound(id.to_string()))
     }
 
-    /// Check targets against local config before forwarding. The log includes the
-    /// command verbatim, so keep secrets out of command fields. Only a successful
-    /// reply publishes a snapshot. Concurrent commands can finish out of order.
+    /// Check local destination IDs before forwarding. Only successful replies
+    /// update the cache and they can arrive out of order. Keep secrets out of
+    /// commands because the event history includes the full command.
     pub async fn execute(
         &self,
         id: &str,
@@ -206,7 +199,7 @@ impl ControlStore {
         self.get_program(id)
     }
 
-    /// Asked of the engine itself: a stale mapping, edited and sent back, would undo newer changes.
+    /// Read the current mix from the engine to reduce the risk of overwriting a newer edit.
     pub async fn audio_mapping(&self, id: &str) -> Result<AudioMappingStatus, ControlError> {
         self.get_program(id)?;
         Ok(self.engine(id)?.client.status().await?.audio_mapping)
@@ -222,7 +215,7 @@ impl ControlStore {
         Ok(self.engine(id)?.client.info().await?)
     }
 
-    /// Includes synthesized `EngineUnreachable` alarms from offline engines.
+    /// Includes alarms raised here when an engine stops answering.
     pub fn alarms(&self) -> Vec<ProgramAlarm> {
         let programs = self.programs.borrow();
         programs.values().flat_map(ProgramSummary::alarms).collect()
@@ -239,7 +232,7 @@ impl ControlStore {
             let Some(program) = programs.get_mut(id) else {
                 return false;
             };
-            // Preserve the first Unreachable timestamp (startup time if the first poll fails).
+            // Keep the start of the outage across retries, even if the error changes.
             if let (
                 EngineLink::Unreachable {
                     since_ms: first, ..
@@ -271,9 +264,8 @@ impl ControlStore {
         }
     }
 
-    /// Copies the new events of one engine into our own history, which outlives the engine.
+    /// Copy events here so readers can still see them after an engine restart.
     async fn collect_events(&self, id: &str, cursor: &mut EventCursor) {
-        // A cascade of failures fills several pages between two polls.
         for _ in 0..MAX_PAGES_PER_POLL {
             if !self.collect_page(id, cursor).await {
                 return;
@@ -307,7 +299,7 @@ impl ControlStore {
                 json!({ "program": id, "events": page.missed }),
             );
         }
-        // Large events fill a page by size, long before they fill it by number.
+        // A short page can still have a successor because pages have a byte limit.
         let may_have_more = !page.events.is_empty();
         for event in page.events {
             // Keep the engine's timestamp even when collecting a backlog.
@@ -330,7 +322,7 @@ impl ControlStore {
         matches!(engine, Some(EngineLink::Online { .. }))
     }
 
-    /// Start one detached task per engine on the current runtime.
+    /// Start one background task per engine on the current runtime.
     pub fn spawn_pollers(&self) {
         for id in self.engines.keys() {
             let (store, id) = (self.clone(), id.clone());
@@ -367,9 +359,8 @@ fn target_destinations(command: &EngineCommand) -> Vec<&str> {
     }
 }
 
-/// An engine that does not answer cannot raise its own alarm.
-///
-/// Relies on `program.alarms().pop()` returning the lone `EngineUnreachable` alarm when offline.
+/// Control reports outages for the engine. Ignore the initial placeholder
+/// when deciding whether to announce recovery.
 fn log_engine_alarm(program: &ProgramSummary, link: EngineLink) {
     let before = match &program.engine {
         EngineLink::Unreachable { error, .. } if error == NOT_POLLED_YET => None,

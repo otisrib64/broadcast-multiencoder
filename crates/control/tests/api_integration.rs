@@ -1,11 +1,5 @@
-//! Integration tests for `bme-control` against a fake engine over loopback TCP.
-//!
-//! Covers bearer-token auth, live status mirroring without secret leakage, command forwarding
-//! and confirmation, audio mapping read/replace/reset, unreachable and miswired engine
-//! handling, Prometheus metric family grouping, OpenAPI route parity, alarms and reachability
-//! event transitions, config/info passthrough, and event history/SSE resumption.
-//!
-//! Tests share the process-wide `bme-service` event history ring buffer.
+//! Exercise the control API against a local test engine.
+//! All tests in this process share one event history.
 
 use std::sync::{Arc, Mutex};
 
@@ -111,7 +105,7 @@ async fn fake_command(
     Json(status.clone()).into_response()
 }
 
-/// Two events, of a run that began at 7.
+/// Run 7 always has two events. A reader from another run gets both.
 async fn fake_events(Query(query): Query<EventQuery>) -> Json<Value> {
     let is_known = query.run_id == Some(7);
     let events: Vec<_> = [1, 2]
@@ -127,7 +121,6 @@ async fn fake_events(Query(query): Query<EventQuery>) -> Json<Value> {
     Json(json!({ "run_id": 7, "events": events, "missed": 0, "next_after": 2 }))
 }
 
-/// Starts a fake engine and returns it with its base URL and server task.
 async fn spawn_engine(program_id: &str) -> (FakeEngine, String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -408,7 +401,7 @@ async fn serves_every_operation_of_the_openapi_document() {
     let document: Value =
         serde_yaml_ng::from_str(include_str!("../openapi.yaml")).expect("valid YAML");
     let paths = document["paths"].as_object().expect("paths");
-    // The program exists and has no engine, so nothing here is a 404 but an unknown path.
+    // A known program without an engine gives 503 on a valid command route.
     let store = store_for(None);
     for (path, operations) in paths {
         let uri = path
@@ -506,12 +499,12 @@ async fn asks_the_engine_for_its_configuration() {
     assert_eq!(parse(&body)["version"], "fake");
 }
 
-/// The tests share one history, and another test raises `engine_unreachable` in it on purpose.
+/// Another test deliberately raises a connection alarm in the shared history.
 fn is_alarm_of_the_engine(event: &Value) -> bool {
     event["type"] == "alarm_raised" && event["details"]["code"] != "engine_unreachable"
 }
 
-/// Reads the stream until the wanted number of messages about `program` came.
+/// Wait up to ten seconds for the requested number of engine alarms for pgm1.
 async fn read_stream(store: &ControlStore, last_id: Option<&str>, wanted: usize) -> Vec<Value> {
     let mut request = Request::builder()
         .uri("/api/v1/events/stream")

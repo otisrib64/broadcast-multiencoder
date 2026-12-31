@@ -1,14 +1,10 @@
-//! Control API for Bitfocus Companion (control-surface software), web clients and Prometheus.
-//! Each program combines local configuration with a cached engine snapshot.
-//! Commands go to the engine. Acceptance can precede delivery and persistence.
+//! Control programs from a web client or a panel such as Bitfocus Companion.
+//! Each program has local settings and the last known engine state. An accepted
+//! command may still be waiting for disk or for an output to connect.
 
-/// Live status and command router for HTTP, WebSocket, SSE, and Prometheus.
 pub mod api;
-/// HTTP client used to poll and command a single `bme-engine` process.
 pub mod client;
-/// Prometheus text exposition renderer for program and destination telemetry.
 pub mod metrics;
-/// In-memory snapshot mirror, engine poller tasks, and event collector.
 pub mod store;
 
 use bme_core::{Alarm, AlarmCode, ContingencyMode, EngineStatus, Severity};
@@ -25,11 +21,10 @@ pub struct DestinationSummary {
     pub id: String,
     /// SRT uses UDP with retransmission. RTMP and enhanced RTMP use TCP.
     pub protocol: String,
-    /// Configured elementary video bitrate in kbit/s, excluding audio and container overhead.
+    /// Video rate in kbit/s, excluding sound and packaging.
     pub video_bitrate_kbps: u32,
-    /// Configured MPEG Transport Stream (MPEG-TS) Constant Bitrate (CBR) muxrate in kbit/s.
-    ///
-    /// Includes padding but excludes network overhead. `None` when unset (for example, RTMP outputs).
+    /// Fixed rate of the whole transport stream in kbit/s, including padding
+    /// but excluding network headers. `None` means no fixed rate was set.
     pub transport_bitrate_kbps: Option<u32>,
 }
 
@@ -41,11 +36,9 @@ pub enum EngineLink {
     NotConfigured,
     /// Waiting for the first poll, or a poll failed.
     Unreachable {
-        /// `"not polled yet"` before the first poll; otherwise the failure reason after best-effort redaction.
+        /// Before the first poll this says "not polled yet".
         error: String,
-        /// Unix milliseconds at store creation or the transition from online to unreachable.
-        ///
-        /// Defaults to `0` when omitted during deserialization.
+        /// Unix time in ms when tracking began or the engine stopped answering.
         #[serde(default)]
         since_ms: u64,
     },
@@ -74,10 +67,8 @@ pub struct ProgramAlarm {
 }
 
 impl ProgramSummary {
-    /// Active alarms for this program.
-    ///
-    /// While the engine does not answer, `EngineUnreachable` is the only known alarm.
-    /// Returns an empty list when no engine address is configured.
+    /// An unreachable engine has one alarm, even before its first poll.
+    /// A program without an engine address has none.
     pub fn alarms(&self) -> Vec<ProgramAlarm> {
         let alarms = match &self.engine {
             EngineLink::NotConfigured => vec![],
@@ -99,9 +90,7 @@ impl ProgramSummary {
     }
 }
 
-/// Request body to select automatic failover or force the live feed or fallback slate.
-///
-/// A slate is a still image (or black frame) aired in place of missing live video.
+/// Choose automatic switching, live video or a slate (a still picture or black).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContingencyCommand {
