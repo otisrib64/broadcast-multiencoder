@@ -19,7 +19,8 @@ const MIN_CONFIRM_MS: u64 = 100;
 const MAX_CONFIRM_MS: u64 = 60_000;
 const MAX_GOP_FRAMES: u32 = 600;
 const MAX_INPUT_LATENCY_MS: u32 = 10_000;
-/// Leave time for decoding and stay below the raw picture queue limit.
+/// Allow for decoding (up to 66 ms at 1080i in docs/architecture.md).
+/// Keep the reserve below the raw picture queue limit.
 const INPUT_RESERVE_MS: std::ops::RangeInclusive<u32> = 100..=1_000;
 const MAX_VIDEO_BITRATE_KBPS: u32 = 1_000_000;
 
@@ -237,7 +238,8 @@ impl ProgramConfig {
         if profile.interlaced == InterlacePolicy::Deinterlace {
             return Ok(());
         }
-        // Only the x264 path supports keeping both fields here.
+        // On the RTX 4070 Ti both fields became one progressive picture
+        // without an error. See docs/hardware.md.
         if profile.encoder != VideoEncoder::X264 {
             return reject(
                 "interlaced",
