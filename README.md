@@ -12,16 +12,32 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 
 | Built for | Where it stands today |
 |---|---|
-| **Stability** | 27 h of testing, 162 failures caused on purpose, 162 recovered. When an input or a destination fails, the program goes on |
+| **Stability** | Two long tests, of 27 h and 6 h: 235 failures caused on purpose, 235 recovered. When an input or a destination fails, the program goes on |
 | **Reach** | One program feeds many SRT and RTMP destinations, each with its own connection and its own audio mix |
 | **Scale** | Need another program? Start another container. 8 programs at 1080p59.94 run together on one RTX 4070 Ti, with [the right preset or codec](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti) |
 | **Audio** | Up to 64 discrete channels per program, 8 in the long tests. The goal: 16, proven for days on real SDI |
-| **Control** | Destinations, gains, delays, and audio mapping change on air, through an [HTTP and WebSocket API](docs/api.md). Metrics for Prometheus |
+| **Control** | Destinations, gains, delays, and audio mapping change on air, through an [HTTP and WebSocket API](docs/api.md). Alarms, live events, and metrics for Prometheus |
 
 > [!WARNING]
 > **Pre-release.** It has not been on air yet. Run it next to your current encoder, not instead of it. [What is missing](docs/roadmap.md).
 
 [Quick start](#quick-start) · [Run your own program](#run-your-own-program) · [Documentation](docs/README.md) · [Development](#development)
+
+## New in 0.3.0
+
+<img src="docs/images/night.svg" width="100%" alt="The night of version 0.3.0: five programs for 6 h 07 min on one RTX 4070 Ti. 73 failures caused in the first program, 73 recovered. 3401 one-minute recordings, all good. No input frame lost in the other four programs. 61% of the card's encoder in use.">
+
+The published image itself ran this test, on 31 December 2026. Senders and receivers were software, in the same machine. [Everything that was tested](docs/measurements.md#the-released-030-image-on-the-card)
+
+- **What the operator stops stays off air**, even after a crash or a power cut, until somebody starts it.
+- **Alarms and events in the API** say what is wrong now, and what happened while nobody was looking.
+- **When the input fails**, the last picture stays on air and the sound that still arrives goes on. A slate is optional.
+- **Sound and picture stay together** after a sender hangs, within 10 ms in our tests.
+- **H.265 and AV1 over Enhanced RTMP**, and any channel to any position of any destination, on air.
+
+[Full list of changes](CHANGELOG.md) · [Download 0.3.0](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.0)
+
+**On the way to 0.3.1**, not merged yet: the code and the documents [reorganized](https://github.com/otisrib64/broadcast-multiencoder/pull/31), a [guide to build your own dashboard](https://github.com/otisrib64/broadcast-multiencoder/pull/32), and an API that [does not let two people erase each other's sound edits](https://github.com/otisrib64/broadcast-multiencoder/pull/33).
 
 ## Picture quality, next to OBS
 
@@ -135,7 +151,7 @@ Destinations using the same profile share encoded video. The audio can be mixed 
 
 ## Tested by breaking it
 
-Four programs ran for 27 h on one RTX 4070 Ti. Two of the senders had clocks that were wrong on purpose, and a third sender and its RTMP server were killed or frozen every 10 minutes.
+Before the night of 0.3.0, on 24 and 25 December, four programs ran for 27 h on one RTX 4070 Ti. Two of the senders had clocks that were wrong on purpose, and a third sender and its RTMP server were killed or frozen every 10 minutes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
@@ -145,7 +161,7 @@ Four programs ran for 27 h on one RTX 4070 Ti. Two of the senders had clocks tha
 | Measured | Result |
 |---|---|
 | Frames lost to lateness or full queues | 0. To follow a sender whose clock is 100 ppm off, one frame is skipped or repeated about every 167 s |
-| Recovered failures | 162 of 162. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
+| Recovered failures | 162 of 162, and 73 of 73 in 0.3.0. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
 | Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
 | Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
 | Picture quality against OBS Studio | [A tie at 1080p, about 3 VMAF points behind at 720p](docs/measurements.md#picture-quality-next-to-obs) |
