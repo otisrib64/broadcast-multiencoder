@@ -71,8 +71,8 @@ pub struct TsMux {
     pcr_due: Option<u64>,
     /// Packets that do not fill a message yet.
     packets: Vec<u8>,
-    /// Decoding time of the last picture written.
-    at_ns: u64,
+    /// Decoding time of the last picture written, or of the first sound until there is one.
+    at_ns: Option<u64>,
     /// Bytes of all waiting units.
     held_bytes: u64,
 }
@@ -101,7 +101,7 @@ impl TsMux {
             tables: [table(0, pat()), table(PMT_PID, pmt(codec, audio_tracks)?)],
             pcr_due: None,
             packets: Vec::with_capacity(2 * MESSAGE),
-            at_ns: 0,
+            at_ns: None,
             held_bytes: 0,
         })
     }
@@ -236,8 +236,9 @@ impl TsMux {
             );
             is_start = false;
         }
-        if index == 0 {
-            self.at_ns = unit.dts;
+        // Sound can leave before the first picture, and its message needs a time too.
+        if index == 0 || self.at_ns.is_none() {
+            self.at_ns = Some(unit.dts);
         }
         Ok(())
     }
@@ -267,7 +268,7 @@ impl TsMux {
         messages.truncate(whole);
         let mut buffer = gst::Buffer::from_mut_slice(messages);
         if let Some(buffer) = buffer.get_mut() {
-            let at = gst::ClockTime::from_nseconds(self.at_ns);
+            let at = self.at_ns.map(gst::ClockTime::from_nseconds);
             buffer.set_pts(at);
             buffer.set_dts(at);
         }

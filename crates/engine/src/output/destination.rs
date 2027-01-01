@@ -996,4 +996,34 @@ mod tests {
             Gate::AwaitingKeyframe
         );
     }
+
+    /// Sound decoded before the first picture can fill a message of its own. Without the time of
+    /// the program it would make the queue look as long as the program has run.
+    #[test]
+    fn keeps_the_gate_open_when_sound_leaves_before_the_first_picture() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let (inlet, sink) = ts_inlet(&pipeline);
+        // Takes one message and then waits, like a sink that still connects.
+        let pad = sink.static_pad("sink").unwrap();
+        pad.add_probe(
+            gst::PadProbeType::BLOCK | gst::PadProbeType::BUFFER,
+            |_, _| gst::PadProbeReturn::Ok,
+        );
+        pipeline.set_state(gst::State::Playing).unwrap();
+        inlet.deliver(&coded(StreamKey::Video(0), 31_100, true, 20_000));
+        for at_ms in [31_020, 31_041, 31_062, 31_083, 31_105] {
+            inlet.deliver(&coded(StreamKey::Audio(0), at_ms, false, 500));
+        }
+        for (picture_ms, sound_ms) in [(31_117, 31_127), (31_134, 31_148)] {
+            std::thread::sleep(Duration::from_millis(100));
+            inlet.deliver(&coded(StreamKey::Video(0), picture_ms, false, 2_000));
+            inlet.deliver(&coded(StreamKey::Audio(0), sound_ms, false, 500));
+        }
+        let queued_ns = lock(&inlet.session).as_ref().unwrap().queue_pressure();
+        assert!(queued_ns < 1_000_000_000, "{queued_ns} ns");
+        inlet.deliver(&coded(StreamKey::Video(0), 31_150, false, 2_000));
+        assert!(lock(&inlet.session).as_ref().unwrap().gate == Gate::Open);
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
 }
