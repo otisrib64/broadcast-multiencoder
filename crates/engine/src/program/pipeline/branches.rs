@@ -294,6 +294,7 @@ fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
         buffer,
         stamp: Stamp { pts, dts },
         is_keyframe,
+        enhanced: Default::default(),
     })
 }
 
@@ -387,6 +388,8 @@ pub(super) fn build_track_encoder(
     on_unit: UnitHandler,
 ) -> Result<TrackChain> {
     let source = live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
+    // Its streaming thread encodes and takes this name.
+    source.set_property("name", format!("aac{index}"));
     let encoder = make("avenc_aac")?;
     encoder.set_property("bitrate", (spec.bitrate_kbps * 1000) as i32);
     let sink = unit_sink(

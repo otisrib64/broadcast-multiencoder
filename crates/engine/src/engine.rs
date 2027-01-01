@@ -24,7 +24,7 @@ use serde_json::json;
 
 use crate::input::ingest::{Ingest, IngestMonitor};
 use crate::output::destination::{self, DestinationCommand, DestinationHandle, DestinationSpec};
-use crate::output::fanout::{Fanout, FanoutInput, UnitConsumer};
+use crate::output::fanout::{Audience, Fanout, FanoutInput, UnitConsumer};
 use crate::output::output_meter::OutputMeter;
 use crate::program::av_sync::SyncAlarm;
 use crate::program::clock::ProgramClock;
@@ -143,10 +143,12 @@ impl Engine {
                 &raw_profiles,
             ),
             meter: output_meter.clone(),
-            consumers: destinations
-                .iter()
-                .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
-                .collect(),
+            audience: Audience::new(
+                destinations
+                    .iter()
+                    .map(|d| d.inlet.clone() as Arc<dyn UnitConsumer>)
+                    .collect(),
+            ),
             request_keyframe: keyframe_requester(&program, None),
             progress: progress.clone(),
         };

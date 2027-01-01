@@ -7,6 +7,8 @@ pub mod api;
 pub mod engine;
 mod settings;
 mod srt_link;
+#[cfg(test)]
+mod stopwatch;
 
 mod input {
     pub(crate) mod ingest;
@@ -24,6 +26,7 @@ mod program {
     pub(crate) mod encoder;
     pub(crate) mod mixer;
     pub(crate) mod pipeline;
+    pub(crate) mod shared_audio;
     pub(crate) mod timeline;
 }
 
@@ -33,6 +36,7 @@ mod output {
     pub(crate) mod fanout;
     pub(crate) mod hevc_flv;
     pub(crate) mod output_meter;
+    pub(crate) mod ts_mux;
 }
 
 mod state {

@@ -58,7 +58,8 @@ struct Windows {
 }
 
 impl Windows {
-    fn include(&mut self, arrival: &Arrival) {
+    /// Returns the swing of this stream. That of the others cannot grow by it.
+    fn include(&mut self, arrival: &Arrival) -> i64 {
         if arrival.now_ns - self.started_ns >= HALF_WINDOW_NS {
             self.previous = std::mem::take(&mut self.current);
             self.started_ns = arrival.now_ns;
@@ -67,16 +68,19 @@ impl Windows {
             least_ns: arrival.margin_ns,
             most_ns: arrival.margin_ns,
         };
-        let known = self.current.get(&arrival.stream).copied();
-        self.current
-            .insert(arrival.stream, Span::including(known, unit));
+        let span = self.current.entry(arrival.stream).or_insert(unit);
+        *span = Span::including(Some(*span), unit);
+        let span = *span;
+        self.swing_of_ns(&arrival.stream, span)
+    }
+
+    fn swing_of_ns(&self, stream: &StreamKey, span: Span) -> i64 {
+        Span::including(self.previous.get(stream).copied(), span).width_ns()
     }
 
     fn swing_ns(&self) -> i64 {
-        let recent = self.current.iter().map(|(stream, span)| {
-            let previous = self.previous.get(stream).copied();
-            Span::including(previous, *span).width_ns()
-        });
+        let recent = self.current.iter();
+        let recent = recent.map(|(stream, span)| self.swing_of_ns(stream, *span));
         let earlier = self.previous.values().map(|span| span.width_ns());
         recent.chain(earlier).max().unwrap_or(0)
     }
@@ -130,8 +134,7 @@ impl OutputMeter {
         }
         let state = &mut *lock(&self.0);
         let measured = &mut state.measured;
-        measured.windows.include(arrival);
-        let swing_ns = measured.windows.swing_ns();
+        let swing_ns = measured.windows.include(arrival);
         measured.highest_swing_ns = measured.highest_swing_ns.max(swing_ns);
         if !arrival.is_buffered {
             return false;
@@ -230,5 +233,19 @@ mod tests {
         meter.restart();
         assert_eq!(meter.status().lowest_margin_ms, None);
         assert_eq!(meter.status().late_units_total, 3);
+    }
+
+    #[test]
+    fn the_highest_swing_is_the_highest_ever_shown() {
+        let meter = OutputMeter::new(OutputBufferConfig::default());
+        let mut noise = crate::stopwatch::noise(3);
+        let mut highest = 0.0f64;
+        for at_s in 6..400 {
+            let stream = StreamKey::Audio(noise() as usize % 5);
+            meter.record(&arrival(stream, at_s, i64::from(noise() % 1_000)));
+            highest = highest.max(meter.status().swing_ms);
+            assert_eq!(meter.status().highest_swing_ms, highest);
+        }
+        assert!(highest > 900.0);
     }
 }

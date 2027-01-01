@@ -153,6 +153,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "libc",
+ "memchr",
  "serde",
  "serde_json",
  "tokio",

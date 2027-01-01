@@ -6,6 +6,8 @@
 //! headers are rewritten on their way to the server. Only H.265 keeps the
 //! composition time, which makes its header longer.
 
+use std::sync::{Arc, OnceLock};
+
 use anyhow::{bail, Context, Result};
 use bme_core::VideoCodec;
 use gstreamer as gst;
@@ -145,6 +147,26 @@ pub fn muxer_buffer(unit: &gst::BufferRef, codec: VideoCodec) -> Result<gst::Buf
         .context("copy AV1 unit")
 }
 
+/// A picture in the form that the muxer takes. Keyframes also bring the format of the stream.
+type Form = Result<(gst::Buffer, Option<gst::Caps>), String>;
+
+/// The first destination that needs the converted picture makes it, and the others share it.
+/// All of them would fail on the same picture, so they share the error too.
+#[derive(Clone, Default)]
+pub struct SharedForm(Arc<OnceLock<Form>>);
+
+impl SharedForm {
+    pub fn get(&self, unit: &gst::BufferRef, is_keyframe: bool, codec: VideoCodec) -> &Form {
+        self.0.get_or_init(|| {
+            let convert = || {
+                let caps = is_keyframe.then(|| muxer_caps(unit, codec)).transpose()?;
+                Ok((muxer_buffer(unit, codec)?, caps))
+            };
+            convert().map_err(|err: anyhow::Error| format!("{err:#}"))
+        })
+    }
+}
+
 /// Turns the AVC header of one FLV tag into that of `codec`. Other tags pass untouched.
 fn rewrite_tag(tag: &mut Vec<u8>, codec: FourCc) {
     match tag.first() {
@@ -270,6 +292,26 @@ mod tests {
         0x40, 0x40, 0x41, 0x32, 0x04, 0x10, 0x01, 0x00, 0x1f,
     ];
     const DELTA: [u8; 6] = [0x12, 0x00, 0x32, 0x02, 0x30, 0x01];
+
+    #[test]
+    fn converts_a_picture_once_for_all_destinations() {
+        gst::init().unwrap();
+        let keyframe = gst::Buffer::from_slice(hevc_flv::tests::keyframe());
+        let form = SharedForm::default();
+        let convert = |form: &SharedForm| form.get(&keyframe, true, VideoCodec::H265).clone();
+        let (first, caps) = convert(&form).unwrap();
+        let (second, _) = convert(&form.clone()).unwrap();
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        let alone = muxer_buffer(&keyframe, VideoCodec::H265).unwrap();
+        assert_eq!(
+            first.map_readable().unwrap().as_slice(),
+            alone.map_readable().unwrap().as_slice()
+        );
+        assert!(caps.is_some_and(|c| c == muxer_caps(&keyframe, VideoCodec::H265).unwrap()));
+        let broken = gst::Buffer::from_slice([0u8; 4]);
+        let refused = SharedForm::default();
+        assert!(refused.get(&broken, true, VideoCodec::H265).is_err());
+    }
 
     #[test]
     fn shares_untouched_audio_tags() {

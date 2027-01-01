@@ -17,11 +17,8 @@ fn kind(nal: &[u8]) -> Option<u8> {
 
 /// The NAL units of an Annex B access unit, without start codes.
 fn nals(unit: &[u8]) -> Vec<&[u8]> {
-    let starts: Vec<usize> = unit
-        .windows(START_CODE.len())
-        .enumerate()
-        .filter(|(_, window)| *window == START_CODE)
-        .map(|(at, _)| at + START_CODE.len())
+    let starts: Vec<usize> = memchr::memmem::find_iter(unit, &START_CODE)
+        .map(|at| at + START_CODE.len())
         .collect();
     let ends = starts
         .iter()
@@ -171,6 +168,27 @@ pub mod tests {
         .concat();
         for broken in [&picture[..], &short_sps, &[], &[0, 0, 1]] {
             assert!(configuration_record(broken).is_none(), "{broken:02x?}");
+        }
+    }
+
+    /// The plain search that the fast one replaced.
+    fn starts_one_by_one(unit: &[u8]) -> Vec<usize> {
+        let windows = unit.windows(START_CODE.len()).enumerate();
+        windows
+            .filter(|(_, window)| *window == START_CODE)
+            .map(|(at, _)| at + START_CODE.len())
+            .collect()
+    }
+
+    #[test]
+    fn finds_every_start_code_at_any_distance() {
+        let mut noise = crate::stopwatch::noise(3);
+        for len in 0..600 {
+            // Only zeros, ones and twos: start codes, near misses and runs of zeros everywhere.
+            let unit: Vec<u8> = (0..len).map(|_| (noise() >> 8) as u8 % 3).collect();
+            let found = memchr::memmem::find_iter(&unit, &START_CODE);
+            let found: Vec<usize> = found.map(|at| at + START_CODE.len()).collect();
+            assert_eq!(found, starts_one_by_one(&unit));
         }
     }
 
