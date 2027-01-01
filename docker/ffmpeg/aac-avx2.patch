@@ -1,5 +1,5 @@
 diff --git a/libavcodec/aacenc.c b/libavcodec/aacenc.c
-index b8df8dc..8938ac5 100644
+index b8df8dc..c2d6fc6 100644
 --- a/libavcodec/aacenc.c
 +++ b/libavcodec/aacenc.c
 @@ -31,6 +31,7 @@
@@ -15,7 +15,7 @@ index b8df8dc..8938ac5 100644
      /* Coder limitations */
      s->coder = &ff_aac_coders[s->options.coder];
 +#if ARCH_X86_64 && HAVE_INTRINSICS_SSE2
-+    if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {
++    if (!(~av_get_cpu_flags() & (AV_CPU_FLAG_AVX2 | AV_CPU_FLAG_FMA3))) {
 +        ff_aac_coders_init_avx2();
 +        s->coder = &ff_aac_coders_avx2[s->options.coder];
 +    }
@@ -144,10 +144,10 @@ index 0000000..5c68a1d
 +}
 diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
 new file mode 100644
-index 0000000..10325f7
+index 0000000..e12a2f4
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_twoloop_avx2.h
-@@ -0,0 +1,844 @@
+@@ -0,0 +1,846 @@
 +/*
 + * AAC encoder: two-loop quantizer search for CPUs with AVX2
 + *
@@ -720,10 +720,13 @@ index 0000000..10325f7
 +        for (g = 0;  g < sce->ics.num_swb; g++) {
 +            if (nzs[g] > 0) {
 +                float cleanup_factor = ff_sqrf(av_clipf(start / (cutoff * 0.75f), 1.0f, 2.0f));
-+                float energy2uplim = find_form_factor(
++                FormStats f[8];
++                float energy2uplim;
++                for (w2 = 0; w2 < sce->ics.group_len[w]; w2++)
++                    form_stats(&f[w2], sce->coeffs + start + w2*128, sce->ics.swb_sizes[g]);
++                energy2uplim = form_factor(f,
 +                    sce->ics.group_len[w], sce->ics.swb_sizes[g],
 +                    uplims[w*16+g] / (nzs[g] * sce->ics.swb_sizes[w]),
-+                    sce->coeffs + start,
 +                    nzslope * cleanup_factor);
 +                energy2uplim *= de_psy_factor;
 +                if (!(avctx->flags & AV_CODEC_FLAG_QSCALE)) {
@@ -734,10 +737,9 @@ index 0000000..10325f7
 +                uplims[w*16+g] *= av_clipf(rdlambda * energy2uplim, rdmin, rdmax)
 +                                  * sce->ics.group_len[w];
 +
-+                energy2uplim = find_form_factor(
++                energy2uplim = form_factor(f,
 +                    sce->ics.group_len[w], sce->ics.swb_sizes[g],
 +                    uplims[w*16+g] / (nzs[g] * sce->ics.swb_sizes[w]),
-+                    sce->coeffs + start,
 +                    2.0f);
 +                energy2uplim *= de_psy_factor;
 +                if (!(avctx->flags & AV_CODEC_FLAG_QSCALE)) {
@@ -994,10 +996,10 @@ index 0000000..10325f7
 +#endif /* AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H */
 diff --git a/libavcodec/x86/aacenc_avx2.h b/libavcodec/x86/aacenc_avx2.h
 new file mode 100644
-index 0000000..1780d67
+index 0000000..70518b3
 --- /dev/null
 +++ b/libavcodec/x86/aacenc_avx2.h
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,548 @@
 +/*
 + * AAC encoder: AVX2 quantization kernels
 + *
@@ -1029,10 +1031,12 @@ index 0000000..1780d67
 +#ifndef AVCODEC_X86_AACENC_AVX2_H
 +#define AVCODEC_X86_AACENC_AVX2_H
 +
++#include <float.h>
 +#include <immintrin.h>
 +#include <math.h>
 +
 +#include "libavutil/intmath.h"
++#include "libavutil/mem_internal.h"
 +#include "libavutil/thread.h"
 +#include "libavcodec/aacenc.h"
 +#include "libavcodec/aacenctab.h"
@@ -1399,6 +1403,148 @@ index 0000000..1780d67
 +        rough_dist(in, scaled, size, scale_idx, 9, dist, energy);
 +    else
 +        rough_dist(in, scaled, size, scale_idx, ESC_BT, dist, energy);
++}
++
++/* Tables of logf() and expf() in Arm Optimized Routines, as in glibc since 2.27.
++ * Copyright (c) 2017-2018 Arm Limited. SPDX-License-Identifier: MIT */
++static const DECLARE_ALIGNED(32, double, logf_invc)[16] = {
++    0x1.661ec79f8f3bep+0, 0x1.571ed4aaf883dp+0, 0x1.49539f0f010b0p+0, 0x1.3c995b0b80385p+0,
++    0x1.30d190c8864a5p+0, 0x1.25e227b0b8ea0p+0, 0x1.1bb4a4a1a343fp+0, 0x1.12358f08ae5bap+0,
++    0x1.0953f419900a7p+0, 0x1.0000000000000p+0, 0x1.e608cfd9a47acp-1, 0x1.ca4b31f026aa0p-1,
++    0x1.b2036576afce6p-1, 0x1.9c2d163a1aa2dp-1, 0x1.886e6037841edp-1, 0x1.767dcf5534862p-1,
++};
++static const DECLARE_ALIGNED(32, double, logf_logc)[16] = {
++    -0x1.57bf7808caadep-2, -0x1.2bef0a7c06ddbp-2, -0x1.01eae7f513a67p-2, -0x1.b31d8a68224e9p-3,
++    -0x1.6574f0ac07758p-3, -0x1.1aa2bc79c8100p-3, -0x1.a4e76ce8c0e5ep-4, -0x1.1973c5a611cccp-4,
++    -0x1.252f438e10c1ep-5, 0x0.0p+0, 0x1.aa5aa5df25984p-5, 0x1.c5e53aa362eb4p-4,
++    0x1.526e57720db08p-3, 0x1.bc2860d224770p-3, 0x1.1058bc8a07ee1p-2, 0x1.4043057b6ee09p-2,
++};
++static const DECLARE_ALIGNED(32, uint64_t, expf_tab)[32] = {
++    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
++    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
++    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
++    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
++    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
++    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
++    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
++    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
++};
++
++/**
++ * ff_fast_powf(), expf(logf(x) * y), of four values from 0 up to 1, with y from 1.5 up to 6.
++ * The same steps as in the C library, so the same floats. A result below 1e-34 becomes 0.
++ */
++__attribute__((target("avx2,fma")))
++static av_noinline void fast_pow8(float *dst, const float *src, float y)
++{
++    for (int n = 0; n < 8; n += 4) {
++        __m128  x    = _mm_loadu_ps(src + n);
++        __m128i ix   = _mm_castps_si128(x);
++        __m128i tmp  = _mm_sub_epi32(ix, _mm_set1_epi32(0x3f330000));
++        __m128i i    = _mm_and_si128(_mm_srli_epi32(tmp, 19), _mm_set1_epi32(15));
++        __m128i iz   = _mm_sub_epi32(ix, _mm_and_si128(tmp, _mm_set1_epi32(0xff800000)));
++        __m256d k    = _mm256_cvtepi32_pd(_mm_srai_epi32(tmp, 23));
++        __m256d z    = _mm256_cvtps_pd(_mm_castsi128_ps(iz));
++        __m256d r    = _mm256_fmadd_pd(z, _mm256_i32gather_pd(logf_invc, i, 8), _mm256_set1_pd(-1.0));
++        __m256d y0   = _mm256_fmadd_pd(k, _mm256_set1_pd(0x1.62e42fefa39efp-1), _mm256_i32gather_pd(logf_logc, i, 8));
++        __m256d p    = _mm256_fmadd_pd(_mm256_set1_pd(0x1.5575b0be00b6ap-2), r, _mm256_set1_pd(-0x1.ffffef20a4123p-2));
++        __m256d r2   = _mm256_mul_pd(r, r), shift = _mm256_set1_pd(0x1.8p+52), kd, s;
++        __m128  lg;
++        __m256i ki;
++        p  = _mm256_fmadd_pd(_mm256_set1_pd(-0x1.00ea348b88334p-2), r2, p);
++        lg = _mm_mul_ps(_mm256_cvtpd_ps(_mm256_fmadd_pd(r2, p, _mm256_add_pd(r, y0))), _mm_set1_ps(y));
++
++        z  = _mm256_cvtps_pd(lg);
++        kd = _mm256_fmadd_pd(_mm256_set1_pd(0x1.71547652b82fep+5), z, shift);
++        ki = _mm256_castpd_si256(kd);
++        kd = _mm256_sub_pd(kd, shift);
++        r  = _mm256_fmsub_pd(_mm256_set1_pd(0x1.71547652b82fep+5), z, kd);
++        s  = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_slli_epi64(ki, 47),
++                 _mm256_i64gather_epi64((const long long *)expf_tab, _mm256_and_si256(ki, _mm256_set1_epi64x(31)), 8)));
++        p  = _mm256_fmadd_pd(_mm256_set1_pd(0x1.c6af84b912394p-20), r, _mm256_set1_pd(0x1.ebfce50fac4f3p-13));
++        r2 = _mm256_mul_pd(r, r);
++        y0 = _mm256_fmadd_pd(_mm256_set1_pd(0x1.62e42ff0c52d6p-6), r, _mm256_set1_pd(1.0));
++        y0 = _mm256_mul_pd(_mm256_fmadd_pd(p, r2, y0), s);
++        x  = _mm_and_ps(_mm256_cvtpd_ps(y0), _mm_cmpge_ps(lg, _mm_set1_ps(-78.0f)));
++        x  = _mm_and_ps(x, _mm_cmpge_ps(_mm_loadu_ps(src + n), _mm_set1_ps(FLT_MIN)));
++        _mm_storeu_ps(dst + n, x);
++    }
++}
++
++/** What find_form_factor() needs to know about one window of a band, whatever the threshold. */
++typedef struct FormStats {
++    DECLARE_ALIGNED(32, float, sq)[QMAX];
++    float e2;       ///< sum of squares
++    float numer;    ///< mean square times the root of the form
++} FormStats;
++
++static av_always_inline void form_stats(FormStats *f, const float *in, int size)
++{
++    DECLARE_ALIGNED(32, float, a)[QMAX];
++    DECLARE_ALIGNED(32, float, v)[QMAX];
++    const float iswb_size = 1.0f / size, iswb_sizem1 = 1.0f / (size - 1);
++    float e = 0.0f, e2 = 0.0f, var = 0.0f, maxval = 0.0f, frm;
++
++    for (int i = 0; i < size; i += 8) {
++        __m256 x = ABS8(_mm256_loadu_ps(in + i));
++        _mm256_store_ps(a + i, x);
++        _mm256_store_ps(f->sq + i, _mm256_mul_ps(x, x));
++    }
++    for (int i = 0; i < size; i++) {
++        maxval = FFMAX(maxval, a[i]);
++        e  += a[i];
++        e2 += f->sq[i];
++    }
++    f->e2 = e2;
++    e *= iswb_size;
++    for (int i = 0; i < size; i += 8) {
++        __m256 d = _mm256_sub_ps(_mm256_load_ps(a + i), _mm256_set1_ps(e));
++        _mm256_store_ps(v + i, _mm256_mul_ps(d, d));
++    }
++    for (int i = 0; i < size; i++)
++        var += v[i];
++    var = sqrtf(var * iswb_sizem1);
++    f->e2    = e2;
++    frm      = e / FFMIN(e+4*var,maxval);
++    f->numer = e2 * iswb_size * sqrtf(frm);
++}
++
++/** find_form_factor() */
++static float form_factor(const FormStats *f, int group_len, int size, float thresh, float nzslope)
++{
++    const float iswb_size = 1.0f / size;
++    const __m256 limit = _mm256_set1_ps(thresh), one = _mm256_set1_ps(1.0f);
++    float form = 0.0f, weight = 0.0f;
++
++    for (; group_len--; f++) {
++        DECLARE_ALIGNED(32, float, x)[QMAX];
++        float nzl = 0.0f;
++        if (!(f->e2 > thresh))
++            continue;
++        for (int i = 0; i < size; i += 8) {
++            __m256 s = _mm256_load_ps(f->sq + i);
++            __m256 above = _mm256_cmp_ps(s, limit, _CMP_GE_OQ);
++            if (_mm256_movemask_ps(above) == 0xff) {
++                _mm256_store_ps(x + i, one);
++                continue;
++            }
++            s = _mm256_div_ps(s, limit);
++            if (nzslope == 2.0f) {
++                s = _mm256_mul_ps(s, s);
++            } else {
++                // the C library is not asked for values that count as one
++                _mm256_store_ps(x + i, _mm256_blendv_ps(s, _mm256_set1_ps(0.5f), above));
++                fast_pow8(x + i, x + i, nzslope);
++                s = _mm256_load_ps(x + i);
++            }
++            _mm256_store_ps(x + i, _mm256_blendv_ps(s, one, above));
++        }
++        for (int i = 0; i < size; i++)
++            nzl += x[i];
++        form   += f->numer / FFMAX(0.5f, nzl);
++        weight += f->e2 * iswb_size;
++    }
++    return weight > 0 ? form / weight : 1.0f;
 +}
 +
 +#endif /* AVCODEC_X86_AACENC_AVX2_H */
