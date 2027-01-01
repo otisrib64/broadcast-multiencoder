@@ -1,6 +1,6 @@
 # Connecting your equipment
 
-What to type on each side. The engine's side was tested; the menus of other products come from their manuals, linked below, and **were not tested with this engine yet**. [Tell us](../CONTRIBUTING.md) what worked. For term definitions, see the [glossary](glossary.md).
+What to type on each side. The engine's side was tested; the menus of other products come from their manuals, linked below, and **were not tested with this engine yet**, except [OBS as the receiver](#obs-as-the-receiver). [Tell us](../CONTRIBUTING.md) what worked. For term definitions, see the [glossary](glossary.md).
 
 ## Three traps
 
@@ -70,6 +70,23 @@ Copy the address from the platform's own page, since it can change. For YouTube,
 | Calls (`caller`) | Receiver calls the engine. Set the engine's `url_env` to `srt://:9001?mode=listener&latency=300` (plus `passphrase_env` if encrypted) |
 
 In a container, a port on which the engine waits must also be in `ports:` with `/udp`.
+
+#### OBS as the receiver
+
+**One destination per OBS, with one stereo mix, chosen with the [audio mapping](audio-matrix.md).** OBS plays a single track of each source. With `aac-4x2` it came back from each disconnection on another track: channels 1–2, then 7–8, then 3–4. A destination with one track always came back right, and a change of channels on air was heard in OBS without touching it.
+
+Let OBS call. In the program file, a destination with `tracks`, and `srt://:9001?mode=listener&latency=300` in its `url_env`. In OBS, add a **Media Source**, clear *Local File*, and set:
+
+| Field | Value |
+|---|---|
+| Input | `srt://192.0.2.10:9001?mode=caller&latency=300000` |
+| Input Format | `mpegts` |
+| Reconnect Delay | 2 s |
+
+- **When the engine was killed**, OBS as the caller was back about 7 s later, in 6 of 6 times. With OBS as the listener, the new connection could fall once more, and the sound took up to about 13 s to return.
+- **Two sources in the same OBS are not in sync with each other.** They were 3 to 72 ms apart, and it changed at each connection. If two languages must match, use one OBS for each.
+
+Tested on 1 January 2027 with 0.3.1, OBS 32.1.2 on a Mac, and the engine in a virtual machine of the same computer: 720p59.94, short recordings, no encryption. Long hours and a real network are still to be tested.
 
 To check the output without a hardware receiver, stop the real one and run this in its place:
 
