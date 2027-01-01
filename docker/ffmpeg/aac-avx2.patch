@@ -24,7 +24,7 @@ index b8df8dc..c2d6fc6 100644
      /* M/S introduces horrible artifacts with multichannel files, this is temporary */
      if (s->channels > 3)
 diff --git a/libavcodec/aacenc.h b/libavcodec/aacenc.h
-index 51a216e..cdb4ad1 100644
+index 51a216e..ee78ef6 100644
 --- a/libavcodec/aacenc.h
 +++ b/libavcodec/aacenc.h
 @@ -155,6 +155,8 @@ typedef struct AACCoefficientsEncoder {
@@ -36,29 +36,32 @@ index 51a216e..cdb4ad1 100644
  
  typedef struct AACQuantizeBandCostCacheEntry {
      float rd;
-@@ -165,6 +167,21 @@ typedef struct AACQuantizeBandCostCacheEntry {
+@@ -165,6 +167,24 @@ typedef struct AACQuantizeBandCostCacheEntry {
      uint16_t generation;
  } AACQuantizeBandCostCacheEntry;
  
 +/** Distortion and energy of a band after quantization, near the exact ones */
 +typedef struct AACTwoLoopDist {
-+    uint32_t key;    ///< generation, and the codebook in the low 4 bits. Void if of another generation
++    uint32_t key;    ///< generation, scalefactor (8 bits), codebook (4 bits)
 +    float dist;
 +    float margin;    ///< how far `dist` may be off; below zero if it is exact
 +    float energy;
 +} AACTwoLoopDist;
 +
-+/** Results of the two-loop search for the channel at hand, per band and scalefactor */
++/**
++ * Results of the two-loop search for the channel at hand. Small enough for the first level cache
++ * of the processor: a few scalefactors per band, each in the place that its low bits give.
++ */
 +typedef struct AACTwoLoopCache {
 +    uint32_t generation;
-+    uint32_t bits[128][256];        ///< generation, codebook, bits
-+    AACTwoLoopDist dist[128][256];
++    uint32_t bits[128][32];        ///< generation, scalefactor, codebook, bits
++    AACTwoLoopDist dist[128][16];
 +} AACTwoLoopCache;
 +
  typedef struct AACPCEInfo {
      AVChannelLayout layout;
      int num_ele[4];                              ///< front, side, back, lfe
-@@ -215,6 +232,8 @@ typedef struct AACEncContext {
+@@ -215,6 +235,8 @@ typedef struct AACEncContext {
      uint16_t quantize_band_cost_cache_generation;
      AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
  
@@ -145,10 +148,10 @@ index 0000000..5c68a1d
 +}
 diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
 new file mode 100644
-index 0000000..bb73494
+index 0000000..adcbbc5
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_twoloop_avx2.h
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,833 @@
 +/*
 + * AAC encoder: two-loop quantizer search for CPUs with AVX2
 + *
@@ -217,25 +220,24 @@ index 0000000..bb73494
 +    AACTwoLoopDist other[128]; ///< the same with another codebook than the smallest
 +} TwoLoop;
 +
-+/* An entry of the bit counts: generation (14 bits), codebook (3 bits, half of it), bits (15) */
-+#define ENTRY_TAG(e)  ((e) >> 18)
++/* An entry of the bit counts: generation (11 bits), scalefactor (3, the others are its place),
++ * codebook (3, half of it), bits (15) */
++#define GENERATION_BITS 11
++#define ENTRY_KEY(tl, sf) ((tl)->tag | (sf) >> 5)
++#define ENTRY_IS(e, tl, sf) ((e) >> 18 == ENTRY_KEY(tl, sf))
 +#define ENTRY_CB(e)   (((e) >> 15 & 7) * 2 - ((e) >> 15 & 7 ? 1 : 0))
 +#define ENTRY_BITS(e) ((e) & 0x7fff)
 +
 +static void twoloop_init(TwoLoop *tl, AACEncContext *s, SingleChannelElement *sce, const float *maxvals)
 +{
 +    AACTwoLoopCache *c = &s->twoloop_cache;
-+    if (++c->generation >> 28) {
++    if (++c->generation >> GENERATION_BITS) {
 +        memset(c, 0, sizeof(*c));
 +        c->generation = 1;
 +    }
-+    if (!(c->generation & 0x3fff)) {
-+        memset(c->bits, 0, sizeof(c->bits));
-+        c->generation++;
-+    }
 +    tl->cache       = c;
-+    tl->key         = c->generation << 4;
-+    tl->tag         = c->generation & 0x3fff;
++    tl->key         = c->generation << 12;
++    tl->tag         = c->generation << 3;
 +    tl->coeffs      = sce->coeffs;
 +    tl->scaled      = s->scoefs;
 +    tl->maxvals     = maxvals;
@@ -286,14 +288,14 @@ index 0000000..bb73494
 +        for (; len--; start += 128)
 +            bits += band_bits(tl->coeffs + start, tl->scaled + start, size, sf, cb);
 +    }
-+    return tl->cache->bits[band][sf] = tl->tag << 18 | (cb + 1) >> 1 << 15 | bits;
++    return tl->cache->bits[band][sf & 31] = ENTRY_KEY(tl, sf) << 18 | (cb + 1) >> 1 << 15 | bits;
 +}
 +
 +/** find_min_book() for a band. */
 +static av_always_inline int band_book(const TwoLoop *tl, int band, int sf)
 +{
-+    const uint32_t entry = tl->cache->bits[band][sf];
-+    return likely(ENTRY_TAG(entry) == tl->tag) ? ENTRY_CB(entry) : find_min_book(tl->maxvals[band], sf);
++    const uint32_t entry = tl->cache->bits[band][sf & 31];
++    return likely(ENTRY_IS(entry, tl, sf)) ? ENTRY_CB(entry) : find_min_book(tl->maxvals[band], sf);
 +}
 +
 +static av_noinline void new_dist(const TwoLoop *tl, int band, int sf, int cb, AACTwoLoopDist *d)
@@ -311,14 +313,14 @@ index 0000000..bb73494
 +    /* Each of n additions is off by at most 2^-24 of the sum. The exact way adds the bits, no more
 +     * than 32 per coefficient, to the distortion and takes them away again. */
 +    d->margin = 1.25e-7f * (n + 16) * (d->dist + 32 * n);
-+    d->key    = tl->key | cb;
++    d->key    = tl->key | sf << 4 | cb;
 +}
 +
 +/** Distortion and energy of a band with its smallest codebook, over all the windows of its group. */
 +static av_always_inline AACTwoLoopDist *band_dist(const TwoLoop *tl, int band, int sf)
 +{
-+    AACTwoLoopDist *d = &tl->cache->dist[band][sf];
-+    if (unlikely((d->key & ~15) != tl->key))
++    AACTwoLoopDist *d = &tl->cache->dist[band][sf & 15];
++    if (unlikely(d->key >> 4 != (tl->key >> 4 | sf)))
 +        new_dist(tl, band, sf, band_book(tl, band, sf), d);
 +    return d;
 +}
@@ -389,8 +391,8 @@ index 0000000..bb73494
 +                tbits += tl->num_windows == 8 ? ff_pns_bits(sce, band >> 4, band & 15) : ff_pns_bits(sce, 0, band);
 +            continue;
 +        }
-+        entry = tl->cache->bits[band][sf];
-+        if (unlikely(ENTRY_TAG(entry) != tl->tag))
++        entry = tl->cache->bits[band][sf & 31];
++        if (unlikely(!ENTRY_IS(entry, tl, sf)))
 +            entry = new_entry(tl, band, sf);
 +        tbits += ENTRY_BITS(entry);
 +        if (prev != -1)
@@ -409,6 +411,10 @@ index 0000000..bb73494
 +        if (likely(tl->counted[band] >> 8 == round)) {
 +            tl->now_sf[band] = tl->counted[band];
 +            tl->now[band]    = band_dist(tl, band, tl->now_sf[band]);
++        } else if (tl->now[band] != &tl->other[band]) {
++            // not counted this time: keep it where no other scalefactor takes its place
++            tl->other[band] = *tl->now[band];
++            tl->now[band]   = &tl->other[band];
 +        }
 +    }
 +}
