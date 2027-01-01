@@ -4,6 +4,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Changed
+- **With an SRT input and NVENC, pictures stay on the graphics card** from the decoder to the encoder, also when they are deinterlaced or scaled down. The pictures are the same, byte for byte. Cards that do not run the programs in `kernels.ptx` keep scaling on the processor.
+
 ## [0.3.1] - 2026-12-31 (pre-release)
 
 A sharper picture at 720p, an API ready for a dashboard, four fixes, and the code and the documents reorganized.
