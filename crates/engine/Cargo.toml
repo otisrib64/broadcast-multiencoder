@@ -13,6 +13,7 @@ bme-core.workspace = true
 bme-service.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
+gstreamer-base.workspace = true
 gstreamer-video.workspace = true
 libc.workspace = true
 serde.workspace = true

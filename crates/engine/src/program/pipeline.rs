@@ -2,7 +2,7 @@
 //! profile and stereo track, sitting between ingest and fan-out. An access unit
 //! is one encoded picture or audio frame.
 //!
-//! It touches no network. `compositor` and `audiomixer` run with `force-live`,
+//! It touches no network. The picture switch and `audiomixer` run with `force-live`,
 //! keeping both mixers outputting on the pipeline clock during an input gap.
 
 mod branches;
@@ -35,8 +35,8 @@ const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
 use branches::{
-    build_audio_bus, build_track_encoder, build_video_encoder, build_video_input, canvas_caps,
-    follow_switch, forward_units, live_source, load_slate,
+    black_picture, build_audio_bus, build_track_encoder, build_video_encoder, build_video_input,
+    canvas_caps, follow_switch, forward_units, live_source, load_slate,
 };
 
 /// Identifies one encoded elementary stream of the program.
@@ -120,8 +120,8 @@ impl ProgramPipeline {
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
         let live_video = live_source(&canvas, latency_ns, MAX_RAW_VIDEO_QUEUE);
         let slate = match &cfg.contingency.slate {
-            Some(path) => Some(load_slate(path, &canvas)?),
-            None => None,
+            Some(path) => load_slate(path, &canvas)?,
+            None => black_picture(&canvas)?,
         };
         let (live_video_pad, tee) = build_video_input(&pipeline, &canvas, &live_video, slate)?;
         let video_sinks = profiles
@@ -557,7 +557,6 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         "aacparse",
         "avdec_aac",
         "videobalance",
-        "compositor",
         "audiomixer",
         "avenc_aac",
         "h264parse",

@@ -151,6 +151,7 @@ dependencies = [
  "bme-service",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-base",
  "gstreamer-video",
  "libc",
  "serde",

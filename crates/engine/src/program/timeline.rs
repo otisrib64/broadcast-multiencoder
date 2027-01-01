@@ -105,7 +105,7 @@ const FRAME_LOCK_HYSTERESIS: f64 = 0.75;
 pub struct LockedFrame {
     /// Midpoint of the selected slot in program nanoseconds.
     pub at_ns: i64,
-    /// Slot start minus input time. The timestamp sent to the compositor uses the midpoint.
+    /// Slot start minus input time. The timestamp sent to the picture switch uses the midpoint.
     pub shift_ns: i64,
     /// Exactly one slot stayed empty (`slot == last + 2`), so the previous frame was
     /// shown twice. Larger gaps are treated as outages, not drift repeats.
@@ -131,7 +131,7 @@ impl FrameLock {
         f64::from(self.rate.den) * 1e9 / f64::from(self.rate.num)
     }
 
-    /// Middle of the slot, so the compositor's interval test is never on an edge.
+    /// Middle of the slot, so the switch's interval test is never on an edge.
     fn slot_time_ns(&self, slot: i64) -> i64 {
         let half_periods = i128::from(2 * slot + 1);
         let den = i128::from(self.rate.den) * 1_000_000_000;

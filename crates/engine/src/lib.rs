@@ -23,6 +23,7 @@ mod program {
     pub(crate) mod contingency;
     pub(crate) mod encoder;
     pub(crate) mod mixer;
+    pub(crate) mod picture_switch;
     pub(crate) mod pipeline;
     pub(crate) mod timeline;
 }

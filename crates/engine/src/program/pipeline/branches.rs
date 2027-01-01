@@ -1,5 +1,5 @@
 //! Build the paths from raw pictures and sound to encoded units.
-//! The compositor layers pictures. The audio bus carries all program channels
+//! The picture switch puts the live picture or the slate on air. The audio bus carries all program channels
 //! together before each destination gets its own stereo mix. Caps describe the
 //! negotiated media format between linked GStreamer elements.
 
@@ -13,14 +13,13 @@ use bme_core::{
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
 
-use super::{
-    lock, push_stamped, AccessUnit, StreamKey, TrackChain, TrackSpec, UnitHandler,
-    MAX_RAW_AUDIO_QUEUE,
-};
+use super::{lock, AccessUnit, StreamKey, TrackChain, TrackSpec, UnitHandler, MAX_RAW_AUDIO_QUEUE};
 use crate::program::clock::running_time_ns;
 use crate::program::contingency::{AirSwitch, Medium, OnAir};
 use crate::program::encoder;
+use crate::program::picture_switch::PictureSwitch;
 use crate::program::timeline::Stamp;
 
 const SLATE_DECODE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
@@ -91,7 +90,7 @@ pub(super) fn live_source(
         .max_time(max_time)
         .leaky_type(gst_app::AppLeakyType::Downstream)
         .build();
-    // Advertise the wait budget to the downstream live mixer (`compositor`/`audiomixer`).
+    // Advertise the wait budget to the downstream live mixer (picture switch or `audiomixer`).
     source.set_latency(
         gst::ClockTime::from_nseconds(latency_ns as u64),
         gst::ClockTime::NONE,
@@ -143,42 +142,38 @@ pub(super) fn load_slate(path: &str, canvas: &gst::Caps) -> Result<gst::Buffer> 
         .with_context(|| format!("decode slate image '{path}'"))
 }
 
-/// Return the live layer’s control pad and the tee that copies output to each profile.
+/// One black canvas, which shows when no slate is configured.
+pub(super) fn black_picture(canvas: &gst::Caps) -> Result<gst::Buffer> {
+    let info = gst_video::VideoInfo::from_caps(canvas).context("canvas layout")?;
+    let buffer = gst::Buffer::with_size(info.size()).context("black picture")?;
+    let mut frame = gst_video::VideoFrame::from_buffer_writable(buffer, &info)
+        .map_err(|_| anyhow!("map the black picture"))?;
+    for plane in 0..info.n_planes() {
+        // Limited range puts black at 16 and colorless at 128. The first plane is luma.
+        let level = if plane == 0 { 16 } else { 128 };
+        frame.plane_data_mut(plane)?.fill(level);
+    }
+    Ok(frame.into_buffer())
+}
+
+/// Return the live layer’s control pad and the tee that hands the picture to each profile.
 pub(super) fn build_video_input(
     pipeline: &gst::Pipeline,
     canvas: &gst::Caps,
     live: &gst_app::AppSrc,
-    slate: Option<gst::Buffer>,
+    slate: gst::Buffer,
 ) -> Result<(gst::Pad, gst::Element)> {
-    let compositor = gst::ElementFactory::make("compositor")
-        .property("force-live", true)
-        .property_from_str("background", "black")
-        .build()
-        .context("create compositor")?;
+    let switch: gst::Element = PictureSwitch::new(slate).upcast();
+    // The thread takes this name.
+    switch.set_property("name", "picture");
     let filter = capsfilter(canvas)?;
     let tee = make("tee")?;
-    pipeline.add_many([live.upcast_ref(), &compositor, &filter, &tee])?;
-    gst::Element::link_many([&compositor, &filter, &tee])?;
+    pipeline.add_many([live.upcast_ref(), &switch, &filter, &tee])?;
+    gst::Element::link_many([&switch, &filter, &tee])?;
 
-    if let Some(frame) = slate {
-        let source = gst_app::AppSrc::builder()
-            .caps(canvas)
-            .format(gst::Format::Time)
-            .build();
-        pipeline.add(&source)?;
-        let pad = compositor
-            .request_pad_simple("sink_%u")
-            .context("slate pad")?;
-        pad.set_property("zorder", 0u32);
-        pad.set_property("repeat-after-eos", true);
-        source.static_pad("src").context("slate src")?.link(&pad)?;
-        push_stamped(&source, frame, 0);
-        source.end_of_stream()?;
-    }
-    let pad = compositor
+    let pad = switch
         .request_pad_simple("sink_%u")
         .context("live video pad")?;
-    pad.set_property("zorder", 1u32);
     // Hold the last frame through short gaps; the contingency machine decides when to cut.
     pad.set_property("max-last-buffer-repeat", u64::MAX);
     live.static_pad("src")
@@ -309,9 +304,7 @@ pub(super) fn follow_switch(
         let is_live = on_air == OnAir::Live;
         for pad in pads {
             match medium {
-                Medium::Video => {
-                    pad.set_property("alpha", if on_air != OnAir::Slate { 1.0f64 } else { 0.0 })
-                }
+                Medium::Video => pad.set_property("visible", on_air != OnAir::Slate),
                 Medium::Audio => pad.set_property("mute", mute && !is_live),
             }
         }
