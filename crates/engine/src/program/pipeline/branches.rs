@@ -16,6 +16,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
 use super::{lock, AccessUnit, StreamKey, TrackChain, TrackSpec, UnitHandler, MAX_RAW_AUDIO_QUEUE};
+use crate::program::card::{is_on_card, on_card, takes_canvas};
 use crate::program::clock::running_time_ns;
 use crate::program::contingency::{AirSwitch, Medium, OnAir};
 use crate::program::encoder;
@@ -188,6 +189,7 @@ pub(super) fn build_video_encoder(
     tee: &gst::Element,
     cfg: &ProgramConfig,
     profile: &VideoProfile,
+    canvas: &gst::Caps,
     queue_name: &str,
 ) -> Result<gst_app::AppSink> {
     // The thread takes this name, which tells it apart in top, gdb, and the tests.
@@ -230,19 +232,26 @@ pub(super) fn build_video_encoder(
         units = units.field("profile", name);
     }
     let sink = unit_sink(&units.build());
-    let scaler = make("videoscale")?;
-    // The default, bilinear, blurs a 1080p picture on its way to 720p.
-    scaler.set_property_from_str("method", "catrom");
-    let chain = [
-        queue,
-        make("videoconvert")?,
-        scaler,
+    let mut chain = vec![queue];
+    let raw = if is_on_card(canvas) && takes_canvas(cfg, profile) {
+        on_card(&raw)
+    } else {
+        if is_on_card(canvas) {
+            chain.push(make("cudadownload")?);
+        }
+        let scaler = make("videoscale")?;
+        // The default, bilinear, blurs a 1080p picture on its way to 720p.
+        scaler.set_property_from_str("method", "catrom");
+        chain.extend([make("videoconvert")?, scaler]);
+        raw
+    };
+    chain.extend([
         make("videorate")?,
         capsfilter(&raw)?,
         encoder,
         parse,
         sink.clone().upcast(),
-    ];
+    ]);
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
     tee.link(&chain[0])?;

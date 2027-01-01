@@ -19,6 +19,8 @@ use gstreamer_video::prelude::*;
 use gstreamer_video::subclass::prelude::*;
 use gstreamer_video::subclass::AggregateFramesToken;
 
+use crate::program::card::on_card;
+
 glib::wrapper! {
     pub struct PictureSwitch(ObjectSubclass<imp::PictureSwitch>)
         @extends gst_video::VideoAggregator, gst_base::Aggregator, gst::Element, gst::Object;
@@ -150,9 +152,12 @@ mod imp {
 
     /// Any picture format would do. The base class wants them spelled out.
     fn canvas_formats() -> gst::Caps {
-        gst_video::VideoCapsBuilder::new()
+        let mut caps = gst_video::VideoCapsBuilder::new()
             .format_list([gst_video::VideoFormat::Nv12, gst_video::VideoFormat::I420])
-            .build()
+            .build();
+        let uploaded = on_card(&caps);
+        caps.make_mut().append(uploaded);
+        caps
     }
 
     impl AggregatorImpl for PictureSwitch {

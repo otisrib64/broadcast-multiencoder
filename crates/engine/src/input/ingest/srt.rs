@@ -13,10 +13,12 @@ use gstreamer::prelude::*;
 use serde_json::json;
 
 use super::color::normalize_color;
-use super::{Ingest, SRT_SOURCE};
+use super::direct::bypass_conversion;
+use super::{Ingest, PictureReceiver, SRT_SOURCE};
 use crate::input::input_clock::InputClock;
 use crate::input::psi::ProgramMapReader;
 use crate::input::stamp_guard::StampGuard;
+use crate::program::card::{is_on_card, on_card};
 use crate::program::pipeline::lock;
 use crate::settings::Endpoint;
 
@@ -35,6 +37,9 @@ impl Ingest {
     pub(super) fn build_session(self: &Arc<Self>, peer: &Endpoint) -> Result<gst::Pipeline> {
         let pipeline = gst::Pipeline::with_name("ingest");
         self.clock.attach(&pipeline);
+        if let Some(card) = &self.feed.card {
+            card.attach(&pipeline);
+        }
         let source = gst::ElementFactory::make("srtsrc")
             .name(SRT_SOURCE)
             .property("uri", &peer.uri)
@@ -267,24 +272,33 @@ impl Ingest {
                  ! {parser} ! capsfilter name=coded"
             ),
         )?;
-        // GPU decoders negotiate system memory through the raw caps below.
+        // What needs converting does so in main memory. GPU decoders deliver there through the
+        // raw caps below, unless the canvas is on the card.
+        let upload = if is_on_card(&canvas) {
+            "! cudaupload ! video/x-raw(memory:CUDAMemory)"
+        } else {
+            ""
+        };
         let branch = gst::parse::bin_from_description(
             &format!(
                 "{deinterlace} videoconvert name=convert ! videoscale \
-                 ! capsfilter name=canvas ! videobalance name=range \
+                 ! capsfilter name=canvas ! videobalance name=range {upload} \
                  ! appsink name=out sync=false async=false"
             ),
             true,
         )?;
-        decode_when_known(&coded, &branch, decoders)?;
+        let direct = Direct {
+            canvas: canvas.clone(),
+            receiver: self.receive_video(&branch)?,
+        };
+        decode_when_known(&coded, &branch, decoders, direct)?;
         let canvas = gst::Caps::builder("video/x-raw")
             .field("format", raster.get::<&str>("format")?)
             .field("width", raster.get::<i32>("width")?)
             .field("height", raster.get::<i32>("height")?)
             .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
             .build();
-        normalize_color(&branch, canvas)?;
-        self.receive_video(&branch)
+        normalize_color(&branch, canvas)
     }
 
     fn attach_audio(
@@ -341,12 +355,19 @@ fn pick_decoder(decoders: &[&str], coded: &gst::CapsRef) -> Option<gst::ElementF
         .find(|factory| factory.can_sink_any_caps(coded))
 }
 
+/// Where pictures go that need no conversion.
+struct Direct {
+    canvas: gst::Caps,
+    receiver: Arc<PictureReceiver>,
+}
+
 /// Links `coded` to `decoded` through a decoder once the parser reports stream caps,
 /// because supported chroma subsampling and bit depth vary by decoder.
 fn decode_when_known(
     coded: &gst::Bin,
     decoded: &gst::Bin,
     decoders: &'static [&'static str],
+    direct: Direct,
 ) -> Result<()> {
     let ghost = coded.static_pad("src").context("parsed video pad")?;
     coded.remove_pad(&ghost)?;
@@ -365,7 +386,7 @@ fn decode_when_known(
         let (Some(coded), Some(decoded)) = (coded.upgrade(), decoded.upgrade()) else {
             return gst::PadProbeReturn::Ok;
         };
-        if let Err(err) = plug_decoder(&coded, output, &decoded, decoders, &caps) {
+        if let Err(err) = plug_decoder(&coded, output, &decoded, decoders, &caps, &direct) {
             gst::element_error!(coded, gst::StreamError::Decode, ["decode {caps}: {err:#}"]);
         }
         gst::PadProbeReturn::Remove
@@ -379,28 +400,45 @@ fn plug_decoder(
     decoded: &gst::Bin,
     decoders: &[&str],
     caps: &gst::CapsRef,
+    direct: &Direct,
 ) -> Result<()> {
-    let decoder = pick_decoder(decoders, caps)
-        .with_context(|| format!("none of {decoders:?} takes this stream"))?
-        .create()
-        .build()?;
-    coded.add(&decoder)?;
+    let factory = pick_decoder(decoders, caps)
+        .with_context(|| format!("none of {decoders:?} takes this stream"))?;
+    let decoder = factory.create().build()?;
+    let mut added = vec![decoder.clone()];
+    if is_on_card(&direct.canvas) && factory.can_src_any_caps(&on_card(&any_picture())) {
+        // For the pictures that need converting after all.
+        added.push(gst::ElementFactory::make("cudadownload").build()?);
+    }
+    coded.add_many(&added)?;
     let result = (|| -> Result<()> {
-        decoder.link(decoded)?;
+        if added.len() > 1 {
+            bypass_conversion(&decoder, &direct.canvas, direct.receiver.clone())?;
+        }
+        gst::Element::link_many(&added)?;
+        added[added.len() - 1].link(decoded)?;
         output.link(&decoder.static_pad("sink").context("decoder sink pad")?)?;
-        decoder.sync_state_with_parent()?;
+        for element in added.iter().rev() {
+            element.sync_state_with_parent()?;
+        }
         Ok(())
     })();
     if result.is_err() {
-        coded.remove(&decoder)?;
+        coded.remove_many(&added)?;
         // Pad probes run on streaming threads, where synchronous state teardown can deadlock.
-        decoder.call_async(|element| {
-            if element.set_state(gst::State::Null).is_err() {
-                gst::warning!(gst::CAT_DEFAULT, "Decoder cleanup failed");
-            }
-        });
+        for element in &added {
+            element.call_async(|element| {
+                if element.set_state(gst::State::Null).is_err() {
+                    gst::warning!(gst::CAT_DEFAULT, "Decoder cleanup failed");
+                }
+            });
+        }
     }
     result
+}
+
+fn any_picture() -> gst::Caps {
+    gst::Caps::new_empty_simple("video/x-raw")
 }
 
 fn link_branch(pipeline: &gst::Pipeline, pad: &gst::Pad, description: &str) -> Result<gst::Bin> {

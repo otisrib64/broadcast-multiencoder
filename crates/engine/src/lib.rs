@@ -19,6 +19,7 @@ mod input {
 mod program {
     pub(crate) mod absent_tracks;
     pub(crate) mod av_sync;
+    pub(crate) mod card;
     pub(crate) mod clock;
     pub(crate) mod contingency;
     pub(crate) mod encoder;
