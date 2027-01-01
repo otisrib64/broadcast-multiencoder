@@ -30,12 +30,11 @@ receptor atrasado e 0 em 24 com 60 ms de rede.
 
 ## Testes
 - Rust: 216 passaram, 0 falharam, 4 ignorados. Python: 201. fmt e clippy limpos.
-- Ponta a ponta, antes da correção: 38 de 42 cenários. As 4 reprovações também ocorrem no motor original ou vêm desta máquina.
+- Ponta a ponta, repetido com a correção: 38 de 42 cenários. As 4 reprovações também ocorrem no motor original ou vêm desta máquina.
 - Isolamento e som no ar repetidos depois da correção: passaram.
 Precisa de `GST_PLUGIN_PATH` com o `flvmux`, que falta no GStreamer local; dá para extrair da imagem 0.3.1.
 
 ## O que falta
-- [ ] Rodar os cenários de ponta a ponta de novo, com a correção.
 - [ ] RTMP com servidores reais (YouTube, Twitch).
 - [ ] Teste longo, 8 programas juntos, AV1 e receptores reais.
 - [ ] Menor: `shared_audio.rs` pode segurar uma faixa por cerca de 1 s se o encoder antigo perder justo a última unidade antes da troca (só lido).
