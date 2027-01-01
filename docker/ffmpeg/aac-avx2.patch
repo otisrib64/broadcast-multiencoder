@@ -1,0 +1,1261 @@
+diff --git a/libavcodec/aacenc.c b/libavcodec/aacenc.c
+index b8df8dc..8938ac5 100644
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -31,6 +31,7 @@
+ #include <float.h>
+ 
+ #include "libavutil/channel_layout.h"
++#include "libavutil/cpu.h"
+ #include "libavutil/libm.h"
+ #include "libavutil/float_dsp.h"
+ #include "libavutil/mem.h"
+@@ -1264,6 +1265,12 @@ static av_cold int aac_encode_init(AVCodecContext *avctx)
+ 
+     /* Coder limitations */
+     s->coder = &ff_aac_coders[s->options.coder];
++#if ARCH_X86_64 && HAVE_INTRINSICS_SSE2
++    if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {
++        ff_aac_coders_init_avx2();
++        s->coder = &ff_aac_coders_avx2[s->options.coder];
++    }
++#endif
+ 
+     /* M/S introduces horrible artifacts with multichannel files, this is temporary */
+     if (s->channels > 3)
+diff --git a/libavcodec/aacenc.h b/libavcodec/aacenc.h
+index 51a216e..1acbc09 100644
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -155,6 +155,8 @@ typedef struct AACCoefficientsEncoder {
+ } AACCoefficientsEncoder;
+ 
+ extern const AACCoefficientsEncoder ff_aac_coders[];
++extern const AACCoefficientsEncoder ff_aac_coders_avx2[];
++void ff_aac_coders_init_avx2(void);
+ 
+ typedef struct AACQuantizeBandCostCacheEntry {
+     float rd;
+@@ -165,6 +167,19 @@ typedef struct AACQuantizeBandCostCacheEntry {
+     uint16_t generation;
+ } AACQuantizeBandCostCacheEntry;
+ 
++/** Results of the two-loop search for the channel at hand. An entry of another generation is void. */
++typedef struct AACTwoLoopDist {
++    uint32_t generation;
++    float dist;
++} AACTwoLoopDist;
++
++typedef struct AACTwoLoopCache {
++    uint32_t generation;
++    uint32_t bits[128][256];        ///< per band and scalefactor, below the generation
++    AACTwoLoopDist dist[128][256];
++    AACTwoLoopDist zero_dist[128];
++} AACTwoLoopCache;
++
+ typedef struct AACPCEInfo {
+     AVChannelLayout layout;
+     int num_ele[4];                              ///< front, side, back, lfe
+@@ -215,6 +230,8 @@ typedef struct AACEncContext {
+     uint16_t quantize_band_cost_cache_generation;
+     AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
+ 
++    AACTwoLoopCache twoloop_cache;               ///< only used with AVX2
++
+     AACEncDSPContext aacdsp;
+ 
+     struct {
+diff --git a/libavcodec/x86/Makefile b/libavcodec/x86/Makefile
+index ebf4584..1840695 100644
+--- a/libavcodec/x86/Makefile
++++ b/libavcodec/x86/Makefile
+@@ -39,7 +39,7 @@ OBJS-$(CONFIG_XMM_CLOBBER_TEST)        += x86/w64xmmtest.o
+ # decoders/encoders
+ OBJS-$(CONFIG_AAC_DECODER)             += x86/aacpsdsp_init.o          \
+                                           x86/sbrdsp_init.o
+-OBJS-$(CONFIG_AAC_ENCODER)             += x86/aacencdsp_init.o
++OBJS-$(CONFIG_AAC_ENCODER)             += x86/aacencdsp_init.o x86/aaccoder_avx2.o
+ OBJS-$(CONFIG_ADPCM_G722_DECODER)      += x86/g722dsp_init.o
+ OBJS-$(CONFIG_ADPCM_G722_ENCODER)      += x86/g722dsp_init.o
+ OBJS-$(CONFIG_ALAC_DECODER)            += x86/alacdsp_init.o
+diff --git a/libavcodec/x86/aaccoder_avx2.c b/libavcodec/x86/aaccoder_avx2.c
+new file mode 100644
+index 0000000..5c68a1d
+--- /dev/null
++++ b/libavcodec/x86/aaccoder_avx2.c
+@@ -0,0 +1,57 @@
++/*
++ * AAC encoder: the coders of aaccoder.c for CPUs with AVX2
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * The same source again, with other kernels below it and the same output to the last bit.
++ */
++
++#pragma GCC target("avx2")
++
++#include "libavutil/libm.h"
++#include "aacenc_avx2.h"
++
++#define AACENC_AVX2 1
++#define ff_aac_coders                     ff_aac_coders_avx2
++#define ff_aac_search_for_is              ff_aac_search_for_is_avx2
++#define ff_quantize_and_encode_band_cost  ff_quantize_and_encode_band_cost_avx2
++
++#include "libavcodec/aacenc_quantization.h"
++
++static av_always_inline float quantize_band_cost_avx2(const float *in, const float *scaled, int size,
++                                                      int scale_idx, int cb, float lambda,
++                                                      int *bits, float *energy)
++{
++    return band_cost(in, scaled, size, scale_idx, cb, lambda, bits, energy);
++}
++#define quantize_band_cost(s, in, scaled, size, scale_idx, cb, lambda, uplim, bits, energy) \
++    quantize_band_cost_avx2(in, scaled, size, scale_idx, cb, lambda, bits, energy)
++#define quantize_band_cost_bits(s, in, scaled, size, scale_idx, cb, lambda, uplim, bits, energy) \
++    band_bits(in, scaled, size, scale_idx, cb)
++
++#include "aaccoder_twoloop_avx2.h"
++#include "libavcodec/aaccoder.c"
++#include "libavcodec/aacenc_is.c"
++
++av_cold void ff_aac_coders_init_avx2(void)
++{
++    static AVOnce once = AV_ONCE_INIT;
++    ff_thread_once(&once, quant_tables_init);
++}
+diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
+new file mode 100644
+index 0000000..4fef55d
+--- /dev/null
++++ b/libavcodec/x86/aaccoder_twoloop_avx2.h
+@@ -0,0 +1,790 @@
++/*
++ * AAC encoder: two-loop quantizer search for CPUs with AVX2
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * The search of aaccoder_twoloop.h, step by step the same, with the same result to the last bit.
++ *
++ * The C code works out bits, distortion and energy of every band in every pass. Here a pass only
++ * counts bits. The distortion is worked out once the pass has settled, and the energy only where
++ * the search really looks at it.
++ */
++
++#ifndef AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H
++#define AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H
++#define AVCODEC_AACCODER_TWOLOOP_H // takes the place of that file
++
++#include <float.h>
++#include "libavutil/mathematics.h"
++#include "libavcodec/mathops.h"
++#include "libavcodec/avcodec.h"
++#include "libavcodec/put_bits.h"
++
++/** Frequency in Hz for lower limit of noise substitution **/
++#define NOISE_LOW_LIMIT 4000
++
++#define sclip(x) av_clip(x,60,218)
++
++/* Reflects the cost to change codebooks */
++static inline int ff_pns_bits(SingleChannelElement *sce, int w, int g)
++{
++    return (!g || !sce->zeroes[w*16+g-1] || !sce->can_pns[w*16+g-1]) ? 9 : 5;
++}
++
++/** What the search has worked out so far about the bands of one channel. */
++typedef struct TwoLoop {
++    AACTwoLoopCache *cache;
++    const float *coeffs, *scaled, *maxvals;
++    const uint8_t *group_len, *swb_sizes;
++    const uint16_t *swb_offset;
++    uint32_t generation;
++    int num_windows, num_swb;
++    int16_t dist_sf[128];   ///< scalefactor of the latest count of a band, -1 if there was none
++    int16_t energy_sf[128]; ///< scalefactor and codebook that the energy of a band belongs to
++    uint8_t energy_cb[128];
++} TwoLoop;
++
++static void twoloop_init(TwoLoop *tl, AACEncContext *s, SingleChannelElement *sce, const float *maxvals)
++{
++    AACTwoLoopCache *c = &s->twoloop_cache;
++    if (++c->generation == 1u << 16) {
++        memset(c, 0, sizeof(*c));
++        c->generation = 1;
++    }
++    tl->cache       = c;
++    tl->generation  = c->generation << 16;
++    tl->coeffs      = sce->coeffs;
++    tl->scaled      = s->scoefs;
++    tl->maxvals     = maxvals;
++    tl->group_len   = sce->ics.group_len;
++    tl->swb_sizes   = sce->ics.swb_sizes;
++    tl->swb_offset  = sce->ics.swb_offset;
++    tl->num_windows = sce->ics.num_windows;
++    tl->num_swb     = sce->ics.num_swb;
++    memset(tl->dist_sf,   -1, sizeof(tl->dist_sf));
++    memset(tl->energy_sf, -1, sizeof(tl->energy_sf));
++}
++
++/** First coefficient of a band. Long blocks have one window with up to 51 bands, short ones 8 with up to 15. */
++static av_always_inline int band_start(const TwoLoop *tl, int band, int *len, int *size)
++{
++    const int is_short = tl->num_windows == 8;
++    const int w = is_short ? band >> 4 : 0, g = is_short ? band & 15 : band;
++    *len  = tl->group_len[w];
++    *size = tl->swb_sizes[g];
++    return w * 128 + tl->swb_offset[g];
++}
++
++static av_noinline int new_bits(const TwoLoop *tl, int band, int sf)
++{
++    const int cb = find_min_book(tl->maxvals[band], sf);
++    int bits = 0;
++
++    if (cb) {
++        int len, size, start = band_start(tl, band, &len, &size);
++        for (; len--; start += 128)
++            bits += band_bits(tl->coeffs + start, tl->scaled + start, size, sf, cb);
++    }
++    tl->cache->bits[band][sf] = tl->generation | bits;
++    return bits;
++}
++
++static av_noinline float new_dist(const TwoLoop *tl, int band, int sf, int cb)
++{
++    int len, size, start = band_start(tl, band, &len, &size);
++    int bits = 0;
++    float dist = 0.0f;
++
++    for (; len--; start += 128) {
++        int b;
++        dist += band_cost(tl->coeffs + start, tl->scaled + start, size, sf, cb, 1.0f, &b, NULL);
++        bits += b;
++    }
++    return dist - bits;
++}
++
++/** Distortion of a band, over all the windows of its group. */
++static av_always_inline float group_dist(const TwoLoop *tl, int band, int sf, int cb)
++{
++    AACTwoLoopDist *d;
++
++    if (!cb) // nothing is left of the band, whatever the scalefactor
++        d = &tl->cache->zero_dist[band];
++    else if (cb == find_min_book(tl->maxvals[band], sf))
++        d = &tl->cache->dist[band][sf];
++    else
++        return new_dist(tl, band, sf, cb);
++    if (d->generation != tl->generation) {
++        d->dist       = new_dist(tl, band, sf, cb);
++        d->generation = tl->generation;
++    }
++    return d->dist;
++}
++
++/** Energy that is left of a band after the quantization that its distortion belongs to. */
++static av_noinline float group_energy(const TwoLoop *tl, int band)
++{
++    const int sf = tl->energy_sf[band], cb = tl->energy_cb[band];
++    int len, size, start = band_start(tl, band, &len, &size);
++    float energy = 0.0f;
++
++    if (sf < 0)
++        return 0.0f;
++    for (; len--; start += 128)
++        energy += band_qenergy(tl->coeffs + start, tl->scaled + start, size, sf, cb);
++    return energy;
++}
++
++/** Bits that the channel takes with the present scalefactors. */
++static int count_bits(TwoLoop *tl, SingleChannelElement *sce)
++{
++    int prev = -1, tbits = 0;
++
++    for (int w = 0; w < tl->num_windows; w += tl->group_len[w]) {
++        for (int band = w*16; band < w*16 + tl->num_swb; band++) {
++            const int sf = sce->sf_idx[band];
++            uint32_t entry;
++            if (sce->zeroes[band] || sf >= 218) {
++                if (sce->can_pns[band]) {
++                    /** PNS isn't free */
++                    tbits += ff_pns_bits(sce, w, band - w*16);
++                }
++                continue;
++            }
++            entry  = tl->cache->bits[band][sf];
++            tbits += (entry & 0xffff0000) == tl->generation ? entry & 0xffff : new_bits(tl, band, sf);
++            if (prev != -1)
++                tbits += ff_aac_scalefactor_bits[av_clip(sf - prev + SCALE_DIFF_ZERO, 0, 2*SCALE_MAX_DIFF)];
++            tl->dist_sf[band] = prev = sf;
++        }
++    }
++    return tbits;
++}
++
++/** Distortion of every band that was counted since the last time. */
++static void update_dists(TwoLoop *tl, const SingleChannelElement *sce, float *dists)
++{
++    for (int w = 0; w < tl->num_windows; w += tl->group_len[w]) {
++        for (int band = w*16; band < w*16 + tl->num_swb; band++) {
++            const int sf = tl->dist_sf[band];
++            if (sf < 0)
++                continue;
++            tl->dist_sf[band]   = -1;
++            tl->energy_sf[band] = sf;
++            tl->energy_cb[band] = find_min_book(tl->maxvals[band], sf);
++            dists[band] = group_dist(tl, band, sf, tl->energy_cb[band]);
++        }
++    }
++}
++
++/** Fewer bits: one step up for every scalefactor, below its limit. */
++static int raise_scalers(int *sf_idx, const int *maxsf, int step, int is_unlimited)
++{
++    const __m256i top = _mm256_set1_epi32(SCALE_MAX_POS - SCALE_DIV_512);
++    const __m256i any = _mm256_set1_epi32(is_unlimited ? SCALE_MAX_POS : 0);
++    const __m256i add = _mm256_set1_epi32(step);
++    __m256i changed = _mm256_setzero_si256();
++
++    for (int i = 0; i < 128; i += 8) {
++        __m256i sf    = _mm256_loadu_si256((const __m256i *)(sf_idx + i));
++        __m256i limit = _mm256_max_epi32(_mm256_loadu_si256((const __m256i *)(maxsf + i)), any);
++        __m256i next  = _mm256_min_epi32(limit, _mm256_add_epi32(sf, add));
++        next    = _mm256_blendv_epi8(sf, next, _mm256_cmpgt_epi32(top, sf));
++        changed = _mm256_or_si256(changed, _mm256_xor_si256(sf, next));
++        _mm256_storeu_si256((__m256i *)(sf_idx + i), next);
++    }
++    return !_mm256_testz_si256(changed, changed);
++}
++
++/** More bits: one step down for every scalefactor, above its limit. */
++static int lower_scalers(int *sf_idx, const int *minsf, int step)
++{
++    const __m256i one = _mm256_set1_epi32(SCALE_ONE_POS);
++    const __m256i sub = _mm256_set1_epi32(step);
++    __m256i changed = _mm256_setzero_si256();
++
++    for (int i = 0; i < 128; i += 8) {
++        __m256i sf    = _mm256_loadu_si256((const __m256i *)(sf_idx + i));
++        __m256i limit = _mm256_max_epi32(_mm256_loadu_si256((const __m256i *)(minsf + i)), one);
++        __m256i next  = _mm256_max_epi32(limit, _mm256_sub_epi32(sf, sub));
++        next    = _mm256_blendv_epi8(sf, next, _mm256_cmpgt_epi32(sf, one));
++        changed = _mm256_or_si256(changed, _mm256_xor_si256(sf, next));
++        _mm256_storeu_si256((__m256i *)(sf_idx + i), next);
++    }
++    return !_mm256_testz_si256(changed, changed);
++}
++
++/**
++ * two-loop quantizers search taken from ISO 13818-7 Appendix C
++ */
++static void search_for_quantizers_twoloop(AVCodecContext *avctx,
++                                          AACEncContext *s,
++                                          SingleChannelElement *sce,
++                                          const float lambda)
++{
++    int start = 0, i, w, w2, g, recomprd;
++    int destbits = avctx->bit_rate * 1024.0 / avctx->sample_rate
++        / ((avctx->flags & AV_CODEC_FLAG_QSCALE) ? 2.0f : avctx->ch_layout.nb_channels)
++        * (lambda / 120.f);
++    int refbits = destbits;
++    int toomanybits, toofewbits;
++    char nzs[128];
++    uint8_t nextband[128];
++    int maxsf[128], minsf[128];
++    float dists[128] = { 0 }, uplims[128], euplims[128], energies[128];
++    float maxvals[128], spread_thr_r[128];
++    float min_spread_thr_r, max_spread_thr_r;
++    TwoLoop tl;
++
++    /**
++     * rdlambda controls the maximum tolerated distortion. Twoloop
++     * will keep iterating until it fails to lower it or it reaches
++     * ulimit * rdlambda. Keeping it low increases quality on difficult
++     * signals, but lower it too much, and bits will be taken from weak
++     * signals, creating "holes". A balance is necessary.
++     * rdmax and rdmin specify the relative deviation from rdlambda
++     * allowed for tonality compensation
++     */
++    float rdlambda = av_clipf(2.0f * 120.f / lambda, 0.0625f, 16.0f);
++    const float nzslope = 1.5f;
++    float rdmin = 0.03125f;
++    float rdmax = 1.0f;
++
++    /**
++     * sfoffs controls an offset of optmium allocation that will be
++     * applied based on lambda. Keep it real and modest, the loop
++     * will take care of the rest, this just accelerates convergence
++     */
++    float sfoffs = av_clipf(log2f(120.0f / lambda) * 4.0f, -5, 10);
++
++    int fflag, minscaler, nminscaler;
++    int its  = 0;
++    int maxits = 30;
++    int allz = 0;
++    int tbits;
++    int cutoff = 1024;
++    int pns_start_pos;
++    int prev;
++
++    /**
++     * zeroscale controls a multiplier of the threshold, if band energy
++     * is below this, a zero is forced. Keep it lower than 1, unless
++     * low lambda is used, because energy < threshold doesn't mean there's
++     * no audible signal outright, it's just energy. Also make it rise
++     * slower than rdlambda, as rdscale has due compensation with
++     * noisy band depriorization below, whereas zeroing logic is rather dumb
++     */
++    float zeroscale;
++    if (lambda > 120.f) {
++        zeroscale = av_clipf(powf(120.f / lambda, 0.25f), 0.0625f, 1.0f);
++    } else {
++        zeroscale = 1.f;
++    }
++
++    if (s->psy.bitres.alloc >= 0) {
++        /**
++         * Psy granted us extra bits to use, from the reservoire
++         * adjust for lambda except what psy already did
++         */
++        destbits = s->psy.bitres.alloc
++            * (lambda / (avctx->global_quality ? avctx->global_quality : 120));
++    }
++
++    if (avctx->flags & AV_CODEC_FLAG_QSCALE) {
++        /**
++         * Constant Q-scale doesn't compensate MS coding on its own
++         * No need to be overly precise, this only controls RD
++         * adjustment CB limits when going overboard
++         */
++        if (s->options.mid_side && s->cur_type == TYPE_CPE)
++            destbits *= 2;
++
++        /**
++         * When using a constant Q-scale, don't adjust bits, just use RD
++         * Don't let it go overboard, though... 8x psy target is enough
++         */
++        toomanybits = 5800;
++        toofewbits = destbits / 16;
++
++        /** Don't offset scalers, just RD */
++        sfoffs = sce->ics.num_windows - 1;
++        rdlambda = sqrtf(rdlambda);
++
++        /** search further */
++        maxits *= 2;
++    } else {
++        /* When using ABR, be strict, but a reasonable leeway is
++         * critical to allow RC to smoothly track desired bitrate
++         * without sudden quality drops that cause audible artifacts.
++         * Symmetry is also desirable, to avoid systematic bias.
++         */
++        toomanybits = destbits + destbits/8;
++        toofewbits = destbits - destbits/8;
++
++        sfoffs = 0;
++        rdlambda = sqrtf(rdlambda);
++    }
++
++    /** and zero out above cutoff frequency */
++    {
++        int wlen = 1024 / sce->ics.num_windows;
++        int bandwidth;
++
++        /**
++         * Scale, psy gives us constant quality, this LP only scales
++         * bitrate by lambda, so we save bits on subjectively unimportant HF
++         * rather than increase quantization noise. Adjust nominal bitrate
++         * to effective bitrate according to encoding parameters,
++         * AAC_CUTOFF_FROM_BITRATE is calibrated for effective bitrate.
++         */
++        float rate_bandwidth_multiplier = 1.5f;
++        int frame_bit_rate = (avctx->flags & AV_CODEC_FLAG_QSCALE)
++            ? (refbits * rate_bandwidth_multiplier * avctx->sample_rate / 1024)
++            : (avctx->bit_rate / avctx->ch_layout.nb_channels);
++
++        /** Compensate for extensions that increase efficiency */
++        if (s->options.pns || s->options.intensity_stereo)
++            frame_bit_rate *= 1.15f;
++
++        if (avctx->cutoff > 0) {
++            bandwidth = avctx->cutoff;
++        } else {
++            bandwidth = FFMAX(3000, AAC_CUTOFF_FROM_BITRATE(frame_bit_rate, 1, avctx->sample_rate));
++            s->psy.cutoff = bandwidth;
++        }
++
++        cutoff = bandwidth * 2 * wlen / avctx->sample_rate;
++        pns_start_pos = NOISE_LOW_LIMIT * 2 * wlen / avctx->sample_rate;
++    }
++
++    /**
++     * for values above this the decoder might end up in an endless loop
++     * due to always having more bits than what can be encoded.
++     */
++    destbits = FFMIN(destbits, 5800);
++    toomanybits = FFMIN(toomanybits, 5800);
++    toofewbits = FFMIN(toofewbits, 5800);
++    /**
++     * XXX: some heuristic to determine initial quantizers will reduce search time
++     * determine zero bands and upper distortion limits
++     */
++    min_spread_thr_r = -1;
++    max_spread_thr_r = -1;
++    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++        for (g = start = 0;  g < sce->ics.num_swb; start += sce->ics.swb_sizes[g++]) {
++            int nz = 0;
++            float uplim = 0.0f, energy = 0.0f, spread = 0.0f;
++            for (w2 = 0; w2 < sce->ics.group_len[w]; w2++) {
++                FFPsyBand *band = &s->psy.ch[s->cur_channel].psy_bands[(w+w2)*16+g];
++                if (start >= cutoff || band->energy <= (band->threshold * zeroscale) || band->threshold == 0.0f) {
++                    sce->zeroes[(w+w2)*16+g] = 1;
++                    continue;
++                }
++                nz = 1;
++            }
++            if (!nz) {
++                uplim = 0.0f;
++            } else {
++                nz = 0;
++                for (w2 = 0; w2 < sce->ics.group_len[w]; w2++) {
++                    FFPsyBand *band = &s->psy.ch[s->cur_channel].psy_bands[(w+w2)*16+g];
++                    if (band->energy <= (band->threshold * zeroscale) || band->threshold == 0.0f)
++                        continue;
++                    uplim += band->threshold;
++                    energy += band->energy;
++                    spread += band->spread;
++                    nz++;
++                }
++            }
++            uplims[w*16+g] = uplim;
++            energies[w*16+g] = energy;
++            nzs[w*16+g] = nz;
++            sce->zeroes[w*16+g] = !nz;
++            allz |= nz;
++            if (nz && sce->can_pns[w*16+g]) {
++                spread_thr_r[w*16+g] = energy * nz / (uplim * spread);
++                if (min_spread_thr_r < 0) {
++                    min_spread_thr_r = max_spread_thr_r = spread_thr_r[w*16+g];
++                } else {
++                    min_spread_thr_r = FFMIN(min_spread_thr_r, spread_thr_r[w*16+g]);
++                    max_spread_thr_r = FFMAX(max_spread_thr_r, spread_thr_r[w*16+g]);
++                }
++            }
++        }
++    }
++
++    /** Compute initial scalers */
++    minscaler = 65535;
++    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++        for (g = 0;  g < sce->ics.num_swb; g++) {
++            if (sce->zeroes[w*16+g]) {
++                sce->sf_idx[w*16+g] = SCALE_ONE_POS;
++                continue;
++            }
++            /**
++             * log2f-to-distortion ratio is, technically, 2 (1.5db = 4, but it's power vs level so it's 2).
++             * But, as offsets are applied, low-frequency signals are too sensitive to the induced distortion,
++             * so we make scaling more conservative by choosing a lower log2f-to-distortion ratio, and thus
++             * more robust.
++             */
++            sce->sf_idx[w*16+g] = av_clip(
++                SCALE_ONE_POS
++                    + 1.75*log2f(FFMAX(0.00125f,uplims[w*16+g]) / sce->ics.swb_sizes[g])
++                    + sfoffs,
++                60, SCALE_MAX_POS);
++            minscaler = FFMIN(minscaler, sce->sf_idx[w*16+g]);
++        }
++    }
++
++    /** Clip */
++    minscaler = av_clip(minscaler, SCALE_ONE_POS - SCALE_DIV_512, SCALE_MAX_POS - SCALE_DIV_512);
++    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w])
++        for (g = 0;  g < sce->ics.num_swb; g++)
++            if (!sce->zeroes[w*16+g])
++                sce->sf_idx[w*16+g] = av_clip(sce->sf_idx[w*16+g], minscaler, minscaler + SCALE_MAX_DIFF - 1);
++
++    if (!allz)
++        return;
++    s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
++    twoloop_init(&tl, s, sce, maxvals);
++
++    for (i = 0; i < sizeof(minsf) / sizeof(minsf[0]); ++i)
++        minsf[i] = 0;
++    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++        start = w*128;
++        for (g = 0;  g < sce->ics.num_swb; g++) {
++            const float *scaled = s->scoefs + start;
++            int minsfidx;
++            maxvals[w*16+g] = find_max_val(sce->ics.group_len[w], sce->ics.swb_sizes[g], scaled);
++            if (maxvals[w*16+g] > 0) {
++                minsfidx = coef2minsf(maxvals[w*16+g]);
++                for (w2 = 0; w2 < sce->ics.group_len[w]; w2++)
++                    minsf[(w+w2)*16+g] = minsfidx;
++            }
++            start += sce->ics.swb_sizes[g];
++        }
++    }
++
++    /**
++     * Scale uplims to match rate distortion to quality
++     * bu applying noisy band depriorization and tonal band prioritization.
++     * Maxval-energy ratio gives us an idea of how noisy/tonal the band is.
++     * If maxval^2 ~ energy, then that band is mostly noise, and we can relax
++     * rate distortion requirements.
++     */
++    memcpy(euplims, uplims, sizeof(euplims));
++    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++        /** psy already prioritizes transients to some extent */
++        float de_psy_factor = (sce->ics.num_windows > 1) ? 8.0f / sce->ics.group_len[w] : 1.0f;
++        start = w*128;
++        for (g = 0;  g < sce->ics.num_swb; g++) {
++            if (nzs[g] > 0) {
++                float cleanup_factor = ff_sqrf(av_clipf(start / (cutoff * 0.75f), 1.0f, 2.0f));
++                float energy2uplim = find_form_factor(
++                    sce->ics.group_len[w], sce->ics.swb_sizes[g],
++                    uplims[w*16+g] / (nzs[g] * sce->ics.swb_sizes[w]),
++                    sce->coeffs + start,
++                    nzslope * cleanup_factor);
++                energy2uplim *= de_psy_factor;
++                if (!(avctx->flags & AV_CODEC_FLAG_QSCALE)) {
++                    /** In ABR, we need to prioritize less and let rate control do its thing */
++                    energy2uplim = sqrtf(energy2uplim);
++                }
++                energy2uplim = FFMAX(0.015625f, FFMIN(1.0f, energy2uplim));
++                uplims[w*16+g] *= av_clipf(rdlambda * energy2uplim, rdmin, rdmax)
++                                  * sce->ics.group_len[w];
++
++                energy2uplim = find_form_factor(
++                    sce->ics.group_len[w], sce->ics.swb_sizes[g],
++                    uplims[w*16+g] / (nzs[g] * sce->ics.swb_sizes[w]),
++                    sce->coeffs + start,
++                    2.0f);
++                energy2uplim *= de_psy_factor;
++                if (!(avctx->flags & AV_CODEC_FLAG_QSCALE)) {
++                    /** In ABR, we need to prioritize less and let rate control do its thing */
++                    energy2uplim = sqrtf(energy2uplim);
++                }
++                energy2uplim = FFMAX(0.015625f, FFMIN(1.0f, energy2uplim));
++                euplims[w*16+g] *= av_clipf(rdlambda * energy2uplim * sce->ics.group_len[w],
++                    0.5f, 1.0f);
++            }
++            start += sce->ics.swb_sizes[g];
++        }
++    }
++
++    for (i = 0; i < sizeof(maxsf) / sizeof(maxsf[0]); ++i)
++        maxsf[i] = SCALE_MAX_POS;
++
++    //perform two-loop search
++    //outer loop - improve quality
++    do {
++        //inner loop - quantize spectrum to fit into given number of bits
++        int overdist;
++        int qstep = its ? 1 : 32;
++        do {
++            int changed = 0;
++            recomprd = 0;
++            tbits = count_bits(&tl, sce);
++            if (tbits > toomanybits) {
++                recomprd = 1;
++                changed = raise_scalers(sce->sf_idx, maxsf, qstep, tbits > 5800);
++            } else if (tbits < toofewbits) {
++                recomprd = 1;
++                changed = lower_scalers(sce->sf_idx, minsf, qstep);
++            }
++            qstep >>= 1;
++            if (!qstep && tbits > toomanybits && sce->sf_idx[0] < 217 && changed)
++                qstep = 1;
++        } while (qstep);
++
++        overdist = 1;
++        fflag = tbits < toofewbits;
++        for (i = 0; i < 2 && (overdist || recomprd); ++i) {
++            if (recomprd) {
++                /** Must recompute distortion */
++                tbits = count_bits(&tl, sce);
++            }
++            /** Only now it is clear which distortions matter */
++            update_dists(&tl, sce, dists);
++            if (!i && s->options.pns && its > maxits/2 && tbits > toofewbits) {
++                float maxoverdist = 0.0f;
++                float ovrfactor = 1.f+(maxits-its)*16.f/maxits;
++                overdist = recomprd = 0;
++                for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++                    for (g = start = 0;  g < sce->ics.num_swb; start += sce->ics.swb_sizes[g++]) {
++                        if (!sce->zeroes[w*16+g] && sce->sf_idx[w*16+g] > SCALE_ONE_POS && dists[w*16+g] > uplims[w*16+g]*ovrfactor) {
++                            float ovrdist = dists[w*16+g] / FFMAX(uplims[w*16+g],euplims[w*16+g]);
++                            maxoverdist = FFMAX(maxoverdist, ovrdist);
++                            overdist++;
++                        }
++                    }
++                }
++                if (overdist) {
++                    /* We have overdistorted bands, trade for zeroes (that can be noise)
++                     * Zero the bands in the lowest 1.25% spread-energy-threshold ranking
++                     */
++                    float minspread = max_spread_thr_r;
++                    float maxspread = min_spread_thr_r;
++                    float zspread;
++                    int zeroable = 0;
++                    int zeroed = 0;
++                    int maxzeroed, zloop;
++                    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++                        for (g = start = 0;  g < sce->ics.num_swb; start += sce->ics.swb_sizes[g++]) {
++                            if (start >= pns_start_pos && !sce->zeroes[w*16+g] && sce->can_pns[w*16+g]) {
++                                minspread = FFMIN(minspread, spread_thr_r[w*16+g]);
++                                maxspread = FFMAX(maxspread, spread_thr_r[w*16+g]);
++                                zeroable++;
++                            }
++                        }
++                    }
++                    zspread = (maxspread-minspread) * 0.0125f + minspread;
++                    /* Don't PNS everything even if allowed. It suppresses bit starvation signals from RC,
++                     * and forced the hand of the later search_for_pns step.
++                     * Instead, PNS a fraction of the spread_thr_r range depending on how starved for bits we are,
++                     * and leave further PNSing to search_for_pns if worthwhile.
++                     */
++                    zspread = FFMIN3(min_spread_thr_r * 8.f, zspread,
++                        ((toomanybits - tbits) * min_spread_thr_r + (tbits - toofewbits) * max_spread_thr_r) / (toomanybits - toofewbits + 1));
++                    maxzeroed = FFMIN(zeroable, FFMAX(1, (zeroable * its + maxits - 1) / (2 * maxits)));
++                    for (zloop = 0; zloop < 2; zloop++) {
++                        /* Two passes: first distorted stuff - two birds in one shot and all that,
++                         * then anything viable. Viable means not zero, but either CB=zero-able
++                         * (too high SF), not SF <= 1 (that means we'd be operating at very high
++                         * quality, we don't want PNS when doing VHQ), PNS allowed, and within
++                         * the lowest ranking percentile.
++                         */
++                        float loopovrfactor = (zloop) ? 1.0f : ovrfactor;
++                        int loopminsf = (zloop) ? (SCALE_ONE_POS - SCALE_DIV_512) : SCALE_ONE_POS;
++                        int mcb;
++                        for (g = sce->ics.num_swb-1; g > 0 && zeroed < maxzeroed; g--) {
++                            if (sce->ics.swb_offset[g] < pns_start_pos)
++                                continue;
++                            for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++                                if (!sce->zeroes[w*16+g] && sce->can_pns[w*16+g] && spread_thr_r[w*16+g] <= zspread
++                                    && sce->sf_idx[w*16+g] > loopminsf
++                                    && (dists[w*16+g] > loopovrfactor*uplims[w*16+g] || !(mcb = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]))
++                                        || (mcb <= 1 && dists[w*16+g] > FFMIN(uplims[w*16+g], euplims[w*16+g]))) ) {
++                                    sce->zeroes[w*16+g] = 1;
++                                    sce->band_type[w*16+g] = 0;
++                                    zeroed++;
++                                }
++                            }
++                        }
++                    }
++                    if (zeroed)
++                        recomprd = fflag = 1;
++                } else {
++                    overdist = 0;
++                }
++            }
++        }
++
++        minscaler = SCALE_MAX_POS;
++        for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++            for (g = 0;  g < sce->ics.num_swb; g++) {
++                if (!sce->zeroes[w*16+g]) {
++                    minscaler = FFMIN(minscaler, sce->sf_idx[w*16+g]);
++                }
++            }
++        }
++
++        minscaler = nminscaler = av_clip(minscaler, SCALE_ONE_POS - SCALE_DIV_512, SCALE_MAX_POS - SCALE_DIV_512);
++        prev = -1;
++        for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++            /** Start with big steps, end up fine-tunning */
++            int depth = (its > maxits/2) ? ((its > maxits*2/3) ? 1 : 3) : 10;
++            int edepth = depth+2;
++            float uplmax = its / (maxits*0.25f) + 1.0f;
++            uplmax *= (tbits > destbits) ? FFMIN(2.0f, tbits / (float)FFMAX(1,destbits)) : 1.0f;
++            start = w * 128;
++            for (g = 0; g < sce->ics.num_swb; g++) {
++                int prevsc = sce->sf_idx[w*16+g];
++                if (prev < 0 && !sce->zeroes[w*16+g])
++                    prev = sce->sf_idx[0];
++                if (!sce->zeroes[w*16+g]) {
++                    int cmb = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]);
++                    int mindeltasf = FFMAX(0, prev - SCALE_MAX_DIFF);
++                    int maxdeltasf = FFMIN(SCALE_MAX_POS - SCALE_DIV_512, prev + SCALE_MAX_DIFF);
++                    if ((!cmb || dists[w*16+g] > uplims[w*16+g]) && sce->sf_idx[w*16+g] > FFMAX(mindeltasf, minsf[w*16+g])) {
++                        /* Try to make sure there is some energy in every nonzero band
++                         * NOTE: This algorithm must be forcibly imbalanced, pushing harder
++                         *  on holes or more distorted bands at first, otherwise there's
++                         *  no net gain (since the next iteration will offset all bands
++                         *  on the opposite direction to compensate for extra bits)
++                         */
++                        for (i = 0; i < edepth && sce->sf_idx[w*16+g] > mindeltasf; ++i) {
++                            int cb;
++                            int mb = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]-1);
++                            cb = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]);
++                            if (!cb) {
++                                maxsf[w*16+g] = FFMIN(sce->sf_idx[w*16+g]-1, maxsf[w*16+g]);
++                            } else if (i >= depth && dists[w*16+g] < euplims[w*16+g]) {
++                                break;
++                            }
++                            /* !g is the DC band, it's important, since quantization error here
++                             * applies to less than a cycle, it creates horrible intermodulation
++                             * distortion if it doesn't stick to what psy requests
++                             */
++                            if (!g && sce->ics.num_windows > 1 && dists[w*16+g] >= euplims[w*16+g])
++                                maxsf[w*16+g] = FFMIN(sce->sf_idx[w*16+g], maxsf[w*16+g]);
++                            sce->sf_idx[w*16+g]--;
++                            dists[w*16+g] = group_dist(&tl, w*16+g, sce->sf_idx[w*16+g], cb);
++                            tl.energy_sf[w*16+g] = sce->sf_idx[w*16+g];
++                            tl.energy_cb[w*16+g] = cb;
++                            if (mb && (sce->sf_idx[w*16+g] < mindeltasf || (
++                                    (dists[w*16+g] < FFMIN(uplmax*uplims[w*16+g], euplims[w*16+g]))
++                                    && (fabsf(group_energy(&tl, w*16+g)-energies[w*16+g]) < euplims[w*16+g])
++                                ) )) {
++                                break;
++                            }
++                        }
++                    } else if (tbits > toofewbits && sce->sf_idx[w*16+g] < FFMIN(maxdeltasf, maxsf[w*16+g])
++                            && (dists[w*16+g] < FFMIN(euplims[w*16+g], uplims[w*16+g]))
++                            && (fabsf(group_energy(&tl, w*16+g)-energies[w*16+g]) < euplims[w*16+g])
++                        ) {
++                        /** Um... over target. Save bits for more important stuff. */
++                        for (i = 0; i < depth && sce->sf_idx[w*16+g] < maxdeltasf; ++i) {
++                            int cb;
++                            float dist;
++                            cb = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]+1);
++                            if (cb > 0) {
++                                dist = group_dist(&tl, w*16+g, sce->sf_idx[w*16+g]+1, cb);
++                                if (dist < FFMIN(euplims[w*16+g], uplims[w*16+g])) {
++                                    sce->sf_idx[w*16+g]++;
++                                    dists[w*16+g] = dist;
++                                    tl.energy_sf[w*16+g] = sce->sf_idx[w*16+g];
++                                    tl.energy_cb[w*16+g] = cb;
++                                } else {
++                                    break;
++                                }
++                            } else {
++                                maxsf[w*16+g] = FFMIN(sce->sf_idx[w*16+g], maxsf[w*16+g]);
++                                break;
++                            }
++                        }
++                    }
++                    prev = sce->sf_idx[w*16+g] = av_clip(sce->sf_idx[w*16+g], mindeltasf, maxdeltasf);
++                    if (sce->sf_idx[w*16+g] != prevsc)
++                        fflag = 1;
++                    nminscaler = FFMIN(nminscaler, sce->sf_idx[w*16+g]);
++                    sce->band_type[w*16+g] = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]);
++                }
++                start += sce->ics.swb_sizes[g];
++            }
++        }
++
++        /** SF difference limit violation risk. Must re-clamp. */
++        prev = -1;
++        for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++            for (g = 0; g < sce->ics.num_swb; g++) {
++                if (!sce->zeroes[w*16+g]) {
++                    int prevsf = sce->sf_idx[w*16+g];
++                    if (prev < 0)
++                        prev = prevsf;
++                    sce->sf_idx[w*16+g] = av_clip(sce->sf_idx[w*16+g], prev - SCALE_MAX_DIFF, prev + SCALE_MAX_DIFF);
++                    sce->band_type[w*16+g] = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]);
++                    prev = sce->sf_idx[w*16+g];
++                    if (!fflag && prevsf != sce->sf_idx[w*16+g])
++                        fflag = 1;
++                }
++            }
++        }
++
++        its++;
++    } while (fflag && its < maxits);
++
++    /** Scout out next nonzero bands */
++    ff_init_nextband_map(sce, nextband);
++
++    prev = -1;
++    for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
++        /** Make sure proper codebooks are set */
++        for (g = 0; g < sce->ics.num_swb; g++) {
++            if (!sce->zeroes[w*16+g]) {
++                sce->band_type[w*16+g] = find_min_book(maxvals[w*16+g], sce->sf_idx[w*16+g]);
++                if (sce->band_type[w*16+g] <= 0) {
++                    if (!ff_sfdelta_can_remove_band(sce, nextband, prev, w*16+g)) {
++                        /** Cannot zero out, make sure it's not attempted */
++                        sce->band_type[w*16+g] = 1;
++                    } else {
++                        sce->zeroes[w*16+g] = 1;
++                        sce->band_type[w*16+g] = 0;
++                    }
++                }
++            } else {
++                sce->band_type[w*16+g] = 0;
++            }
++            /** Check that there's no SF delta range violations */
++            if (!sce->zeroes[w*16+g]) {
++                if (prev != -1) {
++                    av_unused int sfdiff = sce->sf_idx[w*16+g] - prev + SCALE_DIFF_ZERO;
++                    av_assert1(sfdiff >= 0 && sfdiff <= 2*SCALE_MAX_DIFF);
++                } else if (sce->zeroes[0]) {
++                    /** Set global gain to something useful */
++                    sce->sf_idx[0] = sce->sf_idx[w*16+g];
++                }
++                prev = sce->sf_idx[w*16+g];
++            }
++        }
++    }
++}
++
++#endif /* AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H */
+diff --git a/libavcodec/x86/aacenc_avx2.h b/libavcodec/x86/aacenc_avx2.h
+new file mode 100644
+index 0000000..dbd20b9
+--- /dev/null
++++ b/libavcodec/x86/aacenc_avx2.h
+@@ -0,0 +1,316 @@
++/*
++ * AAC encoder: AVX2 quantization kernels
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * Same results, to the last bit, as quantize_and_encode_band_cost_template() in aaccoder.c.
++ * Bits are integers and may be added in any order. Distortion and energy are float sums whose
++ * rounding depends on the order, so the additions stay in the order of the C code, and only what
++ * comes before them is done eight at a time. No fused multiply-add: it rounds differently.
++ */
++
++#ifndef AVCODEC_X86_AACENC_AVX2_H
++#define AVCODEC_X86_AACENC_AVX2_H
++
++#include <immintrin.h>
++#include <math.h>
++
++#include "libavutil/intmath.h"
++#include "libavutil/thread.h"
++#include "libavcodec/aacenc.h"
++#include "libavcodec/aacenctab.h"
++#include "libavcodec/aacenc_utils.h"
++#include "libavcodec/aactab.h"
++
++/** Widest scalefactor band, rounded up to whole vectors. */
++#define QMAX 112
++
++typedef struct QuantTables {
++    uint8_t bits[12][289];              ///< code length with signs, per codebook and index
++    float   fbits[12][289];             ///< the same as float
++    DECLARE_ALIGNED(32, float, pow43)[24]; ///< q^(4/3) as the codebook vectors have it
++    float   esc43[8192];                ///< c * cbrtf(c)
++} QuantTables;
++
++static QuantTables qt;
++
++static av_cold void quant_tables_init(void)
++{
++    for (int cb = 1; cb < 12; cb++) {
++        const int range = aac_cb_range[cb], dim = cb < 5 ? 4 : 2;
++        const int is_unsigned = !(cb == 1 || cb == 2 || cb == 5 || cb == 6);
++        const int count = dim == 4 ? 81 : range * range;
++        for (int i = 0; i < count; i++) {
++            int bits = ff_aac_spectral_bits[cb - 1][i];
++            for (int j = 0; j < dim && is_unsigned; j++)
++                bits += ff_aac_codebook_vectors[cb - 1][i * dim + j] != 0.0f;
++            qt.bits[cb][i]  = bits;
++            qt.fbits[cb][i] = bits;
++        }
++    }
++    for (int q = 0; q < 17; q++)
++        qt.pow43[q] = ff_aac_codebook_vectors[10][q * 17 * 2];
++    for (int c = 0; c < 8192; c++)
++        qt.esc43[c] = c * cbrtf(c);
++}
++
++typedef struct Quant {
++    DECLARE_ALIGNED(32, int,   idx)[QMAX / 2];   ///< codebook index of each pair or group of four
++    DECLARE_ALIGNED(32, int,   extra)[QMAX / 2]; ///< escape bits of each pair
++    DECLARE_ALIGNED(32, float, rd)[QMAX / 2];    ///< squared error of each pair or group of four
++    DECLARE_ALIGNED(32, float, qv)[QMAX];        ///< magnitudes as a decoder will see them
++} Quant;
++
++#define ABS8(x) _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)))
++
++/** Scale and round eight magnitudes, as quantize_bands() does. */
++static av_always_inline __m256i quant8(const float *scaled, __m256 Q34, __m256 round, __m256 maxval)
++{
++    __m256 x = _mm256_mul_ps(_mm256_loadu_ps(scaled), Q34);
++    return _mm256_cvttps_epi32(_mm256_min_ps(_mm256_add_ps(x, round), maxval));
++}
++
++/** What quant() gives for eight magnitudes, limited to 13 bits. */
++static av_always_inline __m256i escape8(__m256 t, __m256 Q, __m256 round)
++{
++    __m256 a = _mm256_mul_ps(t, Q);
++    a = _mm256_sqrt_ps(_mm256_mul_ps(a, _mm256_sqrt_ps(a)));
++    return _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_add_ps(a, round)), _mm256_set1_epi32(8191));
++}
++
++static av_always_inline __m256i log2_8(__m256i c)
++{
++    __m256i e = _mm256_castps_si256(_mm256_cvtepi32_ps(c));
++    return _mm256_sub_epi32(_mm256_srli_epi32(e, 23), _mm256_set1_epi32(127));
++}
++
++static av_always_inline int sum8(__m256i v)
++{
++    __m128i x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
++    x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0x4e));
++    return _mm_cvtsi128_si32(_mm_add_epi32(x, _mm_shuffle_epi32(x, 0xb1)));
++}
++
++/**
++ * Codebook indices of one band, and the escape bits.
++ * May read and write up to 12 values behind the band.
++ */
++static av_always_inline int quant_index(Quant *z, const float *in, const float *scaled, int size,
++                                        int scale_idx, const int cb, const int is_signed,
++                                        const int is_pair, const int is_esc)
++{
++    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
++    const int range    = is_pair ? aac_cb_range[cb] : 3;
++    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
++    const __m256 round = _mm256_set1_ps(ROUND_STANDARD);
++    const __m256 maxv  = _mm256_set1_ps(aac_cb_maxval[cb]);
++    const __m256i mul  = _mm256_set1_epi32(range | 1 << 16);
++    const __m256i mul2 = _mm256_set1_epi32(9 | 1 << 16);
++    const __m256i off  = _mm256_set1_epi32(!is_signed ? 0 : is_pair ? 4 * 10 : 40);
++    __m256i total = _mm256_setzero_si256();
++
++    for (int i = 0; i < size; i += 16) {
++        __m256i a = quant8(scaled + i,     Q34, round, maxv);
++        __m256i b = quant8(scaled + i + 8, Q34, round, maxv);
++        __m256i x;
++        if (is_signed) {
++            a = _mm256_sign_epi32(a, _mm256_castps_si256(_mm256_loadu_ps(in + i)));
++            b = _mm256_sign_epi32(b, _mm256_castps_si256(_mm256_loadu_ps(in + i + 8)));
++        }
++        x = _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xd8);
++        x = _mm256_madd_epi16(x, mul);
++        if (is_pair) {
++            _mm256_store_si256((__m256i *)(z->idx + i / 2), _mm256_add_epi32(x, off));
++        } else {
++            x = _mm256_permute4x64_epi64(_mm256_packs_epi32(x, x), 0xd8);
++            x = _mm256_add_epi32(_mm256_madd_epi16(x, mul2), off);
++            _mm_store_si128((__m128i *)(z->idx + i / 4), _mm256_castsi256_si128(x));
++        }
++        if (is_esc) {
++            const __m256i sixteen = _mm256_set1_epi32(16);
++            __m256i ea = _mm256_cmpeq_epi32(a, sixteen), eb = _mm256_cmpeq_epi32(b, sixteen);
++            __m256i e  = _mm256_setzero_si256();
++            if (!_mm256_testz_si256(_mm256_or_si256(ea, eb), _mm256_or_si256(ea, eb))) {
++                const __m256 Q  = _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]);
++                const __m256 IQ = _mm256_set1_ps(ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512]);
++                const __m256 clipped = _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ);
++                const __m256i three  = _mm256_set1_epi32(3), most = _mm256_set1_epi32(21);
++                __m256 ta = ABS8(_mm256_loadu_ps(in + i)), tb = ABS8(_mm256_loadu_ps(in + i + 8));
++                __m256i la = log2_8(escape8(ta, Q, round)), lb = log2_8(escape8(tb, Q, round));
++                la = _mm256_sub_epi32(_mm256_add_epi32(la, la), three);
++                lb = _mm256_sub_epi32(_mm256_add_epi32(lb, lb), three);
++                la = _mm256_blendv_epi8(la, most, _mm256_castps_si256(_mm256_cmp_ps(ta, clipped, _CMP_GE_OQ)));
++                lb = _mm256_blendv_epi8(lb, most, _mm256_castps_si256(_mm256_cmp_ps(tb, clipped, _CMP_GE_OQ)));
++                e  = _mm256_hadd_epi32(_mm256_and_si256(la, ea), _mm256_and_si256(lb, eb));
++                e  = _mm256_permute4x64_epi64(e, 0xd8);
++                if (i + 16 > size) // only pairs of this band count
++                    e = _mm256_and_si256(e, _mm256_cmpgt_epi32(_mm256_set1_epi32((size - i) / 2),
++                                                              _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
++                total = _mm256_add_epi32(total, e);
++            }
++            _mm256_store_si256((__m256i *)(z->extra + i / 2), e);
++        }
++    }
++    return is_esc ? sum8(total) : 0;
++}
++
++static av_always_inline int index_band(Quant *z, const float *in, const float *scaled, int size,
++                                       int scale_idx, int cb)
++{
++    switch (cb) {
++    case 1: case 2:  return quant_index(z, in, scaled, size, scale_idx, 1,  1, 0, 0);
++    case 3: case 4:  return quant_index(z, in, scaled, size, scale_idx, 3,  0, 0, 0);
++    case 5: case 6:  return quant_index(z, in, scaled, size, scale_idx, 5,  1, 1, 0);
++    case 7: case 8:  return quant_index(z, in, scaled, size, scale_idx, 7,  0, 1, 0);
++    case 9: case 10: return quant_index(z, in, scaled, size, scale_idx, 9,  0, 1, 0);
++    default:         return quant_index(z, in, scaled, size, scale_idx, 11, 0, 1, 1);
++    }
++}
++
++/** Number of bits that a band takes. */
++static av_unused int band_bits(const float *in, const float *scaled, int size, int scale_idx, int cb)
++{
++    Quant z;
++    const uint8_t *tab = qt.bits[cb];
++    const int n = cb < 5 ? size / 4 : size / 2;
++    int bits;
++
++    if (!cb || cb >= RESERVED_BT)
++        return 0;
++    bits = index_band(&z, in, scaled, size, scale_idx, cb);
++    for (int i = 0; i < n; i++)
++        bits += tab[z.idx[i]];
++    return bits;
++}
++
++/** Magnitudes after quantization with a codebook, and their distance from the input. */
++static av_always_inline void dequant_band(Quant *z, const float *in, const float *scaled, int size,
++                                          int scale_idx, int cb, int want_error)
++{
++    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
++    const float IQ1    = ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512];
++    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
++    const __m256 IQ    = _mm256_set1_ps(IQ1);
++    const __m256 round = _mm256_set1_ps(ROUND_STANDARD);
++    const __m256 maxv  = _mm256_set1_ps(aac_cb_maxval[cb]);
++    const __m256 low   = _mm256_mul_ps(_mm256_load_ps(qt.pow43), IQ);
++    const __m256 high  = _mm256_mul_ps(_mm256_load_ps(qt.pow43 + 8), IQ);
++
++    for (int i = 0; i < size; i += 8) {
++        __m256 t  = ABS8(_mm256_loadu_ps(in + i)), v, d;
++        __m256i q = quant8(scaled + i, Q34, round, maxv);
++        v = _mm256_permutevar8x32_ps(low, q);
++        if (cb >= 9) {
++            __m256 h = _mm256_permutevar8x32_ps(high, q);
++            v = _mm256_blendv_ps(v, h, _mm256_castsi256_ps(_mm256_slli_epi32(q, 28)));
++            if (cb == ESC_BT) {
++                __m256i e = _mm256_cmpeq_epi32(q, _mm256_set1_epi32(16));
++                int mask  = _mm256_movemask_ps(_mm256_castsi256_ps(e));
++                if (mask) {
++                    const __m256 clipped = _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ);
++                    DECLARE_ALIGNED(32, int, c)[8];
++                    DECLARE_ALIGNED(32, float, w)[8] = { 0 };
++                    __m256 x;
++                    _mm256_store_si256((__m256i *)c, escape8(t, _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round));
++                    for (; mask; mask &= mask - 1) {
++                        int j = ff_ctz(mask);
++                        w[j]  = qt.esc43[c[j]];
++                    }
++                    x = _mm256_mul_ps(_mm256_load_ps(w), IQ);
++                    x = _mm256_blendv_ps(x, clipped, _mm256_cmp_ps(t, clipped, _CMP_GE_OQ));
++                    v = _mm256_blendv_ps(v, x, _mm256_castsi256_ps(e));
++                }
++            }
++        }
++        _mm256_store_ps(z->qv + i, v);
++        if (!want_error)
++            continue;
++        d = _mm256_sub_ps(t, v);
++        d = _mm256_mul_ps(d, d);
++        if (cb >= 5) {
++            d = _mm256_hadd_ps(d, d);
++            _mm_store_ps(z->rd + i / 2, _mm_movelh_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1)));
++        } else {
++            __m128 a = _mm256_castps256_ps128(d), b = _mm256_extractf128_ps(d, 1);
++            __m128 c = _mm_unpacklo_ps(a, b), e = _mm_unpackhi_ps(a, b);
++            c = _mm_add_ps(_mm_add_ps(_mm_add_ps(c, _mm_movehl_ps(c, c)), e), _mm_movehl_ps(e, e));
++            _mm_storel_pi((__m64 *)(z->rd + i / 4), c);
++        }
++    }
++}
++
++static av_always_inline float band_energy_sum(const float *v, int size)
++{
++    float sum = 0.0f;
++    for (int i = 0; i < size; i++)
++        sum += v[i] * v[i];
++    return sum;
++}
++
++/** Energy of a band after quantization. */
++static av_unused float band_qenergy(const float *in, const float *scaled, int size, int scale_idx, int cb)
++{
++    Quant z;
++    if (!cb || cb >= RESERVED_BT)
++        return 0.0f;
++    dequant_band(&z, in, scaled, size, scale_idx, cb, 0);
++    return band_energy_sum(z.qv, size);
++}
++
++/** quantize_band_cost() without a limit. */
++static float band_cost(const float *in, const float *scaled, int size, int scale_idx, int cb,
++                       const float lambda, int *bits, float *energy)
++{
++    Quant z;
++    const int n = cb < 5 ? size / 4 : size / 2;
++    const uint8_t *tab = qt.bits[cb];
++    const float *ftab  = qt.fbits[cb];
++    float cost = 0.0f;
++    int sum;
++
++    if (!cb || cb >= RESERVED_BT) {
++        if (bits)
++            *bits = 0;
++        if (energy)
++            *energy = 0.0f;
++        return band_energy_sum(in, size) * lambda;
++    }
++    sum = index_band(&z, in, scaled, size, scale_idx, cb);
++    dequant_band(&z, in, scaled, size, scale_idx, cb, 1);
++    if (cb == ESC_BT) {
++        for (int i = 0; i < n; i++) {
++            int b = tab[z.idx[i]];
++            cost += z.rd[i] * lambda + (float)(b + z.extra[i]);
++            sum  += b;
++        }
++    } else {
++        for (int i = 0; i < n; i++) {
++            cost += z.rd[i] * lambda + ftab[z.idx[i]];
++            sum  += tab[z.idx[i]];
++        }
++    }
++    if (bits)
++        *bits = sum;
++    if (energy)
++        *energy = band_energy_sum(z.qv, size);
++    return cost;
++}
++
++#endif /* AVCODEC_X86_AACENC_AVX2_H */

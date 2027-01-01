@@ -9,13 +9,33 @@ This project is licensed under **`GPL-2.0-or-later`** ([LICENSE](LICENSE)). Revi
 | Component | License | Usage | Compliance Notes |
 | :--- | :--- | :--- | :--- |
 | **GStreamer** (`core`, `base`, `good`, `bad`, `libav`) | LGPL-2.1+ | Dynamically linked (`.so`) at runtime; allowlisted plugins only | Kept dynamically replaceable in the production image (`docker/Dockerfile.engine`). |
-| **FFmpeg** (`libavcodec`, `libavutil`, `libavformat`, `libavfilter`) | LGPL-2.1+ | Built from Ubuntu's source package with `--disable-gpl --disable-nonfree --disable-version3` | Decoders AAC/H.264/HEVC and the AAC encoder only. Source: `apt-get source ffmpeg` on Ubuntu 26.04; flags in `docker/Dockerfile.engine`. |
+| **FFmpeg** (`libavcodec`, `libavutil`, `libavformat`, `libavfilter`) | LGPL-2.1+ | Built from Ubuntu's source package with `--disable-gpl --disable-nonfree --disable-version3` | Decoders AAC/H.264/HEVC and the AAC encoder only. Source: `apt-get source ffmpeg` on Ubuntu 26.04, modified by `docker/ffmpeg/aac-avx2.patch` (LGPL-2.1+); flags in `docker/Dockerfile.engine`. |
+| **Arm Optimized Routines** (tables and polynomials of `logf` and `expf`) | MIT | Inside `docker/ffmpeg/aac-avx2.patch` | Copyright (c) 2017-2018 Arm Limited. [Notice](#arm-optimized-routines) |
 | **OpenH264** | BSD-2-Clause | CPU encoder in the production image | Distribution build: Cisco's binary patent license does not apply. Check H.264 patent terms before distributing. |
 | **`libsrt`** | MPL-2.0 | Dynamic library loaded via `gst-plugins-bad` | File-level copyleft, unmodified upstream library. |
 | **`Eyevinn/strom`** | MIT OR Apache-2.0 | Architectural pattern reference (`srt_uri_check`, `wait-for-connection`, `StromBranchGuard`, `liveaudiorouter`) | Copyright (c) Eyevinn Technology AB. |
 | **`bluenviron/mediamtx`** | MIT | Optional sidecar in a separate container | Copyright (c) 2019 aler9. |
 | **`TSDuck`** | BSD-2-Clause | External tool used only in `docker/Dockerfile.qa` / CI | Excluded from the production image. |
 | **`nv-codec-headers`** | MIT | Headers for runtime NVENC/NVDEC access | Proprietary driver is provided by the host. |
+
+## Arm Optimized Routines
+
+Copyright (c) 2017-2018 Arm Limited.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+and associated documentation files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Pictures
 
