@@ -183,7 +183,8 @@ pub(super) fn build_video_input(
     Ok((pad, tee))
 }
 
-/// Link one profile to the tee through its own five-frame queue and return its encoded sink.
+/// Link one profile to the tee through its own five-frame queue. Return its encoded sink and,
+/// if it takes the canvas on the card, the pad that does.
 pub(super) fn build_video_encoder(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
@@ -191,7 +192,7 @@ pub(super) fn build_video_encoder(
     profile: &VideoProfile,
     canvas: &gst::Caps,
     queue_name: &str,
-) -> Result<gst_app::AppSink> {
+) -> Result<(gst_app::AppSink, Option<gst::Pad>)> {
     // The thread takes this name, which tells it apart in top, gdb, and the tests.
     let queue = gst::ElementFactory::make("queue")
         .name(queue_name)
@@ -233,7 +234,8 @@ pub(super) fn build_video_encoder(
     }
     let sink = unit_sink(&units.build());
     let mut chain = vec![queue];
-    let raw = if is_on_card(canvas) && takes_canvas(cfg, profile) {
+    let stays_on_card = is_on_card(canvas) && takes_canvas(cfg, profile);
+    let raw = if stays_on_card {
         on_card(&raw)
     } else {
         if is_on_card(canvas) {
@@ -245,6 +247,7 @@ pub(super) fn build_video_encoder(
         chain.extend([make("videoconvert")?, scaler]);
         raw
     };
+    let input = encoder.static_pad("sink").filter(|_| stays_on_card);
     chain.extend([
         make("videorate")?,
         capsfilter(&raw)?,
@@ -255,7 +258,7 @@ pub(super) fn build_video_encoder(
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
     tee.link(&chain[0])?;
-    Ok(sink)
+    Ok((sink, input))
 }
 
 fn unit_sink(caps: &gst::Caps) -> gst_app::AppSink {

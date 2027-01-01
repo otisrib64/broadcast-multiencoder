@@ -21,6 +21,22 @@ pub(super) fn bypass_conversion(
     let canvas = gst_video::VideoInfo::from_caps(canvas).context("canvas layout")?;
     let checked = Mutex::new(None::<(gst::Caps, bool)>);
     let pad = decoder.static_pad("src").context("decoder source pad")?;
+    let (feed, wanted) = (receive.ingest.feed.clone(), canvas.clone());
+    pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
+        let Some(query) = info.query_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let is_ready = match query.view() {
+            gst::QueryView::Allocation(wish) => {
+                wish.get().0.is_some_and(|caps| is_canvas(caps, &wanted))
+            }
+            _ => false,
+        };
+        if is_ready && feed.offer_buffers(query) {
+            return gst::PadProbeReturn::Handled;
+        }
+        gst::PadProbeReturn::Ok
+    });
     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let (Some(caps), Some(buffer)) = (pad.current_caps(), info.buffer()) else {
             return gst::PadProbeReturn::Ok;
