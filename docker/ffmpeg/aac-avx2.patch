@@ -24,7 +24,7 @@ index b8df8dc..c2d6fc6 100644
      /* M/S introduces horrible artifacts with multichannel files, this is temporary */
      if (s->channels > 3)
 diff --git a/libavcodec/aacenc.h b/libavcodec/aacenc.h
-index 51a216e..ee78ef6 100644
+index 51a216e..15bc48e 100644
 --- a/libavcodec/aacenc.h
 +++ b/libavcodec/aacenc.h
 @@ -155,6 +155,8 @@ typedef struct AACCoefficientsEncoder {
@@ -45,7 +45,7 @@ index 51a216e..ee78ef6 100644
 +    uint32_t key;    ///< generation, scalefactor (8 bits), codebook (4 bits)
 +    float dist;
 +    float margin;    ///< how far `dist` may be off; below zero if it is exact
-+    float energy;
++    uint32_t flags;  ///< how it compares with the limits of the band
 +} AACTwoLoopDist;
 +
 +/**
@@ -149,10 +149,10 @@ index 0000000..bb3c588
 +}
 diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
 new file mode 100644
-index 0000000..90590be
+index 0000000..3b65a93
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_twoloop_avx2.h
-@@ -0,0 +1,845 @@
+@@ -0,0 +1,879 @@
 +/*
 + * AAC encoder: two-loop quantizer search for CPUs with AVX2
 + *
@@ -207,6 +207,7 @@ index 0000000..90590be
 +typedef struct TwoLoop {
 +    AACTwoLoopCache *cache;
 +    const float *coeffs, *scaled, *maxvals;
++    const float *uplims, *euplims, *energies;
 +    const uint8_t *group_len, *swb_sizes;
 +    const uint16_t *swb_offset;
 +    uint32_t key;           ///< generation as it is in the distortions
@@ -215,7 +216,7 @@ index 0000000..90590be
 +    int num_active;         ///< bands that are not zero, in order
 +    int zero_bits;          ///< what noise in the bands that are zero costs
 +    uint8_t active[128];
-+    uint32_t counted[128];  ///< round and scalefactor of the latest count of a band
++    uint32_t counted[128];  ///< round and scalefactor of the latest count, for a band near the top
 +    AACTwoLoopDist *now[128]; ///< distortion of a band as it was last looked at
 +    uint8_t now_sf[128];    ///< scalefactor of that distortion
 +    AACTwoLoopDist other[128]; ///< the same with another codebook than the smallest
@@ -304,40 +305,6 @@ index 0000000..90590be
 +    return likely(ENTRY_IS(entry, tl, sf)) ? ENTRY_CB(entry) : find_min_book(tl->maxvals[band], sf);
 +}
 +
-+static av_noinline void new_dist(const TwoLoop *tl, int band, int sf, int cb, int is_smallest_book, AACTwoLoopDist *d)
-+{
-+    int len, size, start = band_start(tl, band, &len, &size);
-+    const int n = len * size;
-+    int bits = 0;
-+
-+    d->dist = d->energy = 0.0f;
-+    for (; len--; start += 128) {
-+        if (cb) {
-+            BandCost r = band_rough(tl->coeffs + start, tl->scaled + start, size, sf, cb);
-+            d->dist   += r.dist;
-+            d->energy += r.energy;
-+            bits      += r.bits;
-+        } else { // nothing is left of the band
-+            d->dist += rough_energy(tl->coeffs + start, size);
-+        }
-+    }
-+    if (is_smallest_book) // the next count will ask for it
-+        set_entry(tl, band, sf, cb, bits);
-+    /* Each of n additions is off by at most 2^-24 of the sum. The exact way adds the bits, no more
-+     * than 32 per coefficient, to the distortion and takes them away again. */
-+    d->margin = 1.25e-7f * (n + 16) * (d->dist + 32 * n);
-+    d->key    = tl->key | sf << 4 | cb;
-+}
-+
-+/** Distortion and energy of a band with its smallest codebook, over all the windows of its group. */
-+static av_always_inline AACTwoLoopDist *band_dist(const TwoLoop *tl, int band, int sf)
-+{
-+    AACTwoLoopDist *d = &tl->cache->dist[band][sf & 15];
-+    if (unlikely(d->key >> 4 != (tl->key >> 4 | sf)))
-+        new_dist(tl, band, sf, band_book(tl, band, sf), 1, d);
-+    return d;
-+}
-+
 +/** The very value that the C code compares. */
 +static av_noinline float exact_dist(const TwoLoop *tl, int band, int sf, AACTwoLoopDist *d)
 +{
@@ -352,6 +319,16 @@ index 0000000..90590be
 +        bits += b;
 +    }
 +    return d->dist -= bits;
++}
++
++static av_noinline float exact_energy(const TwoLoop *tl, int band, int sf, int cb)
++{
++    int len, size, start = band_start(tl, band, &len, &size);
++    float energy = 0.0f;
++
++    for (; len--; start += 128)
++        energy += band_qenergy(tl->coeffs + start, tl->scaled + start, size, sf, cb);
++    return energy;
 +}
 +
 +/** Distortion below (or above) a limit? Worked out exactly if it is too near to tell. */
@@ -369,37 +346,74 @@ index 0000000..90590be
 +    return exact_dist(tl, band, sf, d) > limit;
 +}
 +
-+static av_noinline int is_energy_near_exact(const TwoLoop *tl, int band, int sf, const AACTwoLoopDist *d,
-+                                            float wanted, float limit)
++#define IS_ABOVE_UPLIM   1  ///< distortion above uplims
++#define IS_BELOW_EUPLIM  2  ///< distortion below euplims
++#define IS_BELOW_BOTH    4  ///< distortion below euplims and uplims
++#define IS_ENERGY_NEAR   8  ///< energy after quantization less than euplims away from that before
++
++/** The search compares with the same few limits again and again. */
++static av_always_inline uint32_t compare_dist(const TwoLoop *tl, int band, int sf, AACTwoLoopDist *d, float energy)
++{
++    const float uplim = tl->uplims[band], euplim = tl->euplims[band], wanted = tl->energies[band];
++    const float apart = fabsf(energy - wanted);
++    uint32_t flags = 0;
++
++    if (unlikely(!(FFMIN(fabsf(d->dist - uplim), fabsf(d->dist - euplim)) > d->margin)))
++        exact_dist(tl, band, sf, d);
++    flags |= (d->dist > uplim)  * IS_ABOVE_UPLIM;
++    flags |= (d->dist < euplim) * IS_BELOW_EUPLIM;
++    flags |= (d->dist < FFMIN(euplim, uplim)) * IS_BELOW_BOTH;
++    if (likely(fabsf(apart - euplim) > 1.3e-4f * energy + 1e-6f * (wanted + euplim)))
++        flags |= (apart < euplim) * IS_ENERGY_NEAR;
++    else
++        flags |= (fabsf(exact_energy(tl, band, sf, d->key & 15) - wanted) < euplim) * IS_ENERGY_NEAR;
++    return flags;
++}
++
++static av_noinline void new_dist(const TwoLoop *tl, int band, int sf, int cb, int is_smallest_book, AACTwoLoopDist *d)
 +{
 +    int len, size, start = band_start(tl, band, &len, &size);
++    const int n = len * size;
 +    float energy = 0.0f;
++    int bits = 0;
 +
-+    if (d->key) // or never looked at
-+        for (; len--; start += 128)
-+            energy += band_qenergy(tl->coeffs + start, tl->scaled + start, size, sf, d->key & 15);
-+    return fabsf(energy - wanted) < limit;
++    d->dist = 0.0f;
++    for (; len--; start += 128) {
++        if (cb) {
++            BandCost r = band_rough(tl->coeffs + start, tl->scaled + start, size, sf, cb);
++            d->dist += r.dist;
++            energy  += r.energy;
++            bits    += r.bits;
++        } else { // nothing is left of the band
++            d->dist += rough_energy(tl->coeffs + start, size);
++        }
++    }
++    if (is_smallest_book) // the next count will ask for it
++        set_entry(tl, band, sf, cb, bits);
++    /* Each of n additions is off by at most 2^-24 of the sum. The exact way adds the bits, no more
++     * than 32 per coefficient, to the distortion and takes them away again. */
++    d->margin = 1.25e-7f * (n + 16) * (d->dist + 32 * n);
++    d->key    = tl->key | sf << 4 | cb;
++    d->flags  = compare_dist(tl, band, sf, d, energy);
 +}
 +
-+/** Energy after quantization less than `limit` away from `wanted`? */
-+static av_always_inline int is_energy_near(const TwoLoop *tl, int band, int sf, const AACTwoLoopDist *d,
-+                                           float wanted, float limit)
++/** Distortion of a band with its smallest codebook, over all the windows of its group. */
++static av_always_inline AACTwoLoopDist *band_dist(const TwoLoop *tl, int band, int sf)
 +{
-+    const float apart = fabsf(d->energy - wanted);
-+    if (likely(fabsf(apart - limit) > 1.3e-4f * d->energy + 1e-6f * (wanted + limit)))
-+        return apart < limit;
-+    return is_energy_near_exact(tl, band, sf, d, wanted, limit);
++    AACTwoLoopDist *d = &tl->cache->dist[band][sf & 15];
++    if (unlikely(d->key >> 4 != (tl->key >> 4 | sf)))
++        new_dist(tl, band, sf, band_book(tl, band, sf), 1, d);
++    return d;
 +}
 +
-+/** Bits that the channel takes with the present scalefactors. */
-+static int count_bits(TwoLoop *tl, SingleChannelElement *sce, int round)
++static av_always_inline int count_bits_template(TwoLoop *tl, SingleChannelElement *sce, int round, const int is_near_top)
 +{
 +    int prev = -1, tbits = tl->zero_bits;
 +
 +    for (int i = 0; i < tl->num_active; i++) {
 +        const int band = tl->active[i], sf = sce->sf_idx[band];
 +        uint32_t entry;
-+        if (unlikely(sf >= 218)) {
++        if (is_near_top && sf >= 218) {
 +            if (sce->can_pns[band])
 +                tbits += tl->num_windows == 8 ? ff_pns_bits(sce, band >> 4, band & 15) : ff_pns_bits(sce, 0, band);
 +            continue;
@@ -410,26 +424,45 @@ index 0000000..90590be
 +        tbits += ENTRY_BITS(entry);
 +        if (prev != -1)
 +            tbits += ff_aac_scalefactor_bits[av_clip(sf - prev + SCALE_DIFF_ZERO, 0, 2*SCALE_MAX_DIFF)];
-+        tl->counted[band] = round << 8 | sf;
++        if (is_near_top)
++            tl->counted[band] = round << 8 | sf;
 +        prev = sf;
 +    }
 +    return tbits;
 +}
 +
-+/** Look at the distortion of every band as it was last counted in this round. */
-+static void update_dists(TwoLoop *tl, int round)
++/** Bits that the channel takes with the present scalefactors, which may go up by `step` next. */
++static int count_bits(TwoLoop *tl, SingleChannelElement *sce, int round, int step)
 +{
-+    for (int i = 0; i < tl->num_active; i++) {
-+        const int band = tl->active[i];
-+        if (likely(tl->counted[band] >> 8 == round)) {
-+            tl->now_sf[band] = tl->counted[band];
-+            tl->now[band]    = band_dist(tl, band, tl->now_sf[band]);
-+        } else if (tl->now[band] != &tl->other[band]) {
-+            // not counted this time: keep it where no other scalefactor takes its place
-+            tl->other[band] = *tl->now[band];
-+            tl->now[band]   = &tl->other[band];
++    __m256i top = _mm256_loadu_si256((const __m256i *)sce->sf_idx);
++    for (int i = 8; i < 128; i += 8)
++        top = _mm256_max_epi32(top, _mm256_loadu_si256((const __m256i *)(sce->sf_idx + i)));
++    top = _mm256_cmpgt_epi32(top, _mm256_set1_epi32(217 - step));
++    if (unlikely(!_mm256_testz_si256(top, top)))
++        return count_bits_template(tl, sce, round, 1);
++    return count_bits_template(tl, sce, round, 0);
++}
++
++/**
++ * The distortion that the latest count of this round gives a band. The C code leaves the bands
++ * with a scalefactor from 218 up out of a count, and goes on with what it knew about them.
++ */
++static av_always_inline AACTwoLoopDist *look_at_band(TwoLoop *tl, const SingleChannelElement *sce, int band, int round)
++{
++    int sf = sce->sf_idx[band];
++    if (unlikely(sf >= 218)) {
++        if (tl->counted[band] >> 8 != round) {
++            AACTwoLoopDist *other = &tl->other[band];
++            if (tl->now[band] != other) // keep it where no other scalefactor takes its place
++                *other = *tl->now[band];
++            else if (!other->key)
++                other->flags = compare_dist(tl, band, 0, other, 0.0f);
++            return tl->now[band] = other;
 +        }
++        sf = tl->counted[band] & 255;
 +    }
++    tl->now_sf[band] = sf;
++    return tl->now[band] = band_dist(tl, band, sf);
 +}
 +
 +/** Fewer bits: one step up for every scalefactor, below its limit. */
@@ -702,6 +735,9 @@ index 0000000..90590be
 +        return;
 +    s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
 +    twoloop_init(&tl, s, sce, maxvals);
++    tl.uplims   = uplims;
++    tl.euplims  = euplims;
++    tl.energies = energies;
 +    list_bands(&tl, sce);
 +
 +    for (i = 0; i < sizeof(minsf) / sizeof(minsf[0]); ++i)
@@ -782,7 +818,7 @@ index 0000000..90590be
 +        do {
 +            int changed = 0;
 +            recomprd = 0;
-+            tbits = count_bits(&tl, sce, its + 1);
++            tbits = count_bits(&tl, sce, its + 1, FFMAX(qstep, 1));
 +            if (tbits > toomanybits) {
 +                recomprd = 1;
 +                changed = raise_scalers(sce->sf_idx, maxsf, qstep, tbits > 5800);
@@ -800,13 +836,13 @@ index 0000000..90590be
 +        for (i = 0; i < 2 && (overdist || recomprd); ++i) {
 +            if (recomprd) {
 +                /** Must recompute distortion */
-+                tbits = count_bits(&tl, sce, its + 1);
++                tbits = count_bits(&tl, sce, its + 1, 1);
 +            }
-+            /** Only now it is clear which distortions matter */
-+            update_dists(&tl, its + 1);
 +            if (!i && s->options.pns && its > maxits/2 && tbits > toofewbits) {
 +                float ovrfactor = 1.f+(maxits-its)*16.f/maxits;
 +                overdist = recomprd = 0;
++                for (int n = 0; n < tl.num_active; n++)
++                    look_at_band(&tl, sce, tl.active[n], its + 1);
 +                for (w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
 +                    for (g = start = 0;  g < sce->ics.num_swb; start += sce->ics.swb_sizes[g++]) {
 +                        if (!sce->zeroes[w*16+g] && sce->sf_idx[w*16+g] > SCALE_ONE_POS && is_dist_above(&tl, w*16+g, tl.now_sf[w*16+g], tl.now[w*16+g], uplims[w*16+g]*ovrfactor)) {
@@ -889,12 +925,12 @@ index 0000000..90590be
 +                const int mindeltasf = FFMAX(0, prev - SCALE_MAX_DIFF);
 +                const int maxdeltasf = FFMIN(SCALE_MAX_POS - SCALE_DIV_512, prev + SCALE_MAX_DIFF);
 +                const float uplim = uplims[band], euplim = euplims[band];
-+                AACTwoLoopDist *d = tl.now[band];
++                /* The scalefactor that belongs to d is another one only if the last count left the band out. */
++                AACTwoLoopDist *d = look_at_band(&tl, sce, band, its + 1);
 +                int sf = prevsc;
-+                /* The scalefactor that belongs to d. They only differ for a band that no count saw. */
 +                int dsf = tl.now_sf[band];
 +                if (sf > FFMAX(mindeltasf, minsf[band])
-+                    && (is_dist_above(&tl, band, dsf, d, uplim) || !band_book(&tl, band, sf))) {
++                    && (d->flags & IS_ABOVE_UPLIM || !band_book(&tl, band, sf))) {
 +                    /* Try to make sure there is some energy in every nonzero band
 +                     * NOTE: This algorithm must be forcibly imbalanced, pushing harder
 +                     *  on holes or more distorted bands at first, otherwise there's
@@ -907,14 +943,14 @@ index 0000000..90590be
 +                        const int cb = band_book(&tl, band, sf), mb = band_book(&tl, band, sf-1);
 +                        if (!cb) {
 +                            maxsf[band] = FFMIN(sf-1, maxsf[band]);
-+                        } else if (i >= depth && is_dist_below(&tl, band, dsf, d, euplim)) {
++                        } else if (i >= depth && d->flags & IS_BELOW_EUPLIM) {
 +                            break;
 +                        }
 +                        /* !g is the DC band, it's important, since quantization error here
 +                         * applies to less than a cycle, it creates horrible intermodulation
 +                         * distortion if it doesn't stick to what psy requests
 +                         */
-+                        if (is_short_dc && !is_dist_below(&tl, band, dsf, d, euplim))
++                        if (is_short_dc && !(d->flags & IS_BELOW_EUPLIM))
 +                            maxsf[band] = FFMIN(sf, maxsf[band]);
 +                        dsf = --sf;
 +                        if (cb == mb) {
@@ -924,21 +960,19 @@ index 0000000..90590be
 +                            new_dist(&tl, band, sf, cb, 0, d);
 +                        }
 +                        if (mb && (sf < mindeltasf || (
-+                                is_dist_below(&tl, band, dsf, d, enough)
-+                                && is_energy_near(&tl, band, dsf, d, energies[band], euplim)
++                                (~d->flags & (IS_BELOW_EUPLIM | IS_ENERGY_NEAR)) == 0
++                                && is_dist_below(&tl, band, dsf, d, enough)
 +                            ) )) {
 +                            break;
 +                        }
 +                    }
 +                } else if (tbits > toofewbits && sf < FFMIN(maxdeltasf, maxsf[band])
-+                        && is_dist_below(&tl, band, dsf, d, FFMIN(euplim, uplim))
-+                        && is_energy_near(&tl, band, dsf, d, energies[band], euplim)
-+                    ) {
++                        && (~d->flags & (IS_BELOW_BOTH | IS_ENERGY_NEAR)) == 0) {
 +                    /** Um... over target. Save bits for more important stuff. */
 +                    for (i = 0; i < depth && sf < maxdeltasf; ++i) {
 +                        if (band_book(&tl, band, sf+1) > 0) {
 +                            AACTwoLoopDist *next = band_dist(&tl, band, sf+1);
-+                            if (!is_dist_below(&tl, band, sf+1, next, FFMIN(euplim, uplim)))
++                            if (!(next->flags & IS_BELOW_BOTH))
 +                                break;
 +                            d   = next;
 +                            dsf = ++sf;
