@@ -85,10 +85,10 @@ index ebf4584..1840695 100644
  OBJS-$(CONFIG_ALAC_DECODER)            += x86/alacdsp_init.o
 diff --git a/libavcodec/x86/aaccoder_avx2.c b/libavcodec/x86/aaccoder_avx2.c
 new file mode 100644
-index 0000000..5c68a1d
+index 0000000..bb3c588
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_avx2.c
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,58 @@
 +/*
 + * AAC encoder: the coders of aaccoder.c for CPUs with AVX2
 + *
@@ -130,7 +130,8 @@ index 0000000..5c68a1d
 +                                                      int scale_idx, int cb, float lambda,
 +                                                      int *bits, float *energy)
 +{
-+    return band_cost(in, scaled, size, scale_idx, cb, lambda, bits, energy);
++    av_assert2(!energy);
++    return band_cost(in, scaled, size, scale_idx, cb, lambda, bits);
 +}
 +#define quantize_band_cost(s, in, scaled, size, scale_idx, cb, lambda, uplim, bits, energy) \
 +    quantize_band_cost_avx2(in, scaled, size, scale_idx, cb, lambda, bits, energy)
@@ -148,10 +149,10 @@ index 0000000..5c68a1d
 +}
 diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
 new file mode 100644
-index 0000000..adcbbc5
+index 0000000..90590be
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_twoloop_avx2.h
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,845 @@
 +/*
 + * AAC encoder: two-loop quantizer search for CPUs with AVX2
 + *
@@ -278,6 +279,11 @@ index 0000000..adcbbc5
 +    return w * 128 + tl->swb_offset[g];
 +}
 +
++static av_always_inline uint32_t set_entry(const TwoLoop *tl, int band, int sf, int cb, int bits)
++{
++    return tl->cache->bits[band][sf & 31] = ENTRY_KEY(tl, sf) << 18 | (cb + 1) >> 1 << 15 | bits;
++}
++
 +static av_noinline uint32_t new_entry(const TwoLoop *tl, int band, int sf)
 +{
 +    const int cb = find_min_book(tl->maxvals[band], sf);
@@ -288,7 +294,7 @@ index 0000000..adcbbc5
 +        for (; len--; start += 128)
 +            bits += band_bits(tl->coeffs + start, tl->scaled + start, size, sf, cb);
 +    }
-+    return tl->cache->bits[band][sf & 31] = ENTRY_KEY(tl, sf) << 18 | (cb + 1) >> 1 << 15 | bits;
++    return set_entry(tl, band, sf, cb, bits);
 +}
 +
 +/** find_min_book() for a band. */
@@ -298,18 +304,25 @@ index 0000000..adcbbc5
 +    return likely(ENTRY_IS(entry, tl, sf)) ? ENTRY_CB(entry) : find_min_book(tl->maxvals[band], sf);
 +}
 +
-+static av_noinline void new_dist(const TwoLoop *tl, int band, int sf, int cb, AACTwoLoopDist *d)
++static av_noinline void new_dist(const TwoLoop *tl, int band, int sf, int cb, int is_smallest_book, AACTwoLoopDist *d)
 +{
 +    int len, size, start = band_start(tl, band, &len, &size);
 +    const int n = len * size;
++    int bits = 0;
 +
 +    d->dist = d->energy = 0.0f;
 +    for (; len--; start += 128) {
-+        if (cb)
-+            rough_band(tl->coeffs + start, tl->scaled + start, size, sf, cb, &d->dist, &d->energy);
-+        else // nothing is left of the band
++        if (cb) {
++            BandCost r = band_rough(tl->coeffs + start, tl->scaled + start, size, sf, cb);
++            d->dist   += r.dist;
++            d->energy += r.energy;
++            bits      += r.bits;
++        } else { // nothing is left of the band
 +            d->dist += rough_energy(tl->coeffs + start, size);
++        }
 +    }
++    if (is_smallest_book) // the next count will ask for it
++        set_entry(tl, band, sf, cb, bits);
 +    /* Each of n additions is off by at most 2^-24 of the sum. The exact way adds the bits, no more
 +     * than 32 per coefficient, to the distortion and takes them away again. */
 +    d->margin = 1.25e-7f * (n + 16) * (d->dist + 32 * n);
@@ -321,7 +334,7 @@ index 0000000..adcbbc5
 +{
 +    AACTwoLoopDist *d = &tl->cache->dist[band][sf & 15];
 +    if (unlikely(d->key >> 4 != (tl->key >> 4 | sf)))
-+        new_dist(tl, band, sf, band_book(tl, band, sf), d);
++        new_dist(tl, band, sf, band_book(tl, band, sf), 1, d);
 +    return d;
 +}
 +
@@ -335,7 +348,7 @@ index 0000000..adcbbc5
 +    d->margin = -1.0f;
 +    for (; len--; start += 128) {
 +        int b;
-+        d->dist += band_cost(tl->coeffs + start, tl->scaled + start, size, sf, d->key & 15, 1.0f, &b, NULL);
++        d->dist += band_cost(tl->coeffs + start, tl->scaled + start, size, sf, d->key & 15, 1.0f, &b);
 +        bits += b;
 +    }
 +    return d->dist -= bits;
@@ -908,7 +921,7 @@ index 0000000..adcbbc5
 +                            d = band_dist(&tl, band, sf);
 +                        } else {
 +                            d = &tl.other[band];
-+                            new_dist(&tl, band, sf, cb, d);
++                            new_dist(&tl, band, sf, cb, 0, d);
 +                        }
 +                        if (mb && (sf < mindeltasf || (
 +                                is_dist_below(&tl, band, dsf, d, enough)
@@ -987,10 +1000,10 @@ index 0000000..adcbbc5
 +#endif /* AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H */
 diff --git a/libavcodec/x86/aacenc_avx2.h b/libavcodec/x86/aacenc_avx2.h
 new file mode 100644
-index 0000000..70518b3
+index 0000000..a681a2b
 --- /dev/null
 +++ b/libavcodec/x86/aacenc_avx2.h
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,488 @@
 +/*
 + * AAC encoder: AVX2 quantization kernels
 + *
@@ -1042,7 +1055,6 @@ index 0000000..70518b3
 +
 +typedef struct QuantTables {
 +    uint8_t bits[12][289];              ///< code length with signs, per codebook and index
-+    float   fbits[12][289];             ///< the same as float
 +    DECLARE_ALIGNED(32, float, pow43)[24]; ///< q^(4/3) as the codebook vectors have it
 +    float   esc43[8192];                ///< c * cbrtf(c)
 +} QuantTables;
@@ -1059,8 +1071,7 @@ index 0000000..70518b3
 +            int bits = ff_aac_spectral_bits[cb - 1][i];
 +            for (int j = 0; j < dim && is_unsigned; j++)
 +                bits += ff_aac_codebook_vectors[cb - 1][i * dim + j] != 0.0f;
-+            qt.bits[cb][i]  = bits;
-+            qt.fbits[cb][i] = bits;
++            qt.bits[cb][i] = bits;
 +        }
 +    }
 +    for (int q = 0; q < 17; q++)
@@ -1069,14 +1080,27 @@ index 0000000..70518b3
 +        qt.esc43[c] = c * cbrtf(c);
 +}
 +
-+typedef struct Quant {
-+    DECLARE_ALIGNED(32, int,   idx)[QMAX / 2];   ///< codebook index of each pair or group of four
-+    DECLARE_ALIGNED(32, int,   extra)[QMAX / 2]; ///< escape bits of each pair
-+    DECLARE_ALIGNED(32, float, rd)[QMAX / 2];    ///< squared error of each pair or group of four
-+    DECLARE_ALIGNED(32, float, qv)[QMAX];        ///< magnitudes as a decoder will see them
-+} Quant;
-+
 +#define ABS8(x) _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)))
++
++/** What sets one codebook apart from another */
++typedef struct BookShape {
++    float   maxval;
++    int32_t weights;   ///< of both values of a pair in the index, 16 bits each
++    int32_t weights2;  ///< of both pairs of a group of four
++    int32_t offset;    ///< makes the index of a signed codebook positive
++    int32_t signs;     ///< sign bit, if the codebook has signs
++} BookShape;
++
++static const BookShape shapes[12] = {
++#define SHAPE(max, range, is_signed, weights2) \
++    { max, range | 1 << 16, weights2, (is_signed) ? 40 : 0, (is_signed) ? INT32_MIN : 0 }
++    [1]  = SHAPE(1,  3,  1, 9 | 1 << 16), [2]  = SHAPE(1,  3,  1, 9 | 1 << 16),
++    [3]  = SHAPE(2,  3,  0, 9 | 1 << 16), [4]  = SHAPE(2,  3,  0, 9 | 1 << 16),
++    [5]  = SHAPE(4,  9,  1, 0),           [6]  = SHAPE(4,  9,  1, 0),
++    [7]  = SHAPE(7,  8,  0, 0),           [8]  = SHAPE(7,  8,  0, 0),
++    [9]  = SHAPE(12, 13, 0, 0),           [10] = SHAPE(12, 13, 0, 0),
++    [11] = SHAPE(16, 17, 0, 0),
++};
 +
 +/** Scale and round eight magnitudes, as quantize_bands() does. */
 +static av_always_inline __m256i quant8(const float *scaled, __m256 Q34, __m256 round, __m256 maxval)
@@ -1099,165 +1123,42 @@ index 0000000..70518b3
 +    return _mm256_sub_epi32(_mm256_srli_epi32(e, 23), _mm256_set1_epi32(127));
 +}
 +
-+static av_always_inline int sum8(__m256i v)
++static av_always_inline float hsum8(__m256 v)
 +{
-+    __m128i x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
-+    x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0x4e));
-+    return _mm_cvtsi128_si32(_mm_add_epi32(x, _mm_shuffle_epi32(x, 0xb1)));
++    __m128 x = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
++    x = _mm_add_ps(x, _mm_movehl_ps(x, x));
++    return _mm_cvtss_f32(_mm_add_ss(x, _mm_movehdup_ps(x)));
 +}
 +
-+/**
-+ * Codebook indices of one band, and the escape bits.
-+ * May read and write up to 12 values behind the band.
-+ */
-+static av_always_inline int quant_index(Quant *z, const float *in, const float *scaled, int size,
-+                                        int scale_idx, const int cb, const int is_signed,
-+                                        const int is_pair, const int is_esc)
++/** Codebook indices of eight values: four pairs, or two groups of four in the low half. */
++static av_always_inline __m128i index8(__m256i q, const float *in, const BookShape *b, const int is_pair)
 +{
-+    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
-+    const int range    = is_pair ? aac_cb_range[cb] : 3;
-+    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
-+    const __m256 round = _mm256_set1_ps(ROUND_STANDARD);
-+    const __m256 maxv  = _mm256_set1_ps(aac_cb_maxval[cb]);
-+    const __m256i mul  = _mm256_set1_epi32(range | 1 << 16);
-+    const __m256i mul2 = _mm256_set1_epi32(9 | 1 << 16);
-+    const __m256i off  = _mm256_set1_epi32(!is_signed ? 0 : is_pair ? 4 * 10 : 40);
-+    __m256i total = _mm256_setzero_si256();
-+
-+    for (int i = 0; i < size; i += 16) {
-+        __m256i a = quant8(scaled + i,     Q34, round, maxv);
-+        __m256i b = quant8(scaled + i + 8, Q34, round, maxv);
-+        __m256i x;
-+        if (is_signed) {
-+            a = _mm256_sign_epi32(a, _mm256_castps_si256(_mm256_loadu_ps(in + i)));
-+            b = _mm256_sign_epi32(b, _mm256_castps_si256(_mm256_loadu_ps(in + i + 8)));
-+        }
-+        x = _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xd8);
-+        x = _mm256_madd_epi16(x, mul);
-+        if (is_pair) {
-+            _mm256_store_si256((__m256i *)(z->idx + i / 2), _mm256_add_epi32(x, off));
-+        } else {
-+            x = _mm256_permute4x64_epi64(_mm256_packs_epi32(x, x), 0xd8);
-+            x = _mm256_add_epi32(_mm256_madd_epi16(x, mul2), off);
-+            _mm_store_si128((__m128i *)(z->idx + i / 4), _mm256_castsi256_si128(x));
-+        }
-+        if (is_esc) {
-+            const __m256i sixteen = _mm256_set1_epi32(16);
-+            __m256i ea = _mm256_cmpeq_epi32(a, sixteen), eb = _mm256_cmpeq_epi32(b, sixteen);
-+            __m256i e  = _mm256_setzero_si256();
-+            if (!_mm256_testz_si256(_mm256_or_si256(ea, eb), _mm256_or_si256(ea, eb))) {
-+                const __m256 Q  = _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]);
-+                const __m256 IQ = _mm256_set1_ps(ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512]);
-+                const __m256 clipped = _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ);
-+                const __m256i three  = _mm256_set1_epi32(3), most = _mm256_set1_epi32(21);
-+                __m256 ta = ABS8(_mm256_loadu_ps(in + i)), tb = ABS8(_mm256_loadu_ps(in + i + 8));
-+                __m256i la = log2_8(escape8(ta, Q, round)), lb = log2_8(escape8(tb, Q, round));
-+                la = _mm256_sub_epi32(_mm256_add_epi32(la, la), three);
-+                lb = _mm256_sub_epi32(_mm256_add_epi32(lb, lb), three);
-+                la = _mm256_blendv_epi8(la, most, _mm256_castps_si256(_mm256_cmp_ps(ta, clipped, _CMP_GE_OQ)));
-+                lb = _mm256_blendv_epi8(lb, most, _mm256_castps_si256(_mm256_cmp_ps(tb, clipped, _CMP_GE_OQ)));
-+                e  = _mm256_hadd_epi32(_mm256_and_si256(la, ea), _mm256_and_si256(lb, eb));
-+                e  = _mm256_permute4x64_epi64(e, 0xd8);
-+                if (i + 16 > size) // only pairs of this band count
-+                    e = _mm256_and_si256(e, _mm256_cmpgt_epi32(_mm256_set1_epi32((size - i) / 2),
-+                                                              _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
-+                total = _mm256_add_epi32(total, e);
-+            }
-+            _mm256_store_si256((__m256i *)(z->extra + i / 2), e);
-+        }
-+    }
-+    return is_esc ? sum8(total) : 0;
-+}
-+
-+static av_always_inline int index_band(Quant *z, const float *in, const float *scaled, int size,
-+                                       int scale_idx, int cb)
-+{
-+    switch (cb) {
-+    case 1: case 2:  return quant_index(z, in, scaled, size, scale_idx, 1,  1, 0, 0);
-+    case 3: case 4:  return quant_index(z, in, scaled, size, scale_idx, 3,  0, 0, 0);
-+    case 5: case 6:  return quant_index(z, in, scaled, size, scale_idx, 5,  1, 1, 0);
-+    case 7: case 8:  return quant_index(z, in, scaled, size, scale_idx, 7,  0, 1, 0);
-+    case 9: case 10: return quant_index(z, in, scaled, size, scale_idx, 9,  0, 1, 0);
-+    default:         return quant_index(z, in, scaled, size, scale_idx, 11, 0, 1, 1);
-+    }
-+}
-+
-+/** Number of bits that a band takes. */
-+static av_unused int band_bits(const float *in, const float *scaled, int size, int scale_idx, int cb)
-+{
-+    Quant z;
-+    const uint8_t *tab = qt.bits[cb];
-+    const int n = cb < 5 ? size / 4 : size / 2;
-+    int bits;
-+
-+    if (!cb || cb >= RESERVED_BT)
-+        return 0;
-+    bits = index_band(&z, in, scaled, size, scale_idx, cb);
-+    for (int i = 0; i < n; i++)
-+        bits += tab[z.idx[i]];
-+    return bits;
++    __m128i x;
++    // the sign of the input, or plus for a codebook without signs
++    __m256i sign = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(in)), _mm256_set1_epi32(b->signs));
++    q = _mm256_sign_epi32(q, _mm256_or_si256(sign, _mm256_set1_epi32(1)));
++    x = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
++    x = _mm_madd_epi16(x, _mm_set1_epi32(b->weights));
++    if (!is_pair)
++        x = _mm_madd_epi16(_mm_packs_epi32(x, x), _mm_set1_epi32(b->weights2));
++    return _mm_add_epi32(x, _mm_set1_epi32(b->offset));
 +}
 +
 +/** Puts the magnitudes of escaped values (mask `e`) among the others. */
-+static av_noinline __m256 escape_values(__m256 v, __m256 t, __m256i e, __m256 IQ, int q_idx)
++static av_noinline __m256 escape_values(__m256 v, __m256i value, __m256i e, __m256 is_clipped, __m256 IQ)
 +{
-+    const __m256 clipped = _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ);
 +    DECLARE_ALIGNED(32, int, c)[8];
 +    DECLARE_ALIGNED(32, float, w)[8] = { 0 };
 +    __m256 x;
 +
-+    _mm256_store_si256((__m256i *)c, escape8(t, _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]),
-+                                             _mm256_set1_ps(ROUND_STANDARD)));
++    _mm256_store_si256((__m256i *)c, value);
 +    for (int mask = _mm256_movemask_ps(_mm256_castsi256_ps(e)); mask; mask &= mask - 1) {
 +        int j = ff_ctz(mask);
 +        w[j]  = qt.esc43[c[j]];
 +    }
 +    x = _mm256_mul_ps(_mm256_load_ps(w), IQ);
-+    x = _mm256_blendv_ps(x, clipped, _mm256_cmp_ps(t, clipped, _CMP_GE_OQ));
++    x = _mm256_blendv_ps(x, _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ), is_clipped);
 +    return _mm256_blendv_ps(v, x, _mm256_castsi256_ps(e));
-+}
-+
-+/** Magnitudes after quantization with a codebook, and their distance from the input. */
-+static av_always_inline void dequant_band(Quant *z, const float *in, const float *scaled, int size,
-+                                          int scale_idx, int cb, int want_error)
-+{
-+    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
-+    const float IQ1    = ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512];
-+    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
-+    const __m256 IQ    = _mm256_set1_ps(IQ1);
-+    const __m256 round = _mm256_set1_ps(ROUND_STANDARD);
-+    const __m256 maxv  = _mm256_set1_ps(aac_cb_maxval[cb]);
-+    const __m256 low   = _mm256_mul_ps(_mm256_load_ps(qt.pow43), IQ);
-+    const __m256 high  = _mm256_mul_ps(_mm256_load_ps(qt.pow43 + 8), IQ);
-+
-+    for (int i = 0; i < size; i += 8) {
-+        __m256 t  = ABS8(_mm256_loadu_ps(in + i)), v, d;
-+        __m256i q = quant8(scaled + i, Q34, round, maxv);
-+        v = _mm256_permutevar8x32_ps(low, q);
-+        if (cb >= 9) {
-+            __m256 h = _mm256_permutevar8x32_ps(high, q);
-+            v = _mm256_blendv_ps(v, h, _mm256_castsi256_ps(_mm256_slli_epi32(q, 28)));
-+            if (cb == ESC_BT) {
-+                __m256i e = _mm256_cmpeq_epi32(q, _mm256_set1_epi32(16));
-+                if (!_mm256_testz_si256(e, e))
-+                    v = escape_values(v, t, e, IQ, q_idx);
-+            }
-+        }
-+        _mm256_store_ps(z->qv + i, v);
-+        if (!want_error)
-+            continue;
-+        d = _mm256_sub_ps(t, v);
-+        d = _mm256_mul_ps(d, d);
-+        if (cb >= 5) {
-+            d = _mm256_hadd_ps(d, d);
-+            _mm_store_ps(z->rd + i / 2, _mm_movelh_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1)));
-+        } else {
-+            __m128 a = _mm256_castps256_ps128(d), b = _mm256_extractf128_ps(d, 1);
-+            __m128 c = _mm_unpacklo_ps(a, b), e = _mm_unpackhi_ps(a, b);
-+            c = _mm_add_ps(_mm_add_ps(_mm_add_ps(c, _mm_movehl_ps(c, c)), e), _mm_movehl_ps(e, e));
-+            _mm_storel_pi((__m64 *)(z->rd + i / 4), c);
-+        }
-+    }
 +}
 +
 +static av_always_inline float band_energy_sum(const float *v, int size)
@@ -1268,105 +1169,168 @@ index 0000000..70518b3
 +    return sum;
 +}
 +
-+/** Energy of a band after quantization. */
-+static av_unused float band_qenergy(const float *in, const float *scaled, int size, int scale_idx, int cb)
-+{
-+    Quant z;
-+    if (!cb || cb >= RESERVED_BT)
-+        return 0.0f;
-+    dequant_band(&z, in, scaled, size, scale_idx, cb, 0);
-+    return band_energy_sum(z.qv, size);
-+}
++typedef struct BandCost {
++    int   bits;
++    float cost;     ///< exact: squared error times lambda plus bits, in the order of the C code
++    float dist;     ///< rough: squared error, added up in any order
++    float energy;   ///< exact or rough: energy after quantization
++} BandCost;
 +
-+/** quantize_band_cost() without a limit. */
-+static float band_cost(const float *in, const float *scaled, int size, int scale_idx, int cb,
-+                       const float lambda, int *bits, float *energy)
-+{
-+    Quant z;
-+    const int n = cb < 5 ? size / 4 : size / 2;
-+    const uint8_t *tab = qt.bits[cb];
-+    const float *ftab  = qt.fbits[cb];
-+    float cost = 0.0f;
-+    int sum;
-+
-+    if (!cb || cb >= RESERVED_BT) {
-+        if (bits)
-+            *bits = 0;
-+        if (energy)
-+            *energy = 0.0f;
-+        return band_energy_sum(in, size) * lambda;
-+    }
-+    sum = index_band(&z, in, scaled, size, scale_idx, cb);
-+    dequant_band(&z, in, scaled, size, scale_idx, cb, 1);
-+    if (cb == ESC_BT) {
-+        for (int i = 0; i < n; i++) {
-+            int b = tab[z.idx[i]];
-+            cost += z.rd[i] * lambda + (float)(b + z.extra[i]);
-+            sum  += b;
-+        }
-+    } else {
-+        for (int i = 0; i < n; i++) {
-+            cost += z.rd[i] * lambda + ftab[z.idx[i]];
-+            sum  += tab[z.idx[i]];
-+        }
-+    }
-+    if (bits)
-+        *bits = sum;
-+    if (energy)
-+        *energy = band_energy_sum(z.qv, size);
-+    return cost;
-+}
-+
-+static av_always_inline float hsum8(__m256 v)
-+{
-+    __m128 x = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-+    x = _mm_add_ps(x, _mm_movehl_ps(x, x));
-+    return _mm_cvtss_f32(_mm_add_ss(x, _mm_movehdup_ps(x)));
-+}
++#define WANT_BITS   1
++#define WANT_ROUGH  2
++#define WANT_COST   4
++#define WANT_ENERGY 8
 +
 +/**
-+ * Squared error and energy of a band after quantization, added up in any order: near the sums of
-+ * band_cost(), but not the same in the last digits.
++ * Quantize a band, and add up what is asked for.
++ * May read up to 4 values behind the band.
 + */
-+static av_always_inline void rough_dist(const float *in, const float *scaled, int size, int scale_idx,
-+                                        const int cb, float *dist, float *energy)
++static av_always_inline BandCost quantize_band(const float *in, const float *scaled, int size,
++                                               int scale_idx, int cb, float lambda, const int want,
++                                               const int is_pair, const int is_high, const int is_esc)
 +{
 +    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
 +    const float IQ1    = ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512];
++    const BookShape *b = &shapes[cb];
++    const uint8_t *tab = qt.bits[cb];
 +    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
 +    const __m256 IQ    = _mm256_set1_ps(IQ1);
 +    const __m256 round = _mm256_set1_ps(ROUND_STANDARD);
-+    const __m256 maxv  = _mm256_set1_ps(aac_cb_maxval[cb]);
++    const __m256 maxv  = _mm256_set1_ps(b->maxval);
 +    const __m256 low   = _mm256_mul_ps(_mm256_load_ps(qt.pow43), IQ);
 +    const __m256 high  = _mm256_mul_ps(_mm256_load_ps(qt.pow43 + 8), IQ);
 +    __m256 sum = _mm256_setzero_ps(), sum2 = sum;
++    BandCost r = { 0 };
 +
 +    for (int i = 0; i < size; i += 8) {
-+        __m256 t  = ABS8(_mm256_loadu_ps(in + i)), v, d;
-+        __m256i q = quant8(scaled + i, Q34, round, maxv);
-+        v = _mm256_permutevar8x32_ps(low, q);
-+        if (cb >= 9) {
-+            __m256 h = _mm256_permutevar8x32_ps(high, q);
-+            v = _mm256_blendv_ps(v, h, _mm256_castsi256_ps(_mm256_slli_epi32(q, 28)));
-+            if (cb == ESC_BT) {
-+                __m256i e = _mm256_cmpeq_epi32(q, _mm256_set1_epi32(16));
-+                if (!_mm256_testz_si256(e, e))
-+                    v = escape_values(v, t, e, IQ, q_idx);
++        const int n = FFMIN(size - i, 8) >> (is_pair ? 1 : 2);
++        __m256  t   = ABS8(_mm256_loadu_ps(in + i));
++        __m256i q   = quant8(scaled + i, Q34, round, maxv);
++        __m256i esc = _mm256_setzero_si256(), c = esc;
++        __m256  clipped = _mm256_setzero_ps();
++        DECLARE_ALIGNED(16, int, idx)[4];
++        DECLARE_ALIGNED(16, int, extra)[4] = { 0 };
++        int any_esc = 0;
++
++        if (is_esc) {
++            esc     = _mm256_cmpeq_epi32(q, _mm256_set1_epi32(16));
++            any_esc = !_mm256_testz_si256(esc, esc);
++            if (unlikely(any_esc)) {
++                clipped = _mm256_cmp_ps(t, _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ), _CMP_GE_OQ);
++                c       = escape8(t, _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round);
 +            }
 +        }
-+        d = _mm256_sub_ps(t, v);
-+        d = _mm256_mul_ps(d, d);
-+        v = _mm256_mul_ps(v, v);
-+        if (size - i == 4) {
-+            const __m256 half = _mm256_castsi256_ps(_mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0));
-+            d = _mm256_and_ps(d, half);
-+            v = _mm256_and_ps(v, half);
++        if (want & (WANT_BITS | WANT_COST)) {
++            _mm_store_si128((__m128i *)idx, index8(q, in + i, b, is_pair));
++            if (is_esc && unlikely(any_esc)) {
++                __m256i l = log2_8(c);
++                l = _mm256_sub_epi32(_mm256_add_epi32(l, l), _mm256_set1_epi32(3));
++                l = _mm256_blendv_epi8(l, _mm256_set1_epi32(21), _mm256_castps_si256(clipped));
++                l = _mm256_and_si256(l, esc);
++                _mm_store_si128((__m128i *)extra, _mm_hadd_epi32(_mm256_castsi256_si128(l),
++                                                                 _mm256_extracti128_si256(l, 1)));
++                for (int j = 0; j < n; j++)
++                    r.bits += extra[j];
++            }
++            r.bits += tab[idx[0]];
++            if (n > 1)
++                r.bits += tab[idx[1]];
++            if (n > 2)
++                r.bits += tab[idx[2]] + tab[idx[3]];
 +        }
-+        sum  = _mm256_add_ps(sum, d);
-+        sum2 = _mm256_add_ps(sum2, v);
++        if (want & (WANT_ROUGH | WANT_COST | WANT_ENERGY)) {
++            __m256 v = _mm256_permutevar8x32_ps(low, q), d;
++            if (is_high) {
++                __m256 h = _mm256_permutevar8x32_ps(high, q);
++                v = _mm256_blendv_ps(v, h, _mm256_castsi256_ps(_mm256_slli_epi32(q, 28)));
++            }
++            if (is_esc && unlikely(any_esc))
++                v = escape_values(v, c, esc, clipped, IQ);
++            d = _mm256_sub_ps(t, v);
++            d = _mm256_mul_ps(d, d);
++            v = _mm256_mul_ps(v, v);
++            if (want & WANT_ROUGH) {
++                if (size - i == 4) {
++                    const __m256 half = _mm256_castsi256_ps(_mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0));
++                    d = _mm256_and_ps(d, half);
++                    v = _mm256_and_ps(v, half);
++                }
++                sum  = _mm256_add_ps(sum, d);
++                sum2 = _mm256_add_ps(sum2, v);
++            }
++            if (want & WANT_COST) {
++                DECLARE_ALIGNED(16, float, rd)[4];
++                if (is_pair) {
++                    _mm_store_ps(rd, _mm_hadd_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1)));
++                } else {
++                    __m128 x = _mm256_castps256_ps128(d), y = _mm256_extractf128_ps(d, 1);
++                    __m128 z = _mm_unpacklo_ps(x, y), w = _mm_unpackhi_ps(x, y);
++                    _mm_store_ps(rd, _mm_add_ps(_mm_add_ps(_mm_add_ps(z, _mm_movehl_ps(z, z)), w), _mm_movehl_ps(w, w)));
++                }
++                for (int j = 0; j < n; j++)
++                    r.cost += rd[j] * lambda + (float)(tab[idx[j]] + extra[j]);
++            }
++            if (want & WANT_ENERGY) {
++                DECLARE_ALIGNED(32, float, e)[8];
++                _mm256_store_ps(e, v);
++                for (int j = 0; j < FFMIN(size - i, 8); j++)
++                    r.energy += e[j];
++            }
++        }
 +    }
-+    *dist   += hsum8(sum);
-+    *energy += hsum8(sum2);
++    if (want & WANT_ROUGH) {
++        r.dist   = hsum8(sum);
++        r.energy = hsum8(sum2);
++    }
++    return r;
++}
++
++static av_always_inline BandCost quantize_band_any(const float *in, const float *scaled, int size,
++                                                   int scale_idx, int cb, float lambda, const int want)
++{
++    if (cb < 5)
++        return quantize_band(in, scaled, size, scale_idx, cb, lambda, want, 0, 0, 0);
++    if (cb < 9)
++        return quantize_band(in, scaled, size, scale_idx, cb, lambda, want, 1, 0, 0);
++    if (cb < ESC_BT)
++        return quantize_band(in, scaled, size, scale_idx, cb, lambda, want, 1, 1, 0);
++    return quantize_band(in, scaled, size, scale_idx, cb, lambda, want, 1, 1, 1);
++}
++
++/** Number of bits that a band takes. */
++static av_unused int band_bits(const float *in, const float *scaled, int size, int scale_idx, int cb)
++{
++    if (!cb || cb >= RESERVED_BT)
++        return 0;
++    return quantize_band_any(in, scaled, size, scale_idx, cb, 1.0f, WANT_BITS).bits;
++}
++
++/** Bits, and about the error and the energy. */
++static av_unused BandCost band_rough(const float *in, const float *scaled, int size, int scale_idx, int cb)
++{
++    return quantize_band_any(in, scaled, size, scale_idx, cb, 1.0f, WANT_BITS | WANT_ROUGH);
++}
++
++/** Energy of a band after quantization. */
++static av_unused float band_qenergy(const float *in, const float *scaled, int size, int scale_idx, int cb)
++{
++    if (!cb || cb >= RESERVED_BT)
++        return 0.0f;
++    return quantize_band_any(in, scaled, size, scale_idx, cb, 1.0f, WANT_ENERGY).energy;
++}
++
++/** quantize_band_cost() without a limit. */
++static av_noinline float band_cost(const float *in, const float *scaled, int size, int scale_idx, int cb,
++                                   const float lambda, int *bits)
++{
++    BandCost r = { 0 };
++    if (!cb || cb >= RESERVED_BT)
++        r.cost = band_energy_sum(in, size) * lambda;
++    else
++        r = quantize_band_any(in, scaled, size, scale_idx, cb, lambda, WANT_BITS | WANT_COST);
++    if (bits)
++        *bits = r.bits;
++    return r.cost;
 +}
 +
 +static av_always_inline float rough_energy(const float *in, int size)
@@ -1383,17 +1347,6 @@ index 0000000..70518b3
 +        sum = _mm256_add_ps(sum, _mm256_mul_ps(x, x));
 +    }
 +    return hsum8(sum);
-+}
-+
-+static av_always_inline void rough_band(const float *in, const float *scaled, int size, int scale_idx,
-+                                        int cb, float *dist, float *energy)
-+{
-+    if (cb < 9)
-+        rough_dist(in, scaled, size, scale_idx, cb, dist, energy);
-+    else if (cb < ESC_BT)
-+        rough_dist(in, scaled, size, scale_idx, 9, dist, energy);
-+    else
-+        rough_dist(in, scaled, size, scale_idx, ESC_BT, dist, energy);
 +}
 +
 +/* Tables of logf() and expf() in Arm Optimized Routines, as in glibc since 2.27.
