@@ -101,6 +101,7 @@ pub struct Kernels {
     context: gst::glib::Object,
     module: Handle,
     scale: Handle,
+    deinterlace: Handle,
 }
 
 // SAFETY: CUDA functions may be called from any thread that made the context current, which
@@ -117,18 +118,28 @@ impl Kernels {
             context,
             module: ptr::null_mut(),
             scale: ptr::null_mut(),
+            deinterlace: ptr::null_mut(),
         };
-        let (mut module, mut scale) = (ptr::null_mut(), ptr::null_mut());
-        // SAFETY: the source is text that ends in zero, and the results are valid for writes.
+        let mut module = ptr::null_mut();
+        // SAFETY: the source is text that ends in zero, and the result is valid for writes.
         kernels.in_context(|f| unsafe {
             let loaded = (f.CuModuleLoadData)(&mut module, SOURCE.as_ptr().cast());
-            check("loading the kernels", loaded)?;
-            let found = (f.CuModuleGetFunction)(&mut scale, module, c"scale".as_ptr());
-            check("finding a kernel", found)
+            check("loading the kernels", loaded)
         })?;
         kernels.module = module;
-        kernels.scale = scale;
+        kernels.scale = kernels.find(c"scale")?;
+        kernels.deinterlace = kernels.find(c"deinterlace")?;
         Ok(Arc::new(kernels))
+    }
+
+    fn find(&self, name: &CStr) -> Result<Handle> {
+        let mut kernel = ptr::null_mut();
+        // SAFETY: `name` is a C string, and the result is valid for writes.
+        self.in_context(|f| unsafe {
+            let found = (f.CuModuleGetFunction)(&mut kernel, self.module, name.as_ptr());
+            check("finding a kernel", found)
+        })?;
+        Ok(kernel)
     }
 
     fn in_context<T>(&self, run: impl FnOnce(&Functions) -> Result<T>) -> Result<T> {
@@ -198,23 +209,14 @@ impl Kernels {
         input: &gst::BufferRef,
         output: &mut gst::BufferRef,
         planes: &[PlaneScale],
-        scaled: &Event,
+        done: &Event,
     ) -> Result<()> {
-        let input = Picture::map(&self.functions, input, gst::ffi::GST_MAP_READ)?;
-        let output = Picture::map(&self.functions, output, gst::ffi::GST_MAP_WRITE)?;
-        // The queue of the input also holds the next use of its memory, by the decoder, which
-        // must come after this one. The queue of the output gets to wait for the result.
-        let queue = if input.queue.is_null() {
-            output.queue
-        } else {
-            input.queue
-        };
-        self.in_context(|f| {
+        self.run(input, output, done, |f, queue, input, output| {
             for (index, plane) in planes.iter().enumerate() {
                 let (mut from, mut from_pitch) = input.plane(index);
                 let (mut to, mut to_pitch) = output.plane(index);
                 let mut p = *plane;
-                let mut arguments: [Handle; 14] = [
+                let arguments = &mut [
                     (&raw mut from).cast(),
                     (&raw mut from_pitch).cast(),
                     (&raw mut to).cast(),
@@ -230,39 +232,108 @@ impl Kernels {
                     (&raw mut p.weight_y).cast(),
                     (&raw mut p.rows_first).cast(),
                 ];
-                let blocks = [p.width, p.height].map(|size| size.unsigned_abs());
-                // SAFETY: the arguments have the number and types that `kernels.c` declares.
-                let launched = unsafe {
-                    (f.CuLaunchKernel)(
-                        self.scale,
-                        blocks[0].div_ceil(BLOCK[0]),
-                        blocks[1].div_ceil(BLOCK[1]),
-                        1,
-                        BLOCK[0],
-                        BLOCK[1],
-                        1,
-                        0,
-                        queue,
-                        arguments.as_mut_ptr(),
-                        ptr::null_mut(),
-                    )
-                };
-                check("scaling", launched)?;
+                // SAFETY: these are the arguments that `kernels.c` declares.
+                unsafe { launch(f, self.scale, [plane.width, plane.height], queue, arguments)? };
             }
+            Ok(())
+        })
+    }
+
+    /// Makes one progressive NV12 picture from the field with lines `parity`, zero being the top.
+    pub fn deinterlace(
+        &self,
+        input: &gst::BufferRef,
+        output: &mut gst::BufferRef,
+        (width, height): (u32, u32),
+        parity: u32,
+        done: &Event,
+    ) -> Result<()> {
+        self.run(input, output, done, |f, queue, input, output| {
+            for (index, height) in [height, height.div_ceil(2)].into_iter().enumerate() {
+                let (mut from, mut from_pitch) = input.plane(index);
+                let (mut to, mut to_pitch) = output.plane(index);
+                // Both planes have `width` bytes per line: color has half the pixels, twice.
+                let (mut width, mut height) = (width as c_int, height as c_int);
+                let mut parity = parity as c_int;
+                let size = [width, height];
+                let arguments = &mut [
+                    (&raw mut from).cast(),
+                    (&raw mut from_pitch).cast(),
+                    (&raw mut to).cast(),
+                    (&raw mut to_pitch).cast(),
+                    (&raw mut width).cast(),
+                    (&raw mut height).cast(),
+                    (&raw mut parity).cast(),
+                ];
+                // SAFETY: these are the arguments that `kernels.c` declares.
+                unsafe { launch(f, self.deinterlace, size, queue, arguments)? };
+            }
+            Ok(())
+        })
+    }
+
+    /// Lets `work` queue what reads `input` and writes `output`, and puts it in order with what
+    /// else happens to both. `done` is a mark for this purpose that the caller uses again.
+    fn run(
+        &self,
+        input: &gst::BufferRef,
+        output: &mut gst::BufferRef,
+        done: &Event,
+        work: impl FnOnce(&Functions, Handle, &Picture, &Picture) -> Result<()>,
+    ) -> Result<()> {
+        let input = Picture::map(&self.functions, input, gst::ffi::GST_MAP_READ)?;
+        let output = Picture::map(&self.functions, output, gst::ffi::GST_MAP_WRITE)?;
+        // The queue of the input also holds the next use of its memory, by the decoder, which
+        // must come after this one. The queue of the output gets to wait for the result.
+        let queue = if input.queue.is_null() {
+            output.queue
+        } else {
+            input.queue
+        };
+        self.in_context(|f| {
+            work(f, queue, &input, &output)?;
             // SAFETY: the event and both queues belong to this context.
             unsafe {
                 if input.queue.is_null() || output.queue.is_null() {
-                    return check("waiting for the scaler", (f.CuStreamSynchronize)(queue));
+                    return check("waiting", (f.CuStreamSynchronize)(queue));
                 }
                 if input.queue == output.queue {
                     return Ok(());
                 }
-                check("marking", (f.CuEventRecord)(scaled.handle, queue))?;
-                let waits = (f.cuStreamWaitEvent)(output.queue, scaled.handle, 0);
+                check("marking", (f.CuEventRecord)(done.handle, queue))?;
+                let waits = (f.cuStreamWaitEvent)(output.queue, done.handle, 0);
                 check("ordering", waits)
             }
         })
     }
+}
+
+/// Queues one run of `kernel` with one thread per element of `size`.
+///
+/// # Safety
+/// `arguments` must point to what the kernel declares, in number, order and type.
+unsafe fn launch(
+    f: &Functions,
+    kernel: Handle,
+    size: [c_int; 2],
+    queue: Handle,
+    arguments: &mut [Handle],
+) -> Result<()> {
+    let blocks = |index: usize| size[index].unsigned_abs().div_ceil(BLOCK[index]);
+    let launched = (f.CuLaunchKernel)(
+        kernel,
+        blocks(0),
+        blocks(1),
+        1,
+        BLOCK[0],
+        BLOCK[1],
+        1,
+        0,
+        queue,
+        arguments.as_mut_ptr(),
+        ptr::null_mut(),
+    );
+    check("starting a kernel", launched)
 }
 
 impl Drop for Kernels {

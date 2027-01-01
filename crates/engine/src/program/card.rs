@@ -15,9 +15,11 @@ use gstreamer_app as gst_app;
 
 use crate::program::encoder;
 use cuda::Kernels;
+pub use deinterlacer::{Deinterlacer, Fields};
 use scaler::CardScaler;
 
 mod cuda;
+mod deinterlacer;
 mod scaler;
 
 const MEMORY: &str = "memory:CUDAMemory";
@@ -70,8 +72,16 @@ impl Card {
         Some(scaler.ok()?.upcast())
     }
 
-    /// Whether an encoder would take pictures from this card.
+    /// Makes the same pictures as `deinterlace`. None if this card needs the processor for it.
+    pub fn deinterlacer(&self) -> Option<Deinterlacer> {
+        Deinterlacer::new(self.kernels.as_ref()?).ok()
+    }
+
+    /// Whether pictures can stay on this card all the way to an encoder.
     pub fn serves(&self, cfg: &ProgramConfig, profiles: &[&VideoProfile]) -> bool {
+        if cfg.input.video.is_interlaced() && self.kernels.is_none() {
+            return false;
+        }
         let canvas = cfg.input.video.format.resolution;
         profiles.iter().any(|profile| {
             takes_canvas(cfg, profile)
@@ -130,11 +140,11 @@ pub fn takes_canvas(cfg: &ProgramConfig, profile: &VideoProfile) -> bool {
 
 /// Whether this profile can take pictures on the card, scaled there if need be.
 pub fn can_stay_on_card(cfg: &ProgramConfig, profile: &VideoProfile) -> bool {
-    profile.encoder == VideoEncoder::Nvenc && !cfg.input.video.is_interlaced()
+    profile.encoder == VideoEncoder::Nvenc && !cfg.output_interlaced()
 }
 
 /// Worth it when a decoder may leave its pictures on the card and an encoder takes them from
-/// there. Capture cards and the deinterlacer work in main memory.
+/// there. Capture cards deliver to main memory, and so does the program when it keeps fields.
 pub fn is_useful(cfg: &ProgramConfig, profiles: &[&VideoProfile]) -> bool {
     let canvas_format = profiles
         .first()

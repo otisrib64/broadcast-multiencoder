@@ -47,7 +47,7 @@ struct Scale {
     from: Resolution,
     to: Resolution,
     planes: [PlaneScale; 2],
-    scaled: Event,
+    done: Event,
     _tables: Vec<Table>,
 }
 
@@ -85,7 +85,7 @@ impl Scale {
             from,
             to,
             planes,
-            scaled: kernels.event()?,
+            done: kernels.event()?,
             _tables: tables,
         })
     }
@@ -336,7 +336,7 @@ mod imp {
             let scale = self.scale.get().ok_or(gst::FlowError::NotNegotiated)?;
             let scaled = scale
                 .kernels
-                .scale(input, output, &scale.planes, &scale.scaled);
+                .scale(input, output, &scale.planes, &scale.done);
             scaled.map_err(|err| {
                 gst::element_imp_error!(self, gst::StreamError::Failed, ["scale: {err:#}"]);
                 gst::FlowError::Error

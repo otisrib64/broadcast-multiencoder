@@ -8,8 +8,18 @@ use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
 
 use super::PictureReceiver;
-use crate::program::card::is_on_card;
+use crate::program::card::{is_on_card, Deinterlacer, Fields};
 use crate::program::pipeline::lock;
+
+/// How pictures of one format get to the program.
+enum Route {
+    /// As they are.
+    Direct,
+    /// Split into fields on the card.
+    Fields(Deinterlacer, Fields),
+    /// Through the elements after the decoder.
+    Conversion,
+}
 
 /// Hands each picture that needs no conversion to `receive` and keeps it from the elements
 /// after `decoder`, which convert all others. Checked again whenever the format changes.
@@ -19,7 +29,7 @@ pub(super) fn bypass_conversion(
     receive: Arc<PictureReceiver>,
 ) -> Result<()> {
     let canvas = gst_video::VideoInfo::from_caps(canvas).context("canvas layout")?;
-    let checked = Mutex::new(None::<(gst::Caps, bool)>);
+    let checked = Mutex::new(None::<(gst::Caps, Route)>);
     let pad = decoder.static_pad("src").context("decoder source pad")?;
     let (feed, wanted) = (receive.ingest.feed.clone(), canvas.clone());
     pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
@@ -41,27 +51,68 @@ pub(super) fn bypass_conversion(
         let (Some(caps), Some(buffer)) = (pad.current_caps(), info.buffer()) else {
             return gst::PadProbeReturn::Ok;
         };
-        let is_ready = match &mut *lock(&checked) {
-            Some((known, is_ready)) if *known == caps => *is_ready,
-            checked => {
-                let is_ready = is_canvas(&caps, &canvas);
-                *checked = Some((caps.clone(), is_ready));
-                is_ready
+        let mut checked = lock(&checked);
+        let route = match &*checked {
+            Some((known, _)) if *known == caps => checked.as_ref(),
+            _ => {
+                let route = choose_route(&caps, &canvas, &receive);
+                *checked = Some((caps.clone(), route));
+                checked.as_ref()
             }
         };
         let segment = pad.sticky_event::<gst::event::Segment>(0);
-        let Some(segment) = segment.filter(|_| is_ready) else {
+        let (Some((_, route)), Some(segment)) = (route, segment) else {
             return gst::PadProbeReturn::Ok;
         };
-        let sample = gst::Sample::builder()
-            .buffer(buffer)
-            .caps(&caps)
-            .segment(segment.segment())
-            .build();
-        receive.take(&sample);
+        let hand_over = |buffer: &gst::Buffer, caps: &gst::Caps| {
+            let sample = gst::Sample::builder()
+                .buffer(buffer)
+                .caps(caps)
+                .segment(segment.segment())
+                .build();
+            receive.take(&sample);
+        };
+        match route {
+            Route::Direct => hand_over(buffer, &caps),
+            Route::Fields(deinterlacer, fields) => match deinterlacer.split(buffer, fields) {
+                Some(Ok(pictures)) => {
+                    for picture in &pictures {
+                        hand_over(picture, &fields.caps);
+                    }
+                }
+                Some(Err(err)) => {
+                    gst::warning!(gst::CAT_DEFAULT, "Deinterlacing off the card: {err:#}");
+                    *checked = Some((caps, Route::Conversion));
+                    return gst::PadProbeReturn::Ok;
+                }
+                None => return gst::PadProbeReturn::Ok,
+            },
+            Route::Conversion => return gst::PadProbeReturn::Ok,
+        }
         gst::PadProbeReturn::Drop
     });
     Ok(())
+}
+
+fn choose_route(
+    caps: &gst::Caps,
+    canvas: &gst_video::VideoInfo,
+    receiver: &PictureReceiver,
+) -> Route {
+    if !is_canvas(caps, canvas) {
+        return Route::Conversion;
+    }
+    let is_interlaced = gst_video::VideoInfo::from_caps(caps).is_ok_and(|i| i.is_interlaced());
+    if !is_interlaced || !receiver.ingest.deinterlace {
+        return Route::Direct;
+    }
+    let feed = &receiver.ingest.feed;
+    let deinterlacer = feed.card.as_ref().and_then(|card| card.deinterlacer());
+    let prepared = deinterlacer.and_then(|deinterlacer| {
+        let fields = deinterlacer.prepare(caps, |query| feed.offer_buffers(query));
+        Some((deinterlacer, fields.ok()?))
+    });
+    prepared.map_or(Route::Conversion, |(d, fields)| Route::Fields(d, fields))
 }
 
 /// True if conversion would leave every sample as it is. The converter touches them only for
