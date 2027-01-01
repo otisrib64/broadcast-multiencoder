@@ -1,5 +1,27 @@
+diff --git a/libavcodec/aaccoder.c b/libavcodec/aaccoder.c
+index 96915c9..0830b4e 100644
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -275,6 +275,9 @@ float ff_quantize_and_encode_band_cost(struct AACEncContext *s, PutBitContext *p
+                                                  bits, energy);
+ }
+ 
++#if AACENC_AVX2
++#define quantize_and_encode_band quantize_and_encode_band_avx2
++#else
+ static inline void quantize_and_encode_band(struct AACEncContext *s, PutBitContext *pb,
+                                             const float *in, float *out, int size, int scale_idx,
+                                             int cb, const float lambda, int rtz)
+@@ -282,6 +285,7 @@ static inline void quantize_and_encode_band(struct AACEncContext *s, PutBitConte
+     (rtz ? quantize_and_encode_band_cost_rtz_arr : quantize_and_encode_band_cost_arr)[cb](s, pb, in, out, NULL, size, scale_idx, cb,
+                                      lambda, INFINITY, NULL, NULL);
+ }
++#endif
+ 
+ /**
+  * structure used in optimal codebook search
 diff --git a/libavcodec/aacenc.c b/libavcodec/aacenc.c
-index b8df8dc..c2d6fc6 100644
+index b8df8dc..a4777f8 100644
 --- a/libavcodec/aacenc.c
 +++ b/libavcodec/aacenc.c
 @@ -31,6 +31,7 @@
@@ -10,21 +32,58 @@ index b8df8dc..c2d6fc6 100644
  #include "libavutil/libm.h"
  #include "libavutil/float_dsp.h"
  #include "libavutil/mem.h"
-@@ -1264,6 +1265,12 @@ static av_cold int aac_encode_init(AVCodecContext *avctx)
+@@ -856,7 +857,6 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+         chans    = tag == TYPE_CPE ? 2 : 1;
+         cpe      = &s->cpe[i];
+         for (ch = 0; ch < chans; ch++) {
+-            int k;
+             float clip_avoidance_factor;
+             sce = &cpe->ch[ch];
+             ics = &sce->ics;
+@@ -905,12 +905,8 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+             for (w = 0; w < ics->num_windows; w++) {
+                 const float *wbuf = overlap + w * 128;
+                 const int wlen = 2048 / ics->num_windows;
+-                float max = 0;
+-                int j;
+                 /* mdct input is 2 * output */
+-                for (j = 0; j < wlen; j++)
+-                    max = FFMAX(max, fabsf(wbuf[j]));
+-                wi[ch].clipping[w] = max;
++                wi[ch].clipping[w] = s->aacdsp.max_abs(wbuf, wlen);
+             }
+             for (w = 0; w < ics->num_windows; w++) {
+                 if (wi[ch].clipping[w] > CLIP_AVOIDANCE_FACTOR) {
+@@ -928,11 +924,9 @@ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
  
-     /* Coder limitations */
-     s->coder = &ff_aac_coders[s->options.coder];
+             apply_window_and_mdct(s, sce, overlap);
+ 
+-            for (k = 0; k < 1024; k++) {
+-                if (!(fabs(cpe->ch[ch].coeffs[k]) < 1E16)) { // Ensure headroom for energy calculation
+-                    av_log(avctx, AV_LOG_ERROR, "Input contains (near) NaN/+-Inf\n");
+-                    return AVERROR(EINVAL);
+-                }
++            if (!s->aacdsp.is_below(cpe->ch[ch].coeffs, 1E16f, 1024)) { // Ensure headroom for energy calculation
++                av_log(avctx, AV_LOG_ERROR, "Input contains (near) NaN/+-Inf\n");
++                return AVERROR(EINVAL);
+             }
+             avoid_clipping(s, sce);
+         }
+@@ -1294,6 +1288,12 @@ static av_cold int aac_encode_init(AVCodecContext *avctx)
+     s->random_state = 0x1f2e3d4c;
+ 
+     ff_aacenc_dsp_init(&s->aacdsp);
 +#if ARCH_X86_64 && HAVE_INTRINSICS_SSE2
 +    if (!(~av_get_cpu_flags() & (AV_CPU_FLAG_AVX2 | AV_CPU_FLAG_FMA3))) {
-+        ff_aac_coders_init_avx2();
++        ff_aac_coders_init_avx2(&s->aacdsp);
 +        s->coder = &ff_aac_coders_avx2[s->options.coder];
 +    }
 +#endif
  
-     /* M/S introduces horrible artifacts with multichannel files, this is temporary */
-     if (s->channels > 3)
+     ff_af_queue_init(avctx, &s->afq);
+ 
 diff --git a/libavcodec/aacenc.h b/libavcodec/aacenc.h
-index 51a216e..15bc48e 100644
+index 51a216e..6326e1c 100644
 --- a/libavcodec/aacenc.h
 +++ b/libavcodec/aacenc.h
 @@ -155,6 +155,8 @@ typedef struct AACCoefficientsEncoder {
@@ -32,7 +91,7 @@ index 51a216e..15bc48e 100644
  
  extern const AACCoefficientsEncoder ff_aac_coders[];
 +extern const AACCoefficientsEncoder ff_aac_coders_avx2[];
-+void ff_aac_coders_init_avx2(void);
++void ff_aac_coders_init_avx2(struct AACEncDSPContext *dsp);
  
  typedef struct AACQuantizeBandCostCacheEntry {
      float rd;
@@ -61,15 +120,59 @@ index 51a216e..15bc48e 100644
  typedef struct AACPCEInfo {
      AVChannelLayout layout;
      int num_ele[4];                              ///< front, side, back, lfe
-@@ -215,6 +235,8 @@ typedef struct AACEncContext {
+@@ -215,6 +235,9 @@ typedef struct AACEncContext {
      uint16_t quantize_band_cost_cache_generation;
      AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
  
 +    AACTwoLoopCache twoloop_cache;               ///< only used with AVX2
++    const float *scoefs_of;                      ///< coefficients that scoefs holds, only used with AVX2
 +
      AACEncDSPContext aacdsp;
  
      struct {
+diff --git a/libavcodec/aacencdsp.h b/libavcodec/aacencdsp.h
+index d0d86c3..a065497 100644
+--- a/libavcodec/aacencdsp.h
++++ b/libavcodec/aacencdsp.h
+@@ -30,6 +30,8 @@ typedef struct AACEncDSPContext {
+     void (*quant_bands)(int *out, const float *in, const float *scaled,
+                         int size, int is_signed, int maxval, const float Q34,
+                         const float rounding);
++    float (*max_abs)(const float *in, int size);
++    int (*is_below)(const float *in, float limit, int size);
+ } AACEncDSPContext;
+ 
+ void ff_aacenc_dsp_init_riscv(AACEncDSPContext *s);
+@@ -58,10 +60,29 @@ static inline void quantize_bands(int *out, const float *in, const float *scaled
+     }
+ }
+ 
++static inline float max_abs(const float *in, int size)
++{
++    float max = 0;
++    for (int i = 0; i < size; i++)
++        max = FFMAX(max, fabsf(in[i]));
++    return max;
++}
++
++/** Whether every magnitude is below the limit, which no NaN is. */
++static inline int is_below(const float *in, float limit, int size)
++{
++    for (int i = 0; i < size; i++)
++        if (!(fabsf(in[i]) < limit))
++            return 0;
++    return 1;
++}
++
+ static inline void ff_aacenc_dsp_init(AACEncDSPContext *s)
+ {
+     s->abs_pow34   = abs_pow34_v;
+     s->quant_bands = quantize_bands;
++    s->max_abs     = max_abs;
++    s->is_below    = is_below;
+ 
+ #if ARCH_RISCV
+     ff_aacenc_dsp_init_riscv(s);
 diff --git a/libavcodec/x86/Makefile b/libavcodec/x86/Makefile
 index ebf4584..1840695 100644
 --- a/libavcodec/x86/Makefile
@@ -85,10 +188,10 @@ index ebf4584..1840695 100644
  OBJS-$(CONFIG_ALAC_DECODER)            += x86/alacdsp_init.o
 diff --git a/libavcodec/x86/aaccoder_avx2.c b/libavcodec/x86/aaccoder_avx2.c
 new file mode 100644
-index 0000000..bb3c588
+index 0000000..b7e44fb
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_avx2.c
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,81 @@
 +/*
 + * AAC encoder: the coders of aaccoder.c for CPUs with AVX2
 + *
@@ -139,14 +242,203 @@ index 0000000..bb3c588
 +    band_bits(in, scaled, size, scale_idx, cb)
 +
 +#include "aaccoder_twoloop_avx2.h"
++#include "aaccoder_trellis_avx2.h"
 +#include "libavcodec/aaccoder.c"
 +#include "libavcodec/aacenc_is.c"
 +
-+av_cold void ff_aac_coders_init_avx2(void)
++static float max_abs_avx2(const float *in, int size)
++{
++    __m256 max = _mm256_setzero_ps();
++    __m128 x;
++    for (int i = 0; i < size; i += 8)
++        max = _mm256_max_ps(max, ABS8(_mm256_loadu_ps(in + i)));
++    x = _mm_max_ps(_mm256_castps256_ps128(max), _mm256_extractf128_ps(max, 1));
++    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
++    return _mm_cvtss_f32(_mm_max_ss(x, _mm_movehdup_ps(x)));
++}
++
++static int is_below_avx2(const float *in, float limit, int size)
++{
++    __m256 below = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
++    for (int i = 0; i < size; i += 8)
++        below = _mm256_and_ps(below, _mm256_cmp_ps(ABS8(_mm256_loadu_ps(in + i)), _mm256_set1_ps(limit), _CMP_LT_OQ));
++    return _mm256_movemask_ps(below) == 0xff;
++}
++
++av_cold void ff_aac_coders_init_avx2(AACEncDSPContext *dsp)
 +{
 +    static AVOnce once = AV_ONCE_INIT;
 +    ff_thread_once(&once, quant_tables_init);
++    dsp->abs_pow34 = abs_pow34_avx2;
++    dsp->max_abs   = max_abs_avx2;
++    dsp->is_below  = is_below_avx2;
 +}
+diff --git a/libavcodec/x86/aaccoder_trellis_avx2.h b/libavcodec/x86/aaccoder_trellis_avx2.h
+new file mode 100644
+index 0000000..1bd7838
+--- /dev/null
++++ b/libavcodec/x86/aaccoder_trellis_avx2.h
+@@ -0,0 +1,160 @@
++/*
++ * AAC encoder: choice of codebooks and writing of bands for CPUs with AVX2
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * The same choice as in aaccoder_trellis.h. All costs are whole numbers there too, kept as floats,
++ * so integers give the same result.
++ */
++
++#ifndef AVCODEC_X86_AACCODER_TRELLIS_AVX2_H
++#define AVCODEC_X86_AACCODER_TRELLIS_AVX2_H
++#define AVCODEC_AACCODER_TRELLIS_H // takes the place of that file
++
++#define NO_PATH 61450
++
++typedef struct TrellisStep {
++    DECLARE_ALIGNED(32, int, cost)[16];
++    DECLARE_ALIGNED(32, int, prev)[16];
++    DECLARE_ALIGNED(32, int, run)[16];
++} TrellisStep;
++
++static void codebook_trellis_rate(AACEncContext *s, SingleChannelElement *sce,
++                                  int win, int group_len, const float lambda)
++{
++    TrellisStep path[52];
++    const int max_sfb   = sce->ics.max_sfb;
++    const int run_bits  = sce->ics.num_windows == 1 ? 5 : 3;
++    const int run_esc   = (1 << run_bits) - 1;
++    // one more band makes the run value longer
++    const __m256i long1 = _mm256_set1_epi32(run_esc - 1), long2 = _mm256_set1_epi32(2 * run_esc);
++    const __m256i nopath = _mm256_set1_epi32(NO_PATH), one = _mm256_set1_epi32(1);
++    const __m256i states = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
++    int stackrun[52], stackcb[52], stack_len = 0;
++    int next_minbits = 1 << 26, next_mincb = 0;
++    int idx, ppos, count, start = win * 128;
++
++    if (!win) { // stays valid until the channel has been written
++        s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
++        s->scoefs_of = sce->coeffs;
++    }
++    for (int cb = 0; cb < 16; cb++) {
++        path[0].cost[cb] = run_bits + 4;
++        path[0].prev[cb] = -1;
++        path[0].run [cb] = 0;
++    }
++    path[0].cost[15] = NO_PATH;
++    for (int swb = 0; swb < max_sfb; swb++) {
++        const TrellisStep *p = &path[swb];
++        TrellisStep *n = &path[swb + 1];
++        const int band = win*16 + swb, size = sce->ics.swb_sizes[swb];
++        const int is_zero = sce->zeroes[band];
++        const int first = is_zero ? 0 : aac_cb_in_map[sce->band_type[band]];
++        DECLARE_ALIGNED(32, int, bits)[16] = { 0 };
++        const __m256i get = _mm256_set1_epi32(next_minbits + run_bits + 4), from = _mm256_set1_epi32(next_mincb);
++        __m256i best = _mm256_set1_epi32(INT_MAX);
++        __m128i b;
++
++        if (!is_zero && first < 12)
++            for (int w = 0; w < group_len; w++)
++                band_bits_all(&sce->coeffs[start + w*128], &s->scoefs[start + w*128], size,
++                              sce->sf_idx[band], FFMAX(first, 1), bits);
++        for (int i = 0; i < 16; i += 8) {
++            const __m256i cb   = _mm256_add_epi32(states, _mm256_set1_epi32(i));
++            const __m256i run  = _mm256_load_si256((const __m256i *)(p->run + i));
++            const __m256i add  = _mm256_load_si256((const __m256i *)(bits + i));
++            const __m256i jump = _mm256_or_si256(_mm256_cmpeq_epi32(run, long1), _mm256_cmpeq_epi32(run, long2));
++            __m256i stay = _mm256_add_epi32(_mm256_load_si256((const __m256i *)(p->cost + i)), add), cost;
++            __m256i is_new, ok;
++            stay   = _mm256_add_epi32(stay, _mm256_and_si256(jump, _mm256_set1_epi32(run_bits)));
++            cost   = _mm256_add_epi32(get, add);
++            is_new = _mm256_cmpgt_epi32(stay, cost);
++            cost   = _mm256_blendv_epi8(stay, cost, is_new);
++            // a band that is zero has state 0, any other those from its smallest codebook up, and
++            // the special states only if it is of that kind
++            if (is_zero)
++                ok = _mm256_cmpeq_epi32(cb, _mm256_setzero_si256());
++            else
++                ok = _mm256_or_si256(_mm256_and_si256(_mm256_cmpgt_epi32(cb, _mm256_set1_epi32(first - 1)),
++                                                      _mm256_cmpgt_epi32(_mm256_set1_epi32(12), cb)),
++                                     _mm256_cmpeq_epi32(cb, _mm256_set1_epi32(first)));
++            cost = _mm256_blendv_epi8(nopath, cost, ok);
++            _mm256_store_si256((__m256i *)(n->cost + i), cost);
++            _mm256_store_si256((__m256i *)(n->prev + i), _mm256_blendv_epi8(_mm256_set1_epi32(-1),
++                               _mm256_blendv_epi8(cb, from, is_new), ok));
++            _mm256_store_si256((__m256i *)(n->run + i), _mm256_and_si256(ok,
++                               _mm256_blendv_epi8(_mm256_add_epi32(run, one), one, is_new)));
++            // the cheapest, and the first of them if there are more
++            best = _mm256_min_epi32(best, _mm256_or_si256(_mm256_slli_epi32(
++                       _mm256_blendv_epi8(_mm256_set1_epi32(1 << 26), cost, ok), 4), cb));
++        }
++        b = _mm_min_epi32(_mm256_castsi256_si128(best), _mm256_extracti128_si256(best, 1));
++        b = _mm_min_epi32(b, _mm_shuffle_epi32(b, 0x4e));
++        b = _mm_min_epi32(b, _mm_shuffle_epi32(b, 0xb1));
++        next_minbits = _mm_cvtsi128_si32(b) >> 4;
++        next_mincb   = _mm_cvtsi128_si32(b) & 15;
++        start += size;
++    }
++
++    //convert resulting path from backward-linked list
++    idx = 0;
++    for (int cb = 1; cb < CB_TOT_ALL; cb++)
++        if (path[max_sfb].cost[cb] < path[max_sfb].cost[idx])
++            idx = cb;
++    ppos = max_sfb;
++    while (ppos > 0) {
++        int cb = idx;
++        av_assert1(idx >= 0);
++        stackrun[stack_len] = path[ppos].run[cb];
++        stackcb [stack_len] = cb;
++        idx = path[ppos-path[ppos].run[cb]+1].prev[cb];
++        ppos -= path[ppos].run[cb];
++        stack_len++;
++    }
++    //perform actual band info encoding
++    start = 0;
++    for (int i = stack_len - 1; i >= 0; i--) {
++        int cb = aac_cb_out_map[stackcb[i]];
++        put_bits(&s->pb, 4, cb);
++        count = stackrun[i];
++        memset(sce->zeroes + win*16 + start, !cb, count);
++        for (int j = 0; j < count; j++) {
++            sce->band_type[win*16 + start] = cb;
++            start++;
++        }
++        while (count >= run_esc) {
++            put_bits(&s->pb, run_bits, run_esc);
++            count -= run_esc;
++        }
++        put_bits(&s->pb, run_bits, count);
++    }
++}
++
++static void quantize_and_encode_band_avx2(AACEncContext *s, PutBitContext *pb, const float *in, float *out,
++                                          int size, int scale_idx, int cb, const float lambda, int rtz)
++{
++    av_assert2(!out);
++    av_assert2(in >= s->scoefs_of && in < s->scoefs_of + 1024);
++    if (cb && cb < RESERVED_BT)
++        band_encode(pb, in, s->scoefs + (in - s->scoefs_of), size, scale_idx, cb,
++                    rtz && cb == ESC_BT ? ROUND_TO_ZERO : ROUND_STANDARD);
++}
++
++#endif /* AVCODEC_X86_AACCODER_TRELLIS_AVX2_H */
 diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
 new file mode 100644
 index 0000000..3b65a93
@@ -1034,10 +1326,10 @@ index 0000000..3b65a93
 +#endif /* AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H */
 diff --git a/libavcodec/x86/aacenc_avx2.h b/libavcodec/x86/aacenc_avx2.h
 new file mode 100644
-index 0000000..a681a2b
+index 0000000..66e1abd
 --- /dev/null
 +++ b/libavcodec/x86/aacenc_avx2.h
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,602 @@
 +/*
 + * AAC encoder: AVX2 quantization kernels
 + *
@@ -1080,6 +1372,7 @@ index 0000000..a681a2b
 +#include "libavcodec/aacenctab.h"
 +#include "libavcodec/aacenc_utils.h"
 +#include "libavcodec/aactab.h"
++#include "libavcodec/put_bits.h"
 +
 +/** Widest scalefactor band, rounded up to whole vectors. */
 +#define QMAX 112
@@ -1087,7 +1380,14 @@ index 0000000..a681a2b
 +#define likely(x)   __builtin_expect(!!(x), 1)
 +#define unlikely(x) __builtin_expect(!!(x), 0)
 +
++typedef struct QuantCode {
++    uint32_t code;
++    uint32_t len;
++} QuantCode;
++
 +typedef struct QuantTables {
++    QuantCode codes[12][289];           ///< code without signs, per codebook and index
++    QuantCode signs[16][16];            ///< sign bits of up to 4 values, by which are not zero and which are negative
 +    uint8_t bits[12][289];              ///< code length with signs, per codebook and index
 +    DECLARE_ALIGNED(32, float, pow43)[24]; ///< q^(4/3) as the codebook vectors have it
 +    float   esc43[8192];                ///< c * cbrtf(c)
@@ -1106,7 +1406,14 @@ index 0000000..a681a2b
 +            for (int j = 0; j < dim && is_unsigned; j++)
 +                bits += ff_aac_codebook_vectors[cb - 1][i * dim + j] != 0.0f;
 +            qt.bits[cb][i] = bits;
++            qt.codes[cb][i] = (QuantCode) { ff_aac_spectral_codes[cb - 1][i], ff_aac_spectral_bits[cb - 1][i] };
 +        }
++    }
++    for (int i = 0; i < 256; i++) {
++        QuantCode *s = &qt.signs[i >> 4][i & 15];
++        for (int j = 0; j < 4; j++) // the first value goes first
++            if (i >> 4 >> j & 1)
++                *s = (QuantCode) { s->code << 1 | (i >> j & 1), s->len + 1 };
 +    }
 +    for (int q = 0; q < 17; q++)
 +        qt.pow43[q] = ff_aac_codebook_vectors[10][q * 17 * 2];
@@ -1381,6 +1688,105 @@ index 0000000..a681a2b
 +        sum = _mm256_add_ps(sum, _mm256_mul_ps(x, x));
 +    }
 +    return hsum8(sum);
++}
++
++/** Bits of a band with every codebook from `first` up, in the order of the codebooks. */
++static av_unused void band_bits_all(const float *in, const float *scaled, int size, int scale_idx,
++                                    int first, int *bits)
++{
++    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
++    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
++    const __m256 round = _mm256_set1_ps(ROUND_STANDARD);
++    const __m256 maxv  = _mm256_set1_ps(16);
++
++    for (int i = 0; i < size; i += 8) {
++        const int n = FFMIN(size - i, 8);
++        __m256i q = quant8(scaled + i, Q34, round, maxv);
++        __m256i esc = _mm256_cmpeq_epi32(q, _mm256_set1_epi32(16));
++        DECLARE_ALIGNED(16, int, idx)[4];
++        for (int cb = (first - 1) & ~1; cb < 11; cb += 2) { // two codebooks at a time have one shape
++            const BookShape *b = &shapes[cb + 1];
++            const uint8_t *tab = qt.bits[cb + 1], *tab2 = qt.bits[FFMIN(cb + 2, 11)];
++            const __m256i limited = _mm256_min_epi32(q, _mm256_set1_epi32(b->maxval));
++            if (cb < 4) {
++                _mm_store_si128((__m128i *)idx, index8(limited, in + i, b, 0));
++                bits[cb + 1] += tab [idx[0]] + (n > 4 ? tab [idx[1]] : 0);
++                bits[cb + 2] += tab2[idx[0]] + (n > 4 ? tab2[idx[1]] : 0);
++                continue;
++            }
++            _mm_store_si128((__m128i *)idx, index8(limited, in + i, b, 1));
++            bits[cb + 1] += tab[idx[0]] + tab[idx[1]] + (n > 4 ? tab[idx[2]] + tab[idx[3]] : 0);
++            if (cb < 10)
++                bits[cb + 2] += tab2[idx[0]] + tab2[idx[1]] + (n > 4 ? tab2[idx[2]] + tab2[idx[3]] : 0);
++        }
++        if (unlikely(!_mm256_testz_si256(esc, esc))) {
++            const __m256 IQ = _mm256_set1_ps(ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512]);
++            __m256  t = ABS8(_mm256_loadu_ps(in + i));
++            __m256i l = log2_8(escape8(t, _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round));
++            DECLARE_ALIGNED(32, int, x)[8];
++            l = _mm256_sub_epi32(_mm256_add_epi32(l, l), _mm256_set1_epi32(3));
++            l = _mm256_blendv_epi8(l, _mm256_set1_epi32(21), _mm256_castps_si256(
++                    _mm256_cmp_ps(t, _mm256_mul_ps(_mm256_set1_ps(165140.0f), IQ), _CMP_GE_OQ)));
++            _mm256_store_si256((__m256i *)x, _mm256_and_si256(l, esc));
++            for (int j = 0; j < n; j++)
++                bits[ESC_BT] += x[j];
++        }
++    }
++}
++
++/** quantize_and_encode_band() */
++static av_unused void band_encode(PutBitContext *pb, const float *in, const float *scaled, int size,
++                                  int scale_idx, int cb, float rounding)
++{
++    const int q_idx    = POW_SF2_ZERO - scale_idx + SCALE_ONE_POS - SCALE_DIV_512;
++    const int is_pair  = cb >= 5;
++    const BookShape *b = &shapes[cb];
++    const QuantCode *codes = qt.codes[cb];
++    const __m256 Q34   = _mm256_set1_ps(ff_aac_pow34sf_tab[q_idx]);
++    const __m256 round = _mm256_set1_ps(rounding);
++    const __m256 maxv  = _mm256_set1_ps(b->maxval);
++    const int dim      = is_pair ? 2 : 4, mask = (1 << dim) - 1;
++
++    for (int i = 0; i < size; i += 8) {
++        const int n = FFMIN(size - i, 8) / dim;
++        __m256i q = quant8(scaled + i, Q34, round, maxv);
++        DECLARE_ALIGNED(16, int, idx)[4];
++        DECLARE_ALIGNED(32, int, c)[8];
++        int nonzero = 0, negative = 0, escaped = 0;
++        _mm_store_si128((__m128i *)idx, index8(q, in + i, b, is_pair));
++        if (!b->signs) {
++            nonzero  = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(q, _mm256_setzero_si256())));
++            negative = _mm256_movemask_ps(_mm256_loadu_ps(in + i));
++        }
++        if (cb == ESC_BT) {
++            escaped = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(q, _mm256_set1_epi32(16))));
++            if (unlikely(escaped))
++                _mm256_store_si256((__m256i *)c, escape8(ABS8(_mm256_loadu_ps(in + i)),
++                                                         _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round));
++        }
++        for (int j = 0; j < n; j++) {
++            const QuantCode code = codes[idx[j]];
++            const QuantCode sign = qt.signs[nonzero >> j * dim & mask][negative >> j * dim & mask];
++            put_bits(pb, code.len + sign.len, code.code << sign.len | sign.code);
++            if (unlikely(escaped >> j * dim & mask)) {
++                for (int k = j * dim; k < (j + 1) * dim; k++) {
++                    if (escaped >> k & 1) {
++                        const int len = av_log2(c[k]);
++                        put_bits(pb, len - 4 + 1, (1 << (len - 4 + 1)) - 2);
++                        put_sbits(pb, len, c[k]);
++                    }
++                }
++            }
++        }
++    }
++}
++
++static void abs_pow34_avx2(float *out, const float *in, const int size)
++{
++    for (int i = 0; i < size; i += 8) {
++        __m256 a = ABS8(_mm256_loadu_ps(in + i));
++        _mm256_storeu_ps(out + i, _mm256_sqrt_ps(_mm256_mul_ps(a, _mm256_sqrt_ps(a))));
++    }
 +}
 +
 +/* Tables of logf() and expf() in Arm Optimized Routines, as in glibc since 2.27.
