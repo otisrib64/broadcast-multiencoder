@@ -4,7 +4,7 @@
 //! each pipeline by itself, but input sessions and the program are separate pipelines, so one
 //! context is opened here and handed to all of them. It belongs to this process alone.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use bme_core::config::InputType;
@@ -12,9 +12,11 @@ use bme_core::{ProgramConfig, Resolution, VideoEncoder, VideoProfile};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
 
 use crate::program::encoder;
-use cuda::Kernels;
+use crate::program::pipeline::lock;
+use cuda::{Handover, Kernels};
 pub use deinterlacer::{Deinterlacer, Fields};
 use scaler::CardScaler;
 
@@ -75,6 +77,49 @@ impl Card {
     /// Makes the same pictures as `deinterlace`. None if this card needs the processor for it.
     pub fn deinterlacer(&self) -> Option<Deinterlacer> {
         Deinterlacer::new(self.kernels.as_ref()?).ok()
+    }
+
+    /// Lets a decoder write straight into pictures that encoders and kernels can take.
+    /// `query` is its allocation query. False leaves the choice to the decoder.
+    pub fn offer_buffers(&self, query: &mut gst::query::Allocation) -> bool {
+        let (Some(kernels), Some(caps)) = (&self.kernels, query.get_owned().0) else {
+            return false;
+        };
+        let Ok(offer) = kernels.pool(&caps, (0, 0)) else {
+            return false;
+        };
+        query.add_allocation_pool(Some(&offer.pool), offer.size, 0, 0);
+        query.add_allocation_meta::<gst_video::VideoMeta>(None);
+        true
+    }
+
+    /// Spares the thread of `encoder` the wait for the decoder.
+    pub fn hand_over_to(&self, encoder: &gst::Element) -> Result<()> {
+        let Some(kernels) = self.kernels.clone() else {
+            return Ok(());
+        };
+        let handover = Mutex::new(None::<Option<Handover>>);
+        let pad = encoder.static_pad("sink").context("encoder sink pad")?;
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            let (Some(picture), Some(caps)) = (info.buffer(), pad.current_caps()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let mut handover = lock(&handover);
+            // The encoder opens its queue on its way to work, so this asks late.
+            let handover = handover.get_or_insert_with(|| {
+                let mut query = gst::query::Allocation::new(Some(&caps), true);
+                let pool = pad
+                    .query(&mut query)
+                    .then(|| query.allocation_pools().next());
+                Handover::new(&kernels, &pool??.0?).ok()
+            });
+            let ordered = handover.as_ref().map(|handover| handover.order(picture));
+            if let Some(Err(err)) = ordered {
+                gst::warning!(gst::CAT_DEFAULT, "The encoder waits by itself: {err:#}");
+            }
+            gst::PadProbeReturn::Ok
+        });
+        Ok(())
     }
 
     /// Whether pictures can stay on this card all the way to an encoder.

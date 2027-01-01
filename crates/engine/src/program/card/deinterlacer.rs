@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
@@ -38,12 +38,7 @@ impl Deinterlacer {
         })
     }
 
-    /// `offer` answers an allocation query as the encoder does, whose buffers save a copy.
-    pub fn prepare(
-        &self,
-        interlaced: &gst::CapsRef,
-        offer: impl FnOnce(&mut gst::QueryRef) -> bool,
-    ) -> Result<Fields> {
+    pub fn prepare(&self, interlaced: &gst::CapsRef) -> Result<Fields> {
         let info = gst_video::VideoInfo::from_caps(interlaced)?;
         let mut caps = interlaced.to_owned();
         if let Some(structure) = caps.make_mut().structure_mut(0) {
@@ -51,11 +46,7 @@ impl Deinterlacer {
             structure.set("framerate", info.fps() * 2);
             structure.remove_field("field-order");
         }
-        let mut query = gst::query::Allocation::new(Some(&caps), true);
-        let offered = offer(&mut query)
-            .then(|| query.allocation_pools().next()?.0)
-            .flatten();
-        let pool = offered.context("no buffers from the encoder")?;
+        let pool = self.kernels.pool(&caps, (0, 0))?.pool;
         pool.set_active(true)?;
         Ok(Fields { info, caps, pool })
     }
@@ -193,19 +184,7 @@ mod tests {
 
             let up = "cudaupload ! video/x-raw(memory:CUDAMemory)";
             let uploaded = run(&card, up, &caps, &pictures);
-            let pool = card.kernels.as_ref().unwrap().pool().unwrap();
-            let offer = |query: &mut gst::QueryRef| {
-                let gst::QueryViewMut::Allocation(query) = query.view_mut() else {
-                    return false;
-                };
-                let caps = query.get_owned().0;
-                let mut config = pool.config();
-                config.set_params(caps.as_ref(), 1920 * 1620, 0, 0);
-                pool.set_config(config).unwrap();
-                query.add_allocation_pool(Some(&pool), 1920 * 1620, 0, 0);
-                true
-            };
-            let fields = deinterlacer.prepare(&on_card(&caps), offer).unwrap();
+            let fields = deinterlacer.prepare(&on_card(&caps)).unwrap();
             let split: Vec<_> = uploaded
                 .iter()
                 .flat_map(|picture| {

@@ -136,15 +136,13 @@ impl ProgramPipeline {
         }
         let live_video = live_source(&canvas, latency_ns, MAX_RAW_VIDEO_QUEUE);
         let (live_video_pad, tee) = build_video_input(&pipeline, &canvas, &live_video, slate)?;
-        let mut encoder_input = None;
         let video_sinks = profiles
             .iter()
             .enumerate()
             .map(|(index, profile)| {
                 let queue_name = format!("encode{index}");
-                let (sink, input) =
+                let sink =
                     build_video_encoder(&pipeline, &tee, cfg, profile, card.as_ref(), &queue_name)?;
-                encoder_input = encoder_input.take().or(input);
                 forward_units(&sink, StreamKey::Video(index), on_unit.clone());
                 Ok(sink)
             })
@@ -185,7 +183,6 @@ impl ProgramPipeline {
         let feed = Arc::new(ProgramFeed {
             clock: clock.clone(),
             card,
-            encoder_input,
             video: live_video,
             absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.len())),
             audio: input_tracks.into_iter().zip(live_audio).collect(),
@@ -350,8 +347,6 @@ pub struct ProgramFeed {
     clock: ProgramClock,
     /// Set when the canvas stays in the memory of the graphics card.
     pub card: Option<Card>,
-    /// First encoder that takes the canvas from there.
-    encoder_input: Option<gst::Pad>,
     video: gst_app::AppSrc,
     /// One per input track that the audio map uses, with its number.
     audio: Vec<(usize, gst_app::AppSrc)>,
@@ -368,14 +363,6 @@ impl ProgramFeed {
     /// Required raw picture format, or None if the video source has no format set.
     pub fn video_caps(&self) -> Option<gst::Caps> {
         self.video.caps()
-    }
-
-    /// Lets a decoder write into the buffers of the encoder, as if they were linked. The card then
-    /// puts both jobs in order by itself. Otherwise a thread spins until each picture is decoded.
-    pub fn offer_buffers(&self, query: &mut gst::QueryRef) -> bool {
-        self.encoder_input
-            .as_ref()
-            .is_some_and(|input| input.query(query))
     }
 
     fn is_late(&self, running_time_ns: i64) -> bool {
@@ -724,7 +711,6 @@ mod tests {
         let source = || live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
         let feed = ProgramFeed {
             card: None,
-            encoder_input: None,
             clock: ProgramClock::start(),
             video: source(),
             audio: (0..3).map(|track| (track, source())).collect(),

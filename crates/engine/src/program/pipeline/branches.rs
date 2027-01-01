@@ -183,8 +183,7 @@ pub(super) fn build_video_input(
     Ok((pad, tee))
 }
 
-/// Link one profile to the tee through its own five-frame queue. Return its encoded sink and,
-/// if it takes pictures on the card, the pad that does.
+/// Link one profile to the tee through its own five-frame queue. Return its encoded sink.
 pub(super) fn build_video_encoder(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
@@ -192,7 +191,7 @@ pub(super) fn build_video_encoder(
     profile: &VideoProfile,
     card: Option<&Card>,
     queue_name: &str,
-) -> Result<(gst_app::AppSink, Option<gst::Pad>)> {
+) -> Result<gst_app::AppSink> {
     // The thread takes this name, which tells it apart in top, gdb, and the tests.
     let queue = gst::ElementFactory::make("queue")
         .name(queue_name)
@@ -238,12 +237,13 @@ pub(super) fn build_video_encoder(
     let scaler = card
         .filter(|_| can_stay_on_card(cfg, profile) && profile.resolution != canvas_size)
         .and_then(|card| card.scaler(canvas_size, profile.resolution));
-    let input = if card.is_some() && (takes_canvas(cfg, profile) || scaler.is_some()) {
+    let on_this_card = card.filter(|_| takes_canvas(cfg, profile) || scaler.is_some());
+    if let Some(card) = on_this_card {
+        card.hand_over_to(&encoder)?;
         // The rate comes first, so that no picture is scaled in vain.
         chain.push(make("videorate")?);
-        chain.extend(scaler.clone());
+        chain.extend(scaler);
         chain.push(capsfilter(&on_card(&raw))?);
-        scaler.as_ref().unwrap_or(&encoder).static_pad("sink")
     } else {
         if card.is_some() {
             chain.push(make("cudadownload")?);
@@ -257,13 +257,12 @@ pub(super) fn build_video_encoder(
             make("videorate")?,
             capsfilter(&raw)?,
         ]);
-        None
-    };
+    }
     chain.extend([encoder, parse, sink.clone().upcast()]);
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
     tee.link(&chain[0])?;
-    Ok((sink, input))
+    Ok(sink)
 }
 
 fn unit_sink(caps: &gst::Caps) -> gst_app::AppSink {

@@ -6,6 +6,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
@@ -24,6 +25,8 @@ struct CudaMemory {
 
 /// `GST_MAP_CUDA`: map to an address on the card.
 const MAP_CUDA: gst::ffi::GstMapFlags = gst::ffi::GST_MAP_FLAG_LAST << 1;
+/// `GST_CUDA_MEMORY_TRANSFER_NEED_SYNC`: work on this memory may still be running.
+const NEED_SYNC: u32 = gst::ffi::GST_MEMORY_FLAG_LAST << 2;
 /// Threads per block. Their number does not change the result.
 const BLOCK: [c_uint; 2] = [16, 16];
 
@@ -62,6 +65,7 @@ functions! {
         gst_cuda_buffer_pool_new: fn(Handle) -> *mut gst::ffi::GstBufferPool;
         gst_buffer_pool_config_get_cuda_stream: fn(*mut gst::ffi::GstStructure) -> Handle;
         gst_buffer_pool_config_set_cuda_stream: fn(*mut gst::ffi::GstStructure, Handle);
+        gst_cuda_stream_new: fn(Handle) -> Handle;
         gst_cuda_stream_unref: fn(Handle);
         gst_cuda_stream_get_handle: fn(Handle) -> Handle;
         gst_cuda_memory_get_stream: fn(*mut gst::ffi::GstMemory) -> Handle;
@@ -99,6 +103,9 @@ fn check(what: &str, status: Status) -> Result<()> {
 pub struct Kernels {
     functions: Functions,
     context: gst::glib::Object,
+    /// A `GstCudaStream`: the queue of the decoders and of the kernels. Encoders have their
+    /// own, so that a slow one cannot hold up the input.
+    queue: Handle,
     module: Handle,
     scale: Handle,
     deinterlace: Handle,
@@ -116,10 +123,15 @@ impl Kernels {
         let mut kernels = Self {
             functions: Functions::load()?,
             context,
+            queue: ptr::null_mut(),
             module: ptr::null_mut(),
             scale: ptr::null_mut(),
             deinterlace: ptr::null_mut(),
         };
+        // SAFETY: the context is alive. `drop` gives the reference back.
+        kernels.queue =
+            unsafe { (kernels.functions.gst_cuda_stream_new)(kernels.context.as_ptr().cast()) };
+        ensure!(!kernels.queue.is_null(), "no queue on the card");
         let mut module = ptr::null_mut();
         // SAFETY: the source is text that ends in zero, and the result is valid for writes.
         kernels.in_context(|f| unsafe {
@@ -183,24 +195,23 @@ impl Kernels {
         })
     }
 
-    pub fn pool(&self) -> Result<gst::BufferPool> {
+    /// A pool on the card for pictures of `caps`. `limits` are its fewest and most buffers.
+    pub fn pool(&self, caps: &gst::CapsRef, limits: (u32, u32)) -> Result<Pool> {
         // SAFETY: returns a new pool that belongs to the caller.
         let pool: Option<gst::BufferPool> = unsafe {
             let context = self.context.as_ptr().cast();
             from_glib_full((self.functions.gst_cuda_buffer_pool_new)(context))
         };
-        pool.context("create a pool on the card")
-    }
-
-    /// The queue of work (CUDA stream) in which the buffers of a pool are used.
-    pub fn queue_of(self: &Arc<Self>, config: &mut gst::BufferPoolConfig) -> Option<Queue> {
-        // SAFETY: returns a new reference or null.
-        let stream =
-            unsafe { (self.functions.gst_buffer_pool_config_get_cuda_stream)(config_ptr(config)) };
-        (!stream.is_null()).then(|| Queue {
-            kernels: self.clone(),
-            stream,
-        })
+        let pool = pool.context("create a pool on the card")?;
+        let size = configure(&pool, caps, limits, |config| {
+            let structure: &mut gst::StructureRef = config.as_mut();
+            // SAFETY: both are valid, and the configuration takes its own reference.
+            unsafe {
+                let set_queue = self.functions.gst_buffer_pool_config_set_cuda_stream;
+                set_queue(structure.as_mut_ptr(), self.queue);
+            }
+        })?;
+        Ok(Pool { pool, size })
     }
 
     /// Runs `scale` once per plane. `planes` gives the size and the other arguments of each.
@@ -340,6 +351,9 @@ impl Drop for Kernels {
     fn drop(&mut self) {
         // SAFETY: nothing else uses the module: what does holds a reference to `self`.
         let _ = self.in_context(|f| check("unloading", unsafe { (f.CuModuleUnload)(self.module) }));
+        if !self.queue.is_null() {
+            unsafe { (self.functions.gst_cuda_stream_unref)(self.queue) }
+        }
     }
 }
 
@@ -389,36 +403,126 @@ impl Drop for Event {
     }
 }
 
-/// A reference to a `GstCudaStream`.
-pub struct Queue {
+pub struct Pool {
+    pub pool: gst::BufferPool,
+    /// Bytes per picture, with the line length that the card wants.
+    pub size: u32,
+}
+
+/// Prepares a pool for pictures of `caps` and returns the bytes that each takes.
+pub fn configure(
+    pool: &gst::BufferPool,
+    caps: &gst::CapsRef,
+    (min, max): (u32, u32),
+    adjust: impl FnOnce(&mut gst::BufferPoolConfig),
+) -> Result<u32> {
+    let size = gst_video::VideoInfo::from_caps(caps)?.size() as u32;
+    let mut config = pool.config();
+    config.add_option("GstBufferPoolOptionVideoMeta");
+    config.set_params(Some(&caps.to_owned()), size, min, max);
+    adjust(&mut config);
+    pool.set_config(config)?;
+    let params = pool.config().params();
+    Ok(params.map_or(size, |(_, size, _, _)| size))
+}
+
+/// Lets an encoder take pictures that the card is still working on, without a thread that waits.
+///
+/// An encoder spins until a picture from another queue is complete. Here its queue waits on the
+/// card instead. The other way around nothing waits, so an encoder cannot hold up the input.
+pub struct Handover {
     kernels: Arc<Kernels>,
-    stream: Handle,
+    done: Event,
+    /// A reference to the `GstCudaStream` of the encoder.
+    encoder: Handle,
 }
 
-// SAFETY: the reference count of a `GstCudaStream` is atomic.
-unsafe impl Send for Queue {}
-unsafe impl Sync for Queue {}
+// SAFETY: see `Kernels`. The reference count of a `GstCudaStream` is atomic.
+unsafe impl Send for Handover {}
 
-impl Queue {
-    pub fn assign_to(&self, config: &mut gst::BufferPoolConfig) {
-        let functions = &self.kernels.functions;
-        // SAFETY: the pool configuration takes its own reference.
-        unsafe {
-            (functions.gst_buffer_pool_config_set_cuda_stream)(config_ptr(config), self.stream)
-        }
+impl Handover {
+    /// `offer` is the pool that the encoder offers, which names its queue.
+    pub(super) fn new(kernels: &Arc<Kernels>, offer: &gst::BufferPool) -> Result<Self> {
+        let mut config = offer.config();
+        let structure: &mut gst::StructureRef = config.as_mut();
+        // SAFETY: the configuration is valid. Returns a new reference or null.
+        let encoder = unsafe {
+            let queue_of = kernels.functions.gst_buffer_pool_config_get_cuda_stream;
+            queue_of(structure.as_mut_ptr())
+        };
+        ensure!(!encoder.is_null(), "the encoder has no queue");
+        // Cleans up from here on, also when there is no event.
+        let done = kernels.event().inspect_err(|_| unsafe {
+            (kernels.functions.gst_cuda_stream_unref)(encoder);
+        })?;
+        Ok(Self {
+            kernels: kernels.clone(),
+            done,
+            encoder,
+        })
+    }
+
+    /// Call for each picture right before the encoder gets it.
+    pub fn order(&self, picture: &gst::BufferRef) -> Result<()> {
+        self.kernels.in_context(|f| {
+            // SAFETY: the event and both queues belong to this context.
+            unsafe {
+                let encoder = (f.gst_cuda_stream_get_handle)(self.encoder);
+                match queue_of(f, picture) {
+                    Some(queue) if queue != encoder => {
+                        check("marking", (f.CuEventRecord)(self.done.handle, queue))?;
+                        let waits = (f.cuStreamWaitEvent)(encoder, self.done.handle, 0);
+                        check("ordering", waits)?;
+                        mark_ordered(f, picture);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
     }
 }
 
-impl Drop for Queue {
+impl Drop for Handover {
     fn drop(&mut self) {
-        // SAFETY: gives back the reference that `queue_of` received.
-        unsafe { (self.kernels.functions.gst_cuda_stream_unref)(self.stream) }
+        // SAFETY: gives back the reference from `new`.
+        unsafe { (self.kernels.functions.gst_cuda_stream_unref)(self.encoder) }
     }
 }
 
-fn config_ptr(config: &mut gst::BufferPoolConfig) -> *mut gst::ffi::GstStructure {
-    let structure: &mut gst::StructureRef = config.as_mut();
-    structure.as_mut_ptr()
+/// The queue in which a picture is made. None if it is not on the card or needs no order.
+fn queue_of(f: &Functions, picture: &gst::BufferRef) -> Option<Handle> {
+    // SAFETY: the memory belongs to the picture, and its type is checked before use.
+    unsafe {
+        let memory = card_memory(f, picture)?;
+        let stream = (f.gst_cuda_memory_get_stream)(memory);
+        (!stream.is_null()).then(|| (f.gst_cuda_stream_get_handle)(stream))
+    }
+}
+
+fn card_memory(f: &Functions, picture: &gst::BufferRef) -> Option<*mut gst::ffi::GstMemory> {
+    if picture.n_memory() != 1 {
+        return None;
+    }
+    // SAFETY: the buffer has this memory, which lives as long as the buffer.
+    unsafe {
+        let memory = gst::ffi::gst_buffer_peek_memory(picture.as_mut_ptr(), 0);
+        ((f.gst_is_cuda_memory)(memory) != 0).then_some(memory)
+    }
+}
+
+/// Spares the encoder the wait in `gst_cuda_memory_sync`, which clears the same flag. Everything
+/// else that reads these pictures works in their own queue or has its own `Handover`.
+fn mark_ordered(f: &Functions, picture: &gst::BufferRef) {
+    let Some(memory) = card_memory(f, picture) else {
+        return;
+    };
+    // SAFETY: the flags are an aligned word that lives as long as the memory. Others may change
+    // them at the same time. Losing this change to them only brings back the wait.
+    unsafe {
+        let flags = AtomicU32::from_ptr(&raw mut (*memory).mini_object.flags);
+        flags.fetch_and(!NEED_SYNC, Ordering::Relaxed);
+    }
 }
 
 /// A picture on the card that is mapped for the length of this value.
@@ -430,14 +534,9 @@ struct Picture {
 
 impl Picture {
     fn map(f: &Functions, buffer: &gst::BufferRef, access: gst::ffi::GstMapFlags) -> Result<Self> {
-        ensure!(buffer.n_memory() == 1, "a picture in several pieces");
-        // SAFETY: the buffer outlives this value in `scale`. The memory type is checked before use.
+        let memory = card_memory(f, buffer).context("a picture off the card")?;
+        // SAFETY: the buffer outlives this value in `run`, and its memory is on the card.
         unsafe {
-            let memory = gst::ffi::gst_buffer_peek_memory(buffer.as_mut_ptr(), 0);
-            ensure!(
-                (f.gst_is_cuda_memory)(memory) != 0,
-                "a picture off the card"
-            );
             let mut map = std::mem::zeroed();
             let mapped = gst::ffi::gst_memory_map(memory, &mut map, access | MAP_CUDA);
             ensure!(mapped != 0, "cannot map a picture on the card");

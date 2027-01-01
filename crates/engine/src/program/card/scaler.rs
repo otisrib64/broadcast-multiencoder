@@ -3,7 +3,7 @@
 //! The image has no scaler for the card: the one of GStreamer needs a proprietary compiler
 //! library at run time. This one takes its weights from the same library as `videoscale`.
 
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use anyhow::{ensure, Result};
 use bme_core::Resolution;
@@ -16,9 +16,8 @@ use gstreamer_base::subclass::prelude::*;
 use gstreamer_base::subclass::BaseTransformMode;
 use gstreamer_video as gst_video;
 
-use super::cuda::{Event, Kernels, PlaneScale, Queue, Table};
+use super::cuda::{configure, Event, Kernels, PlaneScale, Table};
 use super::on_card;
-use crate::program::pipeline::lock;
 
 /// Fraction bits of the weights that `videoscale` uses for 8-bit pictures.
 const PRECISION: u32 = 6;
@@ -173,8 +172,6 @@ mod imp {
     #[derive(Default)]
     pub struct CardScaler {
         pub(super) scale: OnceLock<Scale>,
-        /// The queue in which the encoder works, once it told.
-        queue: Mutex<Option<Queue>>,
     }
 
     #[glib::object_subclass]
@@ -218,46 +215,6 @@ mod imp {
         }
     }
 
-    impl CardScaler {
-        fn scale(&self) -> Result<&Scale, gst::LoggableError> {
-            let scale = self.scale.get();
-            scale.ok_or_else(|| gst::loggable_error!(gst::CAT_RUST, "no sizes"))
-        }
-
-        fn pool(&self) -> Result<gst::BufferPool, gst::LoggableError> {
-            let pool = self.scale()?.kernels.pool();
-            pool.map_err(|err| gst::loggable_error!(gst::CAT_RUST, "{err:#}"))
-        }
-
-        /// A pool for pictures of `caps` that are used in the queue of the encoder.
-        fn configure(
-            &self,
-            pool: &gst::BufferPool,
-            caps: &gst::CapsRef,
-            limits: (u32, u32),
-        ) -> Result<u32, gst::LoggableError> {
-            let scale = self.scale()?;
-            let info = gst_video::VideoInfo::from_caps(caps)?;
-            let mut config = pool.config();
-            config.add_option("GstBufferPoolOptionVideoMeta");
-            let caps = caps.to_owned();
-            config.set_params(Some(&caps), info.size() as u32, limits.0, limits.1);
-            let mut queue = lock(&self.queue);
-            match scale.kernels.queue_of(&mut config) {
-                Some(found) => *queue = Some(found),
-                None => {
-                    if let Some(queue) = &*queue {
-                        queue.assign_to(&mut config);
-                    }
-                }
-            }
-            pool.set_config(config)?;
-            // The pool rounds the lines up to what the card wants.
-            let size = pool.config().params().map(|(_, size, _, _)| size);
-            Ok(size.unwrap_or(info.size() as u32))
-        }
-    }
-
     impl BaseTransformImpl for CardScaler {
         const MODE: BaseTransformMode = BaseTransformMode::NeverInPlace;
         const PASSTHROUGH_ON_SAME_CAPS: bool = false;
@@ -289,43 +246,35 @@ mod imp {
             Some(gst_video::VideoInfo::from_caps(caps).ok()?.size())
         }
 
-        /// Writes into the buffers of the encoder, in its queue.
+        /// Writes into the buffers of the encoder.
         fn decide_allocation(
             &self,
             query: &mut gst::query::Allocation,
         ) -> Result<(), gst::LoggableError> {
-            let caps = query.get_owned().0;
-            let caps = caps.ok_or_else(|| gst::loggable_error!(gst::CAT_RUST, "no caps"))?;
+            let failed = |err: anyhow::Error| gst::loggable_error!(gst::CAT_RUST, "{err:#}");
+            let missing = |what: &str| gst::loggable_error!(gst::CAT_RUST, "no {what}");
+            let scale = self.scale.get().ok_or_else(|| missing("sizes"))?;
+            let caps = query.get_owned().0.ok_or_else(|| missing("caps"))?;
             let offered = query.allocation_pools().next();
             let is_first = offered.is_none();
             let (pool, _, min, max) = offered.unwrap_or((None, 0, 0, 0));
             let is_on_card = |pool: &gst::BufferPool| pool.type_().name() == "GstCudaBufferPool";
-            let pool = match pool.filter(is_on_card) {
-                Some(pool) => pool,
-                None => self.pool()?,
+            let (pool, size) = match pool.filter(is_on_card) {
+                Some(pool) => {
+                    let size = configure(&pool, &caps, (min, max), |_| {}).map_err(failed)?;
+                    (pool, size)
+                }
+                None => {
+                    let own = scale.kernels.pool(&caps, (min, max)).map_err(failed)?;
+                    (own.pool, own.size)
+                }
             };
-            let size = self.configure(&pool, &caps, (min, max))?;
             if is_first {
                 query.add_allocation_pool(Some(&pool), size, min, max);
             } else {
                 query.set_nth_allocation_pool(0, Some(&pool), size, min, max);
             }
             self.parent_decide_allocation(query)
-        }
-
-        /// Lets the decoder work in the same queue, so that nobody has to wait for it.
-        fn propose_allocation(
-            &self,
-            _decide_query: Option<&gst::query::Allocation>,
-            query: &mut gst::query::Allocation,
-        ) -> Result<(), gst::LoggableError> {
-            let caps = query.get_owned().0;
-            let caps = caps.ok_or_else(|| gst::loggable_error!(gst::CAT_RUST, "no caps"))?;
-            let pool = self.pool()?;
-            let size = self.configure(&pool, &caps, (0, 0))?;
-            query.add_allocation_pool(Some(&pool), size, 0, 0);
-            query.add_allocation_meta::<gst_video::VideoMeta>(None);
-            Ok(())
         }
 
         fn transform(

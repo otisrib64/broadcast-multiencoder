@@ -36,16 +36,14 @@ pub(super) fn bypass_conversion(
         let Some(query) = info.query_mut() else {
             return gst::PadProbeReturn::Ok;
         };
-        let is_ready = match query.view() {
-            gst::QueryView::Allocation(wish) => {
-                wish.get().0.is_some_and(|caps| is_canvas(caps, &wanted))
-            }
-            _ => false,
+        let gst::QueryViewMut::Allocation(query) = query.view_mut() else {
+            return gst::PadProbeReturn::Ok;
         };
-        if is_ready && feed.offer_buffers(query) {
-            return gst::PadProbeReturn::Handled;
+        let is_ready = query.get().0.is_some_and(|caps| is_canvas(caps, &wanted));
+        match &feed.card {
+            Some(card) if is_ready && card.offer_buffers(query) => gst::PadProbeReturn::Handled,
+            _ => gst::PadProbeReturn::Ok,
         }
-        gst::PadProbeReturn::Ok
     });
     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         let (Some(caps), Some(buffer)) = (pad.current_caps(), info.buffer()) else {
@@ -109,8 +107,8 @@ fn choose_route(
     let feed = &receiver.ingest.feed;
     let deinterlacer = feed.card.as_ref().and_then(|card| card.deinterlacer());
     let prepared = deinterlacer.and_then(|deinterlacer| {
-        let fields = deinterlacer.prepare(caps, |query| feed.offer_buffers(query));
-        Some((deinterlacer, fields.ok()?))
+        let fields = deinterlacer.prepare(caps).ok()?;
+        Some((deinterlacer, fields))
     });
     prepared.map_or(Route::Conversion, |(d, fields)| Route::Fields(d, fields))
 }
