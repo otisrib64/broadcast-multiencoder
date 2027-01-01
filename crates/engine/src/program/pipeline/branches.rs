@@ -16,7 +16,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
 use super::{lock, AccessUnit, StreamKey, TrackChain, TrackSpec, UnitHandler, MAX_RAW_AUDIO_QUEUE};
-use crate::program::card::{is_on_card, on_card, takes_canvas};
+use crate::program::card::{can_stay_on_card, on_card, takes_canvas, Card};
 use crate::program::clock::running_time_ns;
 use crate::program::contingency::{AirSwitch, Medium, OnAir};
 use crate::program::encoder;
@@ -184,13 +184,13 @@ pub(super) fn build_video_input(
 }
 
 /// Link one profile to the tee through its own five-frame queue. Return its encoded sink and,
-/// if it takes the canvas on the card, the pad that does.
+/// if it takes pictures on the card, the pad that does.
 pub(super) fn build_video_encoder(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
     cfg: &ProgramConfig,
     profile: &VideoProfile,
-    canvas: &gst::Caps,
+    card: Option<&Card>,
     queue_name: &str,
 ) -> Result<(gst_app::AppSink, Option<gst::Pad>)> {
     // The thread takes this name, which tells it apart in top, gdb, and the tests.
@@ -234,27 +234,32 @@ pub(super) fn build_video_encoder(
     }
     let sink = unit_sink(&units.build());
     let mut chain = vec![queue];
-    let stays_on_card = is_on_card(canvas) && takes_canvas(cfg, profile);
-    let raw = if stays_on_card {
-        on_card(&raw)
+    let canvas_size = cfg.input.video.format.resolution;
+    let scaler = card
+        .filter(|_| can_stay_on_card(cfg, profile) && profile.resolution != canvas_size)
+        .and_then(|card| card.scaler(canvas_size, profile.resolution));
+    let input = if card.is_some() && (takes_canvas(cfg, profile) || scaler.is_some()) {
+        // The rate comes first, so that no picture is scaled in vain.
+        chain.push(make("videorate")?);
+        chain.extend(scaler.clone());
+        chain.push(capsfilter(&on_card(&raw))?);
+        scaler.as_ref().unwrap_or(&encoder).static_pad("sink")
     } else {
-        if is_on_card(canvas) {
+        if card.is_some() {
             chain.push(make("cudadownload")?);
         }
         let scaler = make("videoscale")?;
         // The default, bilinear, blurs a 1080p picture on its way to 720p.
         scaler.set_property_from_str("method", "catrom");
-        chain.extend([make("videoconvert")?, scaler]);
-        raw
+        chain.extend([
+            make("videoconvert")?,
+            scaler,
+            make("videorate")?,
+            capsfilter(&raw)?,
+        ]);
+        None
     };
-    let input = encoder.static_pad("sink").filter(|_| stays_on_card);
-    chain.extend([
-        make("videorate")?,
-        capsfilter(&raw)?,
-        encoder,
-        parse,
-        sink.clone().upcast(),
-    ]);
+    chain.extend([encoder, parse, sink.clone().upcast()]);
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
     tee.link(&chain[0])?;

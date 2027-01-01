@@ -4,14 +4,21 @@
 //! each pipeline by itself, but input sessions and the program are separate pipelines, so one
 //! context is opened here and handed to all of them. It belongs to this process alone.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use bme_core::config::InputType;
-use bme_core::{ProgramConfig, VideoEncoder, VideoProfile};
+use bme_core::{ProgramConfig, Resolution, VideoEncoder, VideoProfile};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
 use crate::program::encoder;
+use cuda::Kernels;
+use scaler::CardScaler;
+
+mod cuda;
+mod scaler;
 
 const MEMORY: &str = "memory:CUDAMemory";
 const CONTEXT: &str = "gst.cuda.context";
@@ -20,6 +27,8 @@ const UPLOAD_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
 #[derive(Clone)]
 pub struct Card {
     context: gst::Context,
+    /// None if the card or its driver does not take our programs.
+    kernels: Option<Arc<Kernels>>,
 }
 
 impl Card {
@@ -33,12 +42,42 @@ impl Card {
         let context = pipeline.context(CONTEXT);
         let _ = pipeline.set_state(gst::State::Null);
         opened.ok()?;
-        context.map(|context| Self { context })
+        let context = context?;
+        let kernels = context
+            .structure()
+            .get::<gst::glib::Object>(CONTEXT)
+            .map_err(anyhow::Error::from)
+            .and_then(Kernels::load)
+            .inspect_err(|err| gst::warning!(gst::CAT_DEFAULT, "No kernels on the card: {err:#}"));
+        Some(Self {
+            context,
+            kernels: kernels.ok(),
+        })
     }
 
     /// Call before the pipeline leaves the NULL state. Elements added later get it too.
     pub fn attach(&self, pipeline: &gst::Pipeline) {
         pipeline.set_context(&self.context);
+    }
+
+    /// Makes the same pictures as `videoscale`. None if this card or these sizes need the
+    /// processor.
+    pub fn scaler(&self, from: Resolution, to: Resolution) -> Option<gst::Element> {
+        let scaler = CardScaler::new(self.kernels.as_ref()?, from, to);
+        let scaler = scaler.inspect_err(|err| {
+            gst::warning!(gst::CAT_DEFAULT, "Scaling on the processor: {err:#}");
+        });
+        Some(scaler.ok()?.upcast())
+    }
+
+    /// Whether an encoder would take pictures from this card.
+    pub fn serves(&self, cfg: &ProgramConfig, profiles: &[&VideoProfile]) -> bool {
+        let canvas = cfg.input.video.format.resolution;
+        profiles.iter().any(|profile| {
+            takes_canvas(cfg, profile)
+                || (can_stay_on_card(cfg, profile)
+                    && self.scaler(canvas, profile.resolution).is_some())
+        })
     }
 
     /// Copy one picture with the layout `canvas` from main memory to the card.
@@ -86,18 +125,23 @@ pub fn is_on_card(caps: &gst::CapsRef) -> bool {
 
 /// Whether this profile encodes the canvas as it is, without going through main memory.
 pub fn takes_canvas(cfg: &ProgramConfig, profile: &VideoProfile) -> bool {
-    profile.encoder == VideoEncoder::Nvenc
-        && profile.resolution == cfg.input.video.format.resolution
+    can_stay_on_card(cfg, profile) && profile.resolution == cfg.input.video.format.resolution
+}
+
+/// Whether this profile can take pictures on the card, scaled there if need be.
+pub fn can_stay_on_card(cfg: &ProgramConfig, profile: &VideoProfile) -> bool {
+    profile.encoder == VideoEncoder::Nvenc && !cfg.input.video.is_interlaced()
 }
 
 /// Worth it when a decoder may leave its pictures on the card and an encoder takes them from
-/// there. Capture cards, the deinterlacer and the scaler work in main memory.
+/// there. Capture cards and the deinterlacer work in main memory.
 pub fn is_useful(cfg: &ProgramConfig, profiles: &[&VideoProfile]) -> bool {
     let canvas_format = profiles
         .first()
         .map(|first| encoder::preferred_raw_format(first.encoder));
     cfg.input.input_type == InputType::Srt
-        && !cfg.input.video.is_interlaced()
         && canvas_format == Some(encoder::preferred_raw_format(VideoEncoder::Nvenc))
-        && profiles.iter().any(|profile| takes_canvas(cfg, profile))
+        && profiles
+            .iter()
+            .any(|profile| can_stay_on_card(cfg, profile))
 }

@@ -119,7 +119,10 @@ impl ProgramPipeline {
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
-        let card = is_useful(cfg, profiles).then(Card::open).flatten();
+        let card = is_useful(cfg, profiles)
+            .then(Card::open)
+            .flatten()
+            .filter(|card| card.serves(cfg, profiles));
         let slate = match &cfg.contingency.slate {
             Some(path) => load_slate(path, &canvas)?,
             None => black_picture(&canvas)?,
@@ -140,7 +143,7 @@ impl ProgramPipeline {
             .map(|(index, profile)| {
                 let queue_name = format!("encode{index}");
                 let (sink, input) =
-                    build_video_encoder(&pipeline, &tee, cfg, profile, &canvas, &queue_name)?;
+                    build_video_encoder(&pipeline, &tee, cfg, profile, card.as_ref(), &queue_name)?;
                 encoder_input = encoder_input.take().or(input);
                 forward_units(&sink, StreamKey::Video(index), on_unit.clone());
                 Ok(sink)
