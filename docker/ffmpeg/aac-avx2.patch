@@ -1,5 +1,5 @@
 diff --git a/libavcodec/aaccoder.c b/libavcodec/aaccoder.c
-index 96915c9..0830b4e 100644
+index 96915c9..d186306 100644
 --- a/libavcodec/aaccoder.c
 +++ b/libavcodec/aaccoder.c
 @@ -275,6 +275,9 @@ float ff_quantize_and_encode_band_cost(struct AACEncContext *s, PutBitContext *p
@@ -20,6 +20,24 @@ index 96915c9..0830b4e 100644
  
  /**
   * structure used in optimal codebook search
+@@ -699,6 +703,9 @@ static void mark_pns(AACEncContext *s, AVCodecContext *avctx, SingleChannelEleme
+     }
+ }
+ 
++#if AACENC_AVX2
++#define search_for_ms search_for_ms_avx2
++#else
+ static void search_for_ms(AACEncContext *s, ChannelElement *cpe)
+ {
+     int start = 0, i, w, w2, g, sid_sf_boost, prev_mid, prev_side;
+@@ -839,6 +846,7 @@ static void search_for_ms(AACEncContext *s, ChannelElement *cpe)
+         }
+     }
+ }
++#endif
+ 
+ const AACCoefficientsEncoder ff_aac_coders[AAC_CODER_NB] = {
+     [AAC_CODER_TWOLOOP] = {
 diff --git a/libavcodec/aacenc.c b/libavcodec/aacenc.c
 index b8df8dc..a4777f8 100644
 --- a/libavcodec/aacenc.c
@@ -173,25 +191,97 @@ index d0d86c3..a065497 100644
  
  #if ARCH_RISCV
      ff_aacenc_dsp_init_riscv(s);
+diff --git a/libavcodec/aacpsy.c b/libavcodec/aacpsy.c
+index ed03cb6..39c4688 100644
+--- a/libavcodec/aacpsy.c
++++ b/libavcodec/aacpsy.c
+@@ -593,6 +593,9 @@ static float calc_reduced_thr_3gpp(AacPsyBand *band, float min_snr,
+     return thr;
+ }
+ 
++#if AACPSY_AVX2
++#include "x86/aacpsy_avx2.h"
++#else
+ static void calc_thr_3gpp(const FFPsyWindowInfo *wi, const int num_bands, AacPsyChannel *pch,
+                           const uint8_t *band_sizes, const float *coefs, const int cutoff)
+ {
+@@ -639,6 +642,14 @@ static void psy_hp_filter(const float *firbuf, float *hpfsmpl, const float *psy_
+     }
+ }
+ 
++static av_always_inline float peak(const float *in, int size, float floor)
++{
++    for (int i = 0; i < size; i++)
++        floor = FFMAX(floor, fabsf(in[i]));
++    return floor;
++}
++#endif
++
+ /**
+  * Calculate band thresholds as suggested in 3GPP TS26.403
+  */
+@@ -906,10 +917,9 @@ static FFPsyWindowInfo psy_lame_window(FFPsyContext *ctx, const float *audio,
+         }
+ 
+         for (i = 0; i < AAC_NUM_BLOCKS_SHORT * PSY_LAME_NUM_SUBBLOCKS; i++) {
+-            const float *const pfe = pf + AAC_BLOCK_SIZE_LONG / (AAC_NUM_BLOCKS_SHORT * PSY_LAME_NUM_SUBBLOCKS);
+-            float p = 1.0f;
+-            for (; pf < pfe; pf++)
+-                p = FFMAX(p, fabsf(*pf));
++            const int len = AAC_BLOCK_SIZE_LONG / (AAC_NUM_BLOCKS_SHORT * PSY_LAME_NUM_SUBBLOCKS);
++            float p = peak(pf, len, 1.0f);
++            pf += len;
+             pch->prev_energy_subshort[i] = energy_subshort[i + PSY_LAME_NUM_SUBBLOCKS] = p;
+             energy_short[1 + i / PSY_LAME_NUM_SUBBLOCKS] += p;
+             /* NOTE: The indexes below are [i + 3 - 2] in the LAME source.
+diff --git a/libavcodec/psymodel.c b/libavcodec/psymodel.c
+index 87f7b21..4a85b94 100644
+--- a/libavcodec/psymodel.c
++++ b/libavcodec/psymodel.c
+@@ -21,9 +21,12 @@
+ 
+ #include "avcodec.h"
+ #include "psymodel.h"
++#include "config.h"
++#include "libavutil/cpu.h"
+ #include "libavutil/mem.h"
+ 
+ extern const FFPsyModel ff_aac_psy_model;
++extern const FFPsyModel ff_aac_psy_model_avx2;
+ 
+ av_cold int ff_psy_init(FFPsyContext *ctx, AVCodecContext *avctx, int num_lens,
+                         const uint8_t **bands, const int* num_bands,
+@@ -57,6 +60,10 @@ av_cold int ff_psy_init(FFPsyContext *ctx, AVCodecContext *avctx, int num_lens,
+     switch (ctx->avctx->codec_id) {
+     case AV_CODEC_ID_AAC:
+         ctx->model = &ff_aac_psy_model;
++#if ARCH_X86_64 && HAVE_INTRINSICS_SSE2
++        if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2)
++            ctx->model = &ff_aac_psy_model_avx2;
++#endif
+         break;
+     }
+     if (ctx->model->init)
 diff --git a/libavcodec/x86/Makefile b/libavcodec/x86/Makefile
-index ebf4584..1840695 100644
+index ebf4584..04c4fec 100644
 --- a/libavcodec/x86/Makefile
 +++ b/libavcodec/x86/Makefile
-@@ -39,7 +39,7 @@ OBJS-$(CONFIG_XMM_CLOBBER_TEST)        += x86/w64xmmtest.o
+@@ -39,7 +39,8 @@ OBJS-$(CONFIG_XMM_CLOBBER_TEST)        += x86/w64xmmtest.o
  # decoders/encoders
  OBJS-$(CONFIG_AAC_DECODER)             += x86/aacpsdsp_init.o          \
                                            x86/sbrdsp_init.o
 -OBJS-$(CONFIG_AAC_ENCODER)             += x86/aacencdsp_init.o
-+OBJS-$(CONFIG_AAC_ENCODER)             += x86/aacencdsp_init.o x86/aaccoder_avx2.o
++OBJS-$(CONFIG_AAC_ENCODER)             += x86/aacencdsp_init.o x86/aaccoder_avx2.o \
++                                          x86/aacpsy_avx2.o
  OBJS-$(CONFIG_ADPCM_G722_DECODER)      += x86/g722dsp_init.o
  OBJS-$(CONFIG_ADPCM_G722_ENCODER)      += x86/g722dsp_init.o
  OBJS-$(CONFIG_ALAC_DECODER)            += x86/alacdsp_init.o
 diff --git a/libavcodec/x86/aaccoder_avx2.c b/libavcodec/x86/aaccoder_avx2.c
 new file mode 100644
-index 0000000..b7e44fb
+index 0000000..0786dee
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_avx2.c
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,79 @@
 +/*
 + * AAC encoder: the coders of aaccoder.c for CPUs with AVX2
 + *
@@ -243,18 +333,16 @@ index 0000000..b7e44fb
 +
 +#include "aaccoder_twoloop_avx2.h"
 +#include "aaccoder_trellis_avx2.h"
++#include "aaccoder_ms_avx2.h"
 +#include "libavcodec/aaccoder.c"
 +#include "libavcodec/aacenc_is.c"
 +
 +static float max_abs_avx2(const float *in, int size)
 +{
 +    __m256 max = _mm256_setzero_ps();
-+    __m128 x;
 +    for (int i = 0; i < size; i += 8)
 +        max = _mm256_max_ps(max, ABS8(_mm256_loadu_ps(in + i)));
-+    x = _mm_max_ps(_mm256_castps256_ps128(max), _mm256_extractf128_ps(max, 1));
-+    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
-+    return _mm_cvtss_f32(_mm_max_ss(x, _mm_movehdup_ps(x)));
++    return hmax8(max);
 +}
 +
 +static int is_below_avx2(const float *in, float limit, int size)
@@ -273,6 +361,183 @@ index 0000000..b7e44fb
 +    dsp->max_abs   = max_abs_avx2;
 +    dsp->is_below  = is_below_avx2;
 +}
+diff --git a/libavcodec/x86/aaccoder_ms_avx2.h b/libavcodec/x86/aaccoder_ms_avx2.h
+new file mode 100644
+index 0000000..37a676f
+--- /dev/null
++++ b/libavcodec/x86/aaccoder_ms_avx2.h
+@@ -0,0 +1,171 @@
++/*
++ * AAC encoder: choice of mid/side stereo for CPUs with AVX2
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * The same choice as search_for_ms() in aaccoder.c. Mid/side needs fewer bits and no more
++ * distortion. The distortion, which is the expensive part, is only worked out if the bits say yes.
++ */
++
++#ifndef AVCODEC_X86_AACCODER_MS_AVX2_H
++#define AVCODEC_X86_AACCODER_MS_AVX2_H
++
++static void search_for_ms_avx2(AACEncContext *s, ChannelElement *cpe)
++{
++    int start = 0, w, w2, g, sid_sf_boost, prev_mid, prev_side;
++    uint8_t nextband0[128], nextband1[128];
++    DECLARE_ALIGNED(32, float, M)[136];
++    DECLARE_ALIGNED(32, float, S)[136];
++    DECLARE_ALIGNED(32, float, M34)[136];
++    DECLARE_ALIGNED(32, float, S34)[136];
++    DECLARE_ALIGNED(32, float, L34)[136];
++    DECLARE_ALIGNED(32, float, R34)[136];
++    const float lambda = s->lambda;
++    const float mslambda = FFMIN(1.0f, lambda / 120.f);
++    SingleChannelElement *sce0 = &cpe->ch[0];
++    SingleChannelElement *sce1 = &cpe->ch[1];
++    if (!cpe->common_window)
++        return;
++
++    /** Scout out next nonzero bands */
++    ff_init_nextband_map(sce0, nextband0);
++    ff_init_nextband_map(sce1, nextband1);
++
++    prev_mid = sce0->sf_idx[0];
++    prev_side = sce1->sf_idx[0];
++    for (w = 0; w < sce0->ics.num_windows; w += sce0->ics.group_len[w]) {
++        start = 0;
++        for (g = 0; g < sce0->ics.num_swb; g++) {
++            const int band = w*16+g, size = sce0->ics.swb_sizes[g], len = sce0->ics.group_len[w];
++            const float bmax = bval2bmax(g * 17.0f / sce0->ics.num_swb) / 0.0045f;
++            if (!cpe->is_mask[band])
++                cpe->ms_mask[band] = 0;
++            if (!sce0->zeroes[band] && !sce1->zeroes[band] && !cpe->is_mask[band]) {
++                __m256 max_m = _mm256_setzero_ps(), max_s = max_m;
++                const int is_noise0 = sce0->band_type[band] == NOISE_BT, is_noise1 = sce1->band_type[band] == NOISE_BT;
++                float Mmax, Smax;
++                int B0 = 0;
++
++                /* Must compute mid/side SF and book for the whole window group */
++                for (w2 = 0; w2 < len; w2++) {
++                    const float *l = sce0->coeffs + start + (w+w2)*128, *r = sce1->coeffs + start + (w+w2)*128;
++                    float *m = M + w2*size, *d = S + w2*size;
++                    for (int i = 0; i < size; i += 4) {
++                        __m128 vr = _mm_loadu_ps(r + i);
++                        __m128 vm = _mm_mul_ps(_mm_add_ps(_mm_loadu_ps(l + i), vr), _mm_set1_ps(0.5f));
++                        _mm_storeu_ps(m + i, vm);
++                        _mm_storeu_ps(d + i, _mm_sub_ps(vm, vr));
++                    }
++                }
++                for (int i = len*size; i < FFALIGN(len*size, 8); i++)
++                    M[i] = S[i] = 0.0f;
++                for (int i = 0; i < len*size; i += 8) {
++                    __m256 m, d;
++                    abs_pow34_avx2(M34 + i, M + i, 8);
++                    abs_pow34_avx2(S34 + i, S + i, 8);
++                    m = _mm256_load_ps(M34 + i);
++                    d = _mm256_load_ps(S34 + i);
++                    max_m = _mm256_max_ps(max_m, m);
++                    max_s = _mm256_max_ps(max_s, d);
++                }
++                Mmax = hmax8(max_m);
++                Smax = hmax8(max_s);
++                for (w2 = 0; w2 < len; w2++) {
++                    const float *l = sce0->coeffs + start + (w+w2)*128, *r = sce1->coeffs + start + (w+w2)*128;
++                    for (int i = 0; i < size; i += 4) {
++                        _mm_storeu_ps(L34 + w2*size + i, abs_pow34_sse4(_mm_loadu_ps(l + i)));
++                        _mm_storeu_ps(R34 + w2*size + i, abs_pow34_sse4(_mm_loadu_ps(r + i)));
++                    }
++                    B0 += band_bits(l, L34 + w2*size, size, sce0->sf_idx[band], sce0->band_type[band])
++                        + band_bits(r, R34 + w2*size, size, sce1->sf_idx[band], sce1->band_type[band]);
++                }
++
++                for (sid_sf_boost = 0; sid_sf_boost < 4; sid_sf_boost++) {
++                    float dist1 = 0.0f, dist2 = 0.0f;
++                    int B1 = 0;
++                    int minidx;
++                    int mididx, sididx;
++                    int midcb, sidcb;
++
++                    minidx = FFMIN(sce0->sf_idx[band], sce1->sf_idx[band]);
++                    mididx = av_clip(minidx, 0, SCALE_MAX_POS - SCALE_DIV_512);
++                    sididx = av_clip(minidx - sid_sf_boost * 3, 0, SCALE_MAX_POS - SCALE_DIV_512);
++                    if (!is_noise0 && !is_noise1
++                        && (   !ff_sfdelta_can_replace(sce0, nextband0, prev_mid, mididx, band)
++                            || !ff_sfdelta_can_replace(sce1, nextband1, prev_side, sididx, band))) {
++                        /* scalefactor range violation, bad stuff, will decrease quality unacceptably */
++                        continue;
++                    }
++
++                    /* No CB can be zero */
++                    midcb = FFMAX(1, find_min_book(Mmax, mididx));
++                    sidcb = FFMAX(1, find_min_book(Smax, sididx));
++
++                    for (w2 = 0; w2 < len; w2++)
++                        B1 += band_bits(M + w2*size, M34 + w2*size, size, mididx, midcb)
++                            + band_bits(S + w2*size, S34 + w2*size, size, sididx, sidcb);
++                    if (B1 < B0) {
++                        for (w2 = 0; w2 < len; w2++) {
++                            FFPsyBand *band0 = &s->psy.ch[s->cur_channel+0].psy_bands[(w+w2)*16+g];
++                            FFPsyBand *band1 = &s->psy.ch[s->cur_channel+1].psy_bands[(w+w2)*16+g];
++                            float minthr = FFMIN(band0->threshold, band1->threshold);
++                            int b1,b2,b3,b4;
++                            dist1 += band_cost(sce0->coeffs + start + (w+w2)*128, L34 + w2*size, size,
++                                               sce0->sf_idx[band], sce0->band_type[band],
++                                               lambda / (band0->threshold + FLT_MIN), &b1);
++                            dist1 += band_cost(sce1->coeffs + start + (w+w2)*128, R34 + w2*size, size,
++                                               sce1->sf_idx[band], sce1->band_type[band],
++                                               lambda / (band1->threshold + FLT_MIN), &b2);
++                            dist2 += band_cost(M + w2*size, M34 + w2*size, size, mididx, midcb,
++                                               lambda / (minthr + FLT_MIN), &b3);
++                            dist2 += band_cost(S + w2*size, S34 + w2*size, size, sididx, sidcb,
++                                               mslambda / (minthr * bmax + FLT_MIN), &b4);
++                            dist1 -= b1+b2;
++                            dist2 -= b3+b4;
++                        }
++                    }
++                    cpe->ms_mask[band] = B1 < B0 && dist2 <= dist1;
++                    if (cpe->ms_mask[band]) {
++                        if (!is_noise0 && !is_noise1) {
++                            sce0->sf_idx[band] = mididx;
++                            sce1->sf_idx[band] = sididx;
++                            sce0->band_type[band] = midcb;
++                            sce1->band_type[band] = sidcb;
++                        } else if (is_noise0 ^ is_noise1) {
++                            /* ms_mask unneeded, and it confuses some decoders */
++                            cpe->ms_mask[band] = 0;
++                        }
++                        break;
++                    } else if (B1 > B0) {
++                        /* More boost won't fix this */
++                        break;
++                    }
++                }
++            }
++            if (!sce0->zeroes[band] && sce0->band_type[band] < RESERVED_BT)
++                prev_mid = sce0->sf_idx[band];
++            if (!sce1->zeroes[band] && !cpe->is_mask[band] && sce1->band_type[band] < RESERVED_BT)
++                prev_side = sce1->sf_idx[band];
++            start += size;
++        }
++    }
++}
++
++#endif /* AVCODEC_X86_AACCODER_MS_AVX2_H */
 diff --git a/libavcodec/x86/aaccoder_trellis_avx2.h b/libavcodec/x86/aaccoder_trellis_avx2.h
 new file mode 100644
 index 0000000..1bd7838
@@ -1326,10 +1591,10 @@ index 0000000..3b65a93
 +#endif /* AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H */
 diff --git a/libavcodec/x86/aacenc_avx2.h b/libavcodec/x86/aacenc_avx2.h
 new file mode 100644
-index 0000000..66e1abd
+index 0000000..84aa0ac
 --- /dev/null
 +++ b/libavcodec/x86/aacenc_avx2.h
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,630 @@
 +/*
 + * AAC encoder: AVX2 quantization kernels
 + *
@@ -1781,6 +2046,19 @@ index 0000000..66e1abd
 +    }
 +}
 +
++static av_always_inline __m128 abs_pow34_sse4(__m128 x)
++{
++    x = _mm_and_ps(x, _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff)));
++    return _mm_sqrt_ps(_mm_mul_ps(x, _mm_sqrt_ps(x)));
++}
++
++static av_always_inline float hmax8(__m256 v)
++{
++    __m128 x = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
++    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
++    return _mm_cvtss_f32(_mm_max_ss(x, _mm_movehdup_ps(x)));
++}
++
 +static void abs_pow34_avx2(float *out, const float *in, const int size)
 +{
 +    for (int i = 0; i < size; i += 8) {
@@ -1790,7 +2068,22 @@ index 0000000..66e1abd
 +}
 +
 +/* Tables of logf() and expf() in Arm Optimized Routines, as in glibc since 2.27.
-+ * Copyright (c) 2017-2018 Arm Limited. SPDX-License-Identifier: MIT */
++ * Copyright (c) 2017-2018 Arm Limited.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software
++ * and associated documentation files (the "Software"), to deal in the Software without
++ * restriction, including without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all copies or
++ * substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
++ * BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
++ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
 +static const DECLARE_ALIGNED(32, double, logf_invc)[16] = {
 +    0x1.661ec79f8f3bep+0, 0x1.571ed4aaf883dp+0, 0x1.49539f0f010b0p+0, 0x1.3c995b0b80385p+0,
 +    0x1.30d190c8864a5p+0, 0x1.25e227b0b8ea0p+0, 0x1.1bb4a4a1a343fp+0, 0x1.12358f08ae5bap+0,
@@ -1932,3 +2225,140 @@ index 0000000..66e1abd
 +}
 +
 +#endif /* AVCODEC_X86_AACENC_AVX2_H */
+diff --git a/libavcodec/x86/aacpsy_avx2.c b/libavcodec/x86/aacpsy_avx2.c
+new file mode 100644
+index 0000000..8bd5bb2
+--- /dev/null
++++ b/libavcodec/x86/aacpsy_avx2.c
+@@ -0,0 +1,34 @@
++/*
++ * AAC encoder psychoacoustic model: the model of aacpsy.c for CPUs with AVX2
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma GCC target("avx2")
++
++#include <immintrin.h>
++
++#include "libavutil/mem_internal.h"
++
++#define AACPSY_AVX2 1
++#define ff_aac_psy_model ff_aac_psy_model_avx2
++
++#include "libavcodec/psymodel.h"
++
++extern const FFPsyModel ff_aac_psy_model_avx2;
++
++#include "libavcodec/aacpsy.c"
+diff --git a/libavcodec/x86/aacpsy_avx2.h b/libavcodec/x86/aacpsy_avx2.h
+new file mode 100644
+index 0000000..699e207
+--- /dev/null
++++ b/libavcodec/x86/aacpsy_avx2.h
+@@ -0,0 +1,91 @@
++/*
++ * AAC encoder psychoacoustic model: kernels for CPUs with AVX2, part of aacpsy.c
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * Same results as the C code, to the last bit: sums of floats stay in order, and no step is fused.
++ */
++
++static void calc_thr_3gpp(const FFPsyWindowInfo *wi, const int num_bands, AacPsyChannel *pch,
++                          const uint8_t *band_sizes, const float *coefs, const int cutoff)
++{
++    DECLARE_ALIGNED(32, float, square)[1024];
++    DECLARE_ALIGNED(32, float, root)[1024];
++    int start = 0;
++
++    for (int i = 0; i < 1024; i += 8) {
++        __m256 x = _mm256_loadu_ps(coefs + i);
++        _mm256_store_ps(square + i, _mm256_mul_ps(x, x));
++        _mm256_store_ps(root + i, _mm256_sqrt_ps(_mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)))));
++    }
++    for (int w = 0; w < wi->num_windows*16; w += 16) {
++        int wstart = 0;
++        for (int g = 0; g < num_bands; g++) {
++            AacPsyBand *band = &pch->band[w+g];
++            float form_factor = 0.0f, energy = 0.0f, Temp;
++
++            if (wstart < cutoff) {
++                for (int i = start; i < start + band_sizes[g]; i++) {
++                    energy      += square[i];
++                    form_factor += root[i];
++                }
++            }
++            Temp = energy > 0 ? sqrtf((float)band_sizes[g] / energy) : 0;
++            band->energy   = energy;
++            band->thr      = energy * 0.001258925f;
++            band->nz_lines = form_factor * sqrtf(Temp);
++
++            start += band_sizes[g];
++            wstart += band_sizes[g];
++        }
++    }
++}
++
++static void psy_hp_filter(const float *firbuf, float *hpfsmpl, const float *psy_fir_coeffs)
++{
++    for (int i = 0; i < AAC_BLOCK_SIZE_LONG; i += 8) {
++        __m256 sum1 = _mm256_loadu_ps(firbuf + i + (PSY_LAME_FIR_LEN - 1) / 2);
++        __m256 sum2 = _mm256_setzero_ps();
++        for (int j = 0; j < ((PSY_LAME_FIR_LEN - 1) / 2) - 1; j += 2) {
++            __m256 a = _mm256_add_ps(_mm256_loadu_ps(firbuf + i + j), _mm256_loadu_ps(firbuf + i + PSY_LAME_FIR_LEN - j));
++            __m256 b = _mm256_add_ps(_mm256_loadu_ps(firbuf + i + j + 1), _mm256_loadu_ps(firbuf + i + PSY_LAME_FIR_LEN - j - 1));
++            sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(_mm256_broadcast_ss(psy_fir_coeffs + j), a));
++            sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(_mm256_broadcast_ss(psy_fir_coeffs + j + 1), b));
++        }
++        _mm256_storeu_ps(hpfsmpl + i, _mm256_mul_ps(_mm256_add_ps(sum1, sum2), _mm256_set1_ps(32768.0f)));
++    }
++}
++
++/** Highest magnitude, and no less than `floor` */
++static av_always_inline float peak(const float *in, int size, float floor)
++{
++    const __m256 abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
++    __m256 max = _mm256_set1_ps(floor);
++    __m128 x;
++    int i = 0;
++
++    for (; i + 8 <= size; i += 8)
++        max = _mm256_max_ps(max, _mm256_and_ps(_mm256_loadu_ps(in + i), abs));
++    if (i < size) // the last eight again
++        max = _mm256_max_ps(max, _mm256_and_ps(_mm256_loadu_ps(in + size - 8), abs));
++    x = _mm_max_ps(_mm256_castps256_ps128(max), _mm256_extractf128_ps(max, 1));
++    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
++    return _mm_cvtss_f32(_mm_max_ss(x, _mm_movehdup_ps(x)));
++}
