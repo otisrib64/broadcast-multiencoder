@@ -4,6 +4,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Changed
+- **AAC encoding takes about a third less CPU, with the same output to the last bit.** With 32 destinations and a different mix for each, the whole program goes from 9.0 to 6.4 CPU cores on a Ryzen 7 2700X. The production image patches the AAC encoder of FFmpeg for processors with AVX2 and FMA; others run the original code ([proof](bench/aac_identical.sh)).
+
 ## [0.3.1] - 2026-12-31 (pre-release)
 
 A sharper picture at 720p, an API ready for a dashboard, four fixes, and the code and the documents reorganized.
