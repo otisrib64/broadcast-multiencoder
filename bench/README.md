@@ -21,6 +21,7 @@ The first five tests drive the real engine and live with the end-to-end tests. T
 Two more tools look at one program from the inside. They need only Python, FFmpeg and the GStreamer tools:
 
 - `bench/fanout_cost.py --destinations 1 4 8 32` adds up the CPU time of every engine thread.
+- `bench/aac_identical.sh` proves that the patched AAC encoder of the production image gives the same bytes as the original one, and shows the CPU each takes.
 - `bench/shared_audio_on_air.py` splits and joins shared AAC encodes on air and checks the recordings.
 
 Recordings take several GB: point `BME_E2E_OUT` at a disk, not at a `tmpfs`. Keep the machine otherwise idle, because a test sender that falls behind real time looks exactly like an engine that drops frames.

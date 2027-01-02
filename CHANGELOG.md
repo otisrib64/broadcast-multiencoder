@@ -6,6 +6,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ### Changed
 - **With an SRT input and NVENC, pictures stay on the graphics card** from the decoder to the encoder, also when they are deinterlaced or scaled down. The pictures are the same, byte for byte. Cards that do not run the programs in `kernels.ptx` keep scaling on the processor.
+- **AAC encoding takes about a third less CPU, with the same output to the last bit for sound up to 0 dB.** With 32 destinations and a different mix for each, the whole program goes from 9.3 to 6.7 CPU cores on a Ryzen 7 2700X. The production image patches the AAC encoder of FFmpeg for processors with AVX2 and FMA; others run the original code ([proof](bench/aac_identical.sh)).
 
 ## [0.3.1] - 2026-12-31 (pre-release)
 
