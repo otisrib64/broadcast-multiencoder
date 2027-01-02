@@ -193,6 +193,60 @@ def quality(copy: dict) -> str:
 '''
 
 
+# CPU cores of one program, (version 0.3.1, this version), from docs/measurements.md. The heaviest bar fills the scale.
+DESTINATIONS = (4, 8, 16, 32)
+CPU_SAME = [(2.0, 0.5), (3.1, 0.6), (5.6, 0.8), (11.1, 1.3)]
+CPU_DIFFERENT = [(2.1, 1.1), (3.1, 1.9), (5.4, 3.3), (10.8, 6.2)]
+CPU_HEIGHT, CPU_BAR, CPU_ROW, CPU_SCALE = 640, 30, 96, 380
+CPU_COPY = {
+    "": {
+        "heading": "Less CPU for the same output",
+        "scale": "CPU cores used by one program, by number of SRT destinations. Lower is better.",
+        "legend": ("Version 0.3.1", "Next version"),
+        "panels": ("The same mix on every destination", "A different mix on each destination"),
+        "row": "destinations", "decimal": ".",
+    },
+    ".pt-BR": {
+        "heading": "Menos CPU para a mesma transmissão",
+        "scale": "Núcleos de CPU usados por um programa, por número de destinos SRT. Menor é melhor.",
+        "legend": ("Versão 0.3.1", "Próxima versão"),
+        "panels": ("A mesma mixagem em todos os destinos", "Uma mixagem diferente em cada destino"),
+        "row": "destinos", "decimal": ",",
+    },
+}
+
+
+def cpu(copy: dict) -> str:
+    """Build the chart of CPU use before and after, for one language dictionary."""
+    new_color, heaviest = CABLES[3], max(before for before, _ in CPU_SAME + CPU_DIFFERENT)
+    number = lambda value: f"{value:.1f}".replace(".", copy["decimal"])
+    body, spoken = "", []
+    for left, heading, rows in zip((54, 680), copy["panels"], (CPU_SAME, CPU_DIFFERENT)):
+        body += text(CONDENSED, left, 226, 34, WHITE, heading)
+        spoken.append(heading + ": " + ", ".join(
+            f"{count} {copy['row']}, {number(before)} / {number(after)}" for count, (before, after) in zip(DESTINATIONS, rows)))
+        for row, (count, values) in enumerate(zip(DESTINATIONS, rows)):
+            y = 254 + row * CPU_ROW
+            body += text(CONDENSED, left, y + 43, 40, WHITE, str(count))
+            for bar, (value, color) in enumerate(zip(values, (SOFT, new_color))):
+                top, width = y + bar * (CPU_BAR + 2), CPU_SCALE * value / heaviest
+                body += (f'<rect x="{left + 60}" y="{top}" width="{width:.1f}" height="{CPU_BAR}" fill="{color}"/>'
+                         + text(CONDENSED, left + 60 + width + 10, top + 25, 28, WHITE, number(value)))
+    legend, x = "", 54.0
+    for name, color in zip(copy["legend"], (SOFT, new_color)):
+        legend += f'<rect x="{x:.1f}" y="152" width="20" height="20" fill="{color}"/>' + text(SANS, x + 30, 169, 21, WHITE, name)
+        x += 30 + text_width(SANS, 21, name) + 40
+    title = f"{copy['scale']} {' / '.join(copy['legend'])}. {'. '.join(spoken)}."
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {CPU_HEIGHT}" role="img" aria-labelledby="t">
+<title id="t">{title}</title>
+<rect width="{WIDTH}" height="{CPU_HEIGHT}" fill="{GROUND}"/>
+{text(CONDENSED, 50, 84, 66, WHITE, copy["heading"])}
+{text(SANS, 54, 126, 24, SOFT, copy["scale"])}
+{legend}{body}
+</svg>
+'''
+
+
 # The night of 0.3.0, from docs/measurements.md. One line per program, and a cut for each failure caused in the first.
 NIGHT_HEIGHT, NIGHT_FAILURES = 560, 73
 NIGHT_COPY = {
@@ -238,6 +292,8 @@ for language, copy in COPY.items():
     (images / f"cover{language}.svg").write_text(cover(copy, HEIGHT, animated=True), encoding="utf-8")
 for language, copy in QUALITY_COPY.items():
     (images / f"quality{language}.svg").write_text(quality(copy), encoding="utf-8")
+for language, copy in CPU_COPY.items():
+    (images / f"cpu{language}.svg").write_text(cpu(copy), encoding="utf-8")
 for language, copy in NIGHT_COPY.items():
     (images / f"night{language}.svg").write_text(night(copy), encoding="utf-8")
 if len(sys.argv) > 2:  # static 1280x640 page, to be rendered into social-preview.png

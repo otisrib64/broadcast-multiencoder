@@ -225,6 +225,35 @@ RTX 4070 Ti, 31 December 2026. The engine of 0.3.1 over the published 0.3.0 imag
 
 This is much shorter than the night of 0.3.0. Senders and receivers were software, in the same machine.
 
+## Less CPU in the next version
+
+### One program, many destinations
+
+Ryzen 7 2700X and RTX 2080 Ti, 1 and 2 January 2027, `bench/fanout_cost.py`. One 1080p59.94 program with 16 channels, one H.264 encode, and eight stereo AAC tracks for each SRT destination. Three rounds, 0.3.1 and the new engine in turn, 12 s each. Each number is the median, in CPU cores:
+
+| Destinations | Same mix, 0.3.1 | Same mix, new | Different mixes, 0.3.1 | Different mixes, new |
+|---|---|---|---|---|
+| 4 | 2.0 | 0.5 | 2.1 | 1.1 |
+| 8 | 3.1 | 0.6 | 3.1 | 1.9 |
+| 16 | 5.6 | 0.8 | 5.4 | 3.3 |
+| 32 | 11.1 | 1.3 | 10.8 | 6.2 |
+
+Engines, senders, and receivers shared the machine. With 32 destinations, 0.3.1 lost some of them in two of its six runs, one with each kind of mix, because the machine had no CPU left. Those two runs are out of the medians. The new engine kept every destination in all its runs.
+
+### Five programs on the RTX 4070 Ti
+
+The production images, built from `docker/Dockerfile.engine`, 2 January 2027. Five different programs, each with one SRT and one RTMP destination, sent and recorded by another container. Three rounds of 60 s for each version, in turn. Mean of the three:
+
+| Five programs together | 0.3.1 | New |
+|---|---|---|
+| CPU | 1.80 cores | 0.81 cores |
+| Memory | 3140 MB | 1910 MB |
+| Graphics card memory | 2579 MB | 1755 MB |
+| Graphics processor in use | 16.7% | 2.9% |
+| Encoder in use | 52.5% | 52.6% |
+
+@NIGHT_DOC@
+
 ## Memory after reconnections
 
 An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.
@@ -252,6 +281,8 @@ That run also reported five sync problems, about 12 s each. They came from the t
 The two metrics disagree, so call it a tie. Multipass, adaptive quantization, and lookahead did not improve both at once, so the encoder settings stay as they are.
 
 ## Picture quality, next to OBS
+
+<img src="images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 80.2 and 80.1, H.265 81.2 and 81.4, AV1 82.2 and 82.3. 720p59.94 at 3 Mbps: H.264 70.5 and 71.1, H.265 71.4 and 72.1, AV1 72.7 and 73.4. 1080p59.94 at 3 Mbps: H.264 67.2 and 67.4, H.265 72.3 and 72.9, AV1 73.5 and 74.0. 720p59.94 at 1.5 Mbps: H.264 55.6 and 55.7, H.265 58.5 and 59.1, AV1 59.8 and 61.0.">
 
 ### A sharper 720p in 0.3.1
 

@@ -23,50 +23,54 @@ O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/)
 
 [Teste em casa](#teste-em-casa) · [Rode o seu programa](#rode-o-seu-programa) · [Documentação em inglês](docs/README.md) · [Desenvolvimento](#desenvolvimento)
 
-## O que há de novo na 0.3.1
+## O que vem na próxima versão
+
+<img src="docs/images/cpu.pt-BR.svg" width="100%" alt="Núcleos de CPU usados por um programa, versão 0.3.1 e próxima versão. A mesma mixagem em todos os destinos: 4 destinos, 2,0 e 0,5; 8, 3,1 e 0,6; 16, 5,6 e 0,8; 32, 11,1 e 1,3. Uma mixagem diferente em cada destino: 4 destinos, 2,1 e 1,1; 8, 3,1 e 1,9; 16, 5,4 e 3,3; 32, 10,8 e 6,2.">
+
+Medido em um Ryzen 7 2700X, com um vídeo em 1080p59.94 e oito faixas AAC estéreo por destino. A imagem e a codificação do som são as mesmas de antes. [Como foi medido](docs/measurements.md#less-cpu-in-the-next-version) (em inglês)
+
+- **Destinos com a mesma mixagem dividem uma só codificação de áudio.** Antes, cada um pagava pela sua.
+- **A imagem fica na placa de vídeo** do decoder ao encoder, mesmo quando é desentrelaçada ou reduzida.
+- **Cada codificação em AAC custa cerca de um terço a menos.**
+
+Isso já está no código, mas ainda não em uma imagem publicada. Para testar, [compile a imagem](#desenvolvimento).
+
+@NIGHT_PT@
+
+## O que há de novo na 0.3.1 e na 0.3.0
 
 - **Imagem mais nítida em 720p**: 2 pontos de VMAF a mais, agora a cerca de 1 ponto do OBS ou menos.
-- **Uma API pronta para o seu próprio dashboard**, com um [guia](docs/dashboard.md) e [exemplos que funcionam](examples/api/README.md) (em inglês). Ela pode impedir que duas pessoas apaguem os ajustes de som uma da outra.
-- **Quatro correções** no som, no mapa de áudio salvo e nos alarmes.
+- **Uma API pronta para o seu próprio dashboard**, com um [guia](docs/dashboard.md) e [exemplos que funcionam](examples/api/README.md) (em inglês). Alarmes e eventos dizem o que está errado agora e o que aconteceu enquanto ninguém olhava.
+- **O que o operador para continua fora do ar**, mesmo depois de uma queda do programa ou da energia, até alguém iniciar de novo.
+- **Quando a entrada falha**, a última imagem fica no ar e o som que ainda chega continua. A cartela é opcional.
+- **H.265 e AV1 por Enhanced RTMP**, e qualquer canal em qualquer posição de qualquer destino, no ar.
 
 [Lista completa de mudanças](CHANGELOG.md) (em inglês) · [Baixar a 0.3.1](https://github.com/otisrib64/broadcast-multiencoder/releases/tag/v0.3.1) · Atualize o `bme-control` primeiro, depois os engines.
 
-## O que há de novo na 0.3.0
-
-<img src="docs/images/night.pt-BR.svg" width="100%" alt="A noite da versão 0.3.0: cinco programas por 6 h 07 min em uma RTX 4070 Ti. 73 falhas provocadas no primeiro programa, 73 recuperadas. 3401 gravações de um minuto, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas. 61% do encoder da placa em uso.">
-
-O teste foi feito em 31 de dezembro de 2026, com a própria imagem publicada. Quem enviava e quem recebia o sinal eram programas, na mesma máquina. [Tudo o que foi testado](docs/measurements.md#the-released-030-image-on-the-card) (em inglês)
-
-- **O que o operador para continua fora do ar**, mesmo depois de uma queda do programa ou da energia, até alguém iniciar de novo.
-- **Alarmes e eventos na API** dizem o que está errado agora e o que aconteceu enquanto ninguém olhava.
-- **Quando a entrada falha**, a última imagem fica no ar e o som que ainda chega continua. A cartela é opcional.
-- **Som e imagem continuam juntos** depois que o envio trava, com até 10 ms de diferença nos nossos testes.
-- **H.265 e AV1 por Enhanced RTMP**, e qualquer canal em qualquer posição de qualquer destino, no ar.
-
-
 ## Qualidade de imagem, ao lado do OBS
 
-<img src="docs/images/quality.pt-BR.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder e OBS Studio. 1080p59,94 a 6 Mbps: H.264 80,2 e 80,1, H.265 81,2 e 81,4, AV1 82,2 e 82,3. 720p59,94 a 3 Mbps: H.264 70,5 e 71,1, H.265 71,4 e 72,1, AV1 72,7 e 73,4. 1080p59,94 a 3 Mbps: H.264 67,2 e 67,4, H.265 72,3 e 72,9, AV1 73,5 e 74,0. 720p59,94 a 1,5 Mbps: H.264 55,6 e 55,7, H.265 58,5 e 59,1, AV1 59,8 e 61,0.">
+| VMAF, este projeto / OBS | H.264 | H.265 | AV1 |
+|---|---|---|---|
+| 1080p59.94 a 6 Mbps | 80,2 / 80,1 | 81,2 / 81,4 | 82,2 / 82,3 |
+| 720p59.94 a 3 Mbps | 70,5 / 71,1 | 71,4 / 72,1 | 72,7 / 73,4 |
 
-A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. As notas em 720p usam o filtro da 0.3.1. [Método e mais resultados](docs/measurements.md#picture-quality-next-to-obs)
+A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. Medido em dezembro de 2026 com a 0.3.1. [Gráfico, método e taxas mais baixas](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
 
 ### Veja com os seus olhos
 
-AV1, ampliado sem suavização. **720p a 3 Mbps:** repare no escudo da camiseta e no contorno do olho. Este projeto, com o filtro da 0.3.1, fica perto do OBS.
+AV1, ampliado sem suavização. **720p a 3 Mbps:** repare no escudo da camiseta. Este projeto fica perto do OBS.
 
 <a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-720-face.webp" width="100%" alt="Rosto e camiseta com escudo, ampliados: original, este projeto e OBS, em 720p a 3 Mbps"></a>
-
-<a href="docs/picture-comparison.md"><img src="docs/images/comparison/bunny-720-face.webp" width="100%" alt="Pelo e olho, ampliados: original, este projeto e OBS, em 720p a 3 Mbps"></a>
 
 **1080p a 6 Mbps:** empate.
 
 <a href="docs/picture-comparison.md"><img src="docs/images/comparison/fans-1080-face.webp" width="100%" alt="O mesmo rosto e a mesma camiseta, ampliados: original, este projeto e OBS, em 1080p a 6 Mbps"></a>
 
-[Imagens em tamanho real e a nota de cada cena](docs/picture-comparison.md) (em inglês)
+[Mais cenas, imagens em tamanho real e a nota de cada cena](docs/picture-comparison.md) (em inglês)
 
-<sub>Imagens: "World Cup", © James Leslie Skinner, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) · Big Buck Bunny, © 2008 Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)</sub>
+<sub>Imagens: "World Cup", © James Leslie Skinner, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)</sub>
 
-Os testes são recentes, de dezembro de 2026. O projeto está sempre mudando, e os números vão mudar junto. Ficou com alguma dúvida sobre eles? [Entre em contato](#como-ajudar). Fez os seus próprios testes? [Mande os seus números](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml): eles ajudam o projeto, seja qual for o resultado.
+O projeto está sempre mudando, e os números vão mudar junto. Ficou com alguma dúvida sobre eles? [Entre em contato](#como-ajudar). Fez os seus próprios testes? [Mande os seus números](https://github.com/otisrib64/broadcast-multiencoder/issues/new?template=hardware.yml): eles ajudam o projeto, seja qual for o resultado.
 
 ## Por que ele existe
 
@@ -156,12 +160,7 @@ Destinos com o mesmo perfil compartilham o vídeo codificado. O áudio pode ser 
 
 ## Testado na base da pancada
 
-Antes da noite da 0.3.0, em 24 e 25 de dezembro, quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/soak-sync-dark.svg">
-  <img src="docs/images/soak-sync-light.svg" alt="Sincronia de áudio e vídeo de quatro engines em 27 horas: todas as medidas entre -17,3 e +8,1 ms">
-</picture>
+O teste mais longo até agora foi em 24 e 25 de dezembro de 2026, com o código da 0.2.0: quatro programas rodaram por 27 h em uma RTX 4070 Ti. Dois sinais de entrada tinham o relógio errado de propósito. Em outro programa, a entrada ou o servidor RTMP era derrubado ou congelado a cada 10 minutos.
 
 | Medida | Resultado |
 |---|---|
