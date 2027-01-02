@@ -268,7 +268,7 @@ Encoder use was 61% (median) and 88% (highest), and the card stayed at 51 °C or
 
 **The two runs that failed:**
 
-- `av1_and_h265` read the sound of the AV1 recording 19.3 ms late, with a limit of 16.7 ms. Repeated with the whole recording kept, a run that reads 18.3 ms reads 6 to 7 ms before the test cuts the MP4 file. The cut moves the picture, not the engine. Nothing was changed in the test.
+- `av1_and_h265` read the sound of the AV1 recording 19.3 ms late, with a limit of 16.7 ms. Repeated with the whole recording kept, a run that reads 18.3 ms reads 6 to 7 ms before the test cuts the MP4 file. The cut moves the picture, not the engine: cut at 12 points, that recording reads from 7.3 to 20.0 ms as MP4, and 6.0 ms every time as Matroska. The test now cuts to Matroska, with the same limit.
 - `uneven_track` read a pace 53 ms uneven with the output buffer on, with a limit of 40 ms. The engine had released every unit with at least 104 ms to spare. Both versions then ran side by side for 15 min, in 144 windows of 6 s each. 143 windows read 21 or 22 ms in both. The highest was 32 ms in 0.3.1 and 33 ms in the new one. The cause of that one reading is not known.
 
 Senders and receivers were software, in the same machine, with a test signal.

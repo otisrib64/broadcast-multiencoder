@@ -515,8 +515,11 @@ def run_tool(script: str, *args: str) -> tuple[bool, str]:
 def cut(source: Path, start_s: float, seconds: float, name: str) -> Path:
     """Copy part of the recording without re-encoding.
     The cut can begin early at a picture that can start playback.
+    An MP4 cut moves the picture against the sound by up to a frame, so it becomes Matroska.
     """
     target = source.with_name(name)
+    if target.suffix == ".mp4":
+        target = target.with_suffix(".mkv")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start_s), "-i", str(source),
                     "-t", str(seconds), "-map", "0", "-c", "copy", str(target)], check=True, timeout=60)
     return target
