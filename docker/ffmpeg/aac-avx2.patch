@@ -706,10 +706,10 @@ index 0000000..1bd7838
 +#endif /* AVCODEC_X86_AACCODER_TRELLIS_AVX2_H */
 diff --git a/libavcodec/x86/aaccoder_twoloop_avx2.h b/libavcodec/x86/aaccoder_twoloop_avx2.h
 new file mode 100644
-index 0000000..3b65a93
+index 0000000..72ecdb6
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_twoloop_avx2.h
-@@ -0,0 +1,879 @@
+@@ -0,0 +1,882 @@
 +/*
 + * AAC encoder: two-loop quantizer search for CPUs with AVX2
 + *
@@ -1006,17 +1006,20 @@ index 0000000..3b65a93
 + */
 +static av_always_inline AACTwoLoopDist *look_at_band(TwoLoop *tl, const SingleChannelElement *sce, int band, int round)
 +{
-+    int sf = sce->sf_idx[band];
++    const int sf = sce->sf_idx[band];
 +    if (unlikely(sf >= 218)) {
-+        if (tl->counted[band] >> 8 != round) {
-+            AACTwoLoopDist *other = &tl->other[band];
-+            if (tl->now[band] != other) // keep it where no other scalefactor takes its place
-+                *other = *tl->now[band];
-+            else if (!other->key)
-+                other->flags = compare_dist(tl, band, 0, other, 0.0f);
-+            return tl->now[band] = other;
++        /* This distortion belongs to another scalefactor than the present one. Keep it apart, for in
++         * the cache the scalefactors that are tried next may take its place. */
++        AACTwoLoopDist *other = &tl->other[band];
++        if (tl->counted[band] >> 8 == round) {
++            tl->now_sf[band] = tl->counted[band] & 255;
++            *other = *band_dist(tl, band, tl->now_sf[band]);
++        } else if (tl->now[band] != other) {
++            *other = *tl->now[band];
++        } else if (!other->key) {
++            other->flags = compare_dist(tl, band, 0, other, 0.0f);
 +        }
-+        sf = tl->counted[band] & 255;
++        return tl->now[band] = other;
 +    }
 +    tl->now_sf[band] = sf;
 +    return tl->now[band] = band_dist(tl, band, sf);
