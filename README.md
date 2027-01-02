@@ -31,7 +31,7 @@ Measured on a Ryzen 7 2700X, with one 1080p59.94 video and eight stereo AAC trac
 
 - **Destinations with the same mix share one audio encode.** Each one used to pay for its own.
 - **The picture stays on the graphics card** from the decoder to the encoder, also when it is deinterlaced or made smaller.
-- **Each AAC encode costs about a third less.**
+- **Each AAC encode costs less** in the production image, on processors with AVX2 and FMA.
 
 This is already in the code, and not yet in a published image. To try it, [build the image](#development).
 
@@ -56,7 +56,7 @@ The production image ran this test on 2 January 2027. Senders and receivers were
 | 1080p59.94 at 6 Mbps | 80.2 / 80.1 | 81.2 / 81.4 | 82.2 / 82.3 |
 | 720p59.94 at 3 Mbps | 70.5 / 71.1 | 71.4 / 72.1 | 72.7 / 73.4 |
 
-Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality metric from Netflix, against [OBS Studio](https://obsproject.com) 33.0.3 on one RTX 4070 Ti. Measured in December 2026 with 0.3.1. [Chart, method, and lower bitrates](docs/measurements.md#picture-quality-next-to-obs)
+Scored with [VMAF](https://github.com/Netflix/vmaf), the open-source quality metric from Netflix, against [OBS Studio](https://obsproject.com) 33.0.3 on one RTX 4070 Ti. Measured in December 2026 with 0.3.0, and with the scaling filter of 0.3.1 at 720p. [Chart, method, and lower bitrates](docs/measurements.md#picture-quality-next-to-obs)
 
 ### See it for yourself
 

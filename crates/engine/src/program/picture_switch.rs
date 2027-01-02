@@ -287,7 +287,10 @@ mod tests {
             .property_from_str("background", "black")
             .build()
             .unwrap();
-        let switch: gst::Element = PictureSwitch::new(picture(200)).upcast();
+        // GStreamer 1.24 puts out one picture before the first live one. There `compositor` is black.
+        let mut black = vec![16; SIZE];
+        black[64 * 48..].fill(128);
+        let switch: gst::Element = PictureSwitch::new(gst::Buffer::from_slice(black)).upcast();
         assert_eq!(run(&switch, &live, true), run(&compositor, &live, true));
     }
 

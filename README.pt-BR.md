@@ -31,7 +31,7 @@ Medido em um Ryzen 7 2700X, com um vídeo em 1080p59.94 e oito faixas AAC estér
 
 - **Destinos com a mesma mixagem dividem uma só codificação de áudio.** Antes, cada um pagava pela sua.
 - **A imagem fica na placa de vídeo** do decoder ao encoder, mesmo quando é desentrelaçada ou reduzida.
-- **Cada codificação em AAC custa cerca de um terço a menos.**
+- **Cada codificação em AAC custa menos** na imagem de produção, em processadores com AVX2 e FMA.
 
 Isso já está no código, mas ainda não em uma imagem publicada. Para testar, [compile a imagem](#desenvolvimento).
 
@@ -56,7 +56,7 @@ A imagem de produção fez este teste em 2 de janeiro de 2027. Quem enviava e qu
 | 1080p59.94 a 6 Mbps | 80,2 / 80,1 | 81,2 / 81,4 | 82,2 / 82,3 |
 | 720p59.94 a 3 Mbps | 70,5 / 71,1 | 71,4 / 72,1 | 72,7 / 73,4 |
 
-A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. Medido em dezembro de 2026 com a 0.3.1. [Gráfico, método e taxas mais baixas](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
+A comparação com o [OBS Studio](https://obsproject.com) 33.0.3 usou uma RTX 4070 Ti e o [VMAF](https://github.com/Netflix/vmaf), a métrica de qualidade de código aberto da Netflix. Os testes são de dezembro de 2026, com a 0.3.0 e, em 720p, com o filtro da 0.3.1. [Gráfico, método e taxas mais baixas](docs/measurements.md#picture-quality-next-to-obs) (em inglês)
 
 ### Veja com os seus olhos
 

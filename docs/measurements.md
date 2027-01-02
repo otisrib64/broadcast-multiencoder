@@ -1,8 +1,8 @@
 # Measurements
 
-December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Unless a section says otherwise, every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
+December 2026 and January 2027, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Unless a section says otherwise, every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
 
-**Not measured:** a real SRT receiver, any other GPU, and DeckLink.
+**Not measured:** a real SRT receiver, DeckLink, and any other GPU, except for one test on an RTX 2080 Ti.
 
 ## 16-channel SRT pilot on CPU, 26 December 2026
 
@@ -108,7 +108,7 @@ One hour does not show slow leaks, and the receiver was software.
 
 ## Twelve hours of everything at once
 
-RTX 4070 Ti, night of 27 to 28 December 2026, with the code of the next version. Five programs sent SRT and RTMP to a receiver in another container, one latency probe ran all the time, and one more slot ran 44 rounds of the short tests. Program 1 had a failure every 5 min; program 5 had a deliberately uneven sender.
+RTX 4070 Ti, night of 27 to 28 December 2026, with code from before 0.3.0. Five programs sent SRT and RTMP to a receiver in another container, one latency probe ran all the time, and one more slot ran 44 rounds of the short tests. Program 1 had a failure every 5 min; program 5 had a deliberately uneven sender.
 
 | | Result |
 |---|---|

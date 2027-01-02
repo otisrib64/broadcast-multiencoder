@@ -73,4 +73,8 @@ for seed in 1 2 3 4; do
     [[ "$crashed$wrong" == 00 ]] || different=1
   done
 done
-[[ "$different" == 0 ]] && echo "same bytes in every case" || { echo "the encoders differ" >&2; exit 1; }
+if [[ "$different" != 0 ]]; then
+  echo "the encoders differ" >&2
+  exit 1
+fi
+echo "same bytes in every case"

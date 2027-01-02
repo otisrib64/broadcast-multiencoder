@@ -5,9 +5,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ## [Unreleased]
 
 ### Changed
-- **Destinations with the same mix share one AAC encode, and the engine writes the SRT transport stream itself.** With 32 SRT destinations that carry the same eight stereo tracks, one program goes from 11.1 to 1.3 CPU cores on a Ryzen 7 2700X ([measurements](docs/measurements.md#less-cpu-in-the-next-version)).
-- **With an SRT input and NVENC, pictures stay on the graphics card** from the decoder to the encoder, also when they are deinterlaced or scaled down. The pictures are the same, byte for byte. Cards that do not run the programs in `kernels.ptx` keep scaling on the processor.
-- **AAC encoding takes about a third less CPU, with the same output to the last bit for sound up to 0 dB.** Together with the two changes above, one program with 32 destinations and a different mix for each goes from 10.8 to 6.2 CPU cores on a Ryzen 7 2700X. The production image patches the AAC encoder of FFmpeg for processors with AVX2 and FMA; others run the original code ([proof](bench/aac_identical.sh)).
+- **Destinations with the same mix share one AAC encode, and the engine writes the SRT transport stream itself.** Together with the two changes below, one program with 32 SRT destinations that carry the same eight stereo tracks goes from 11.1 to 1.3 CPU cores on a Ryzen 7 2700X ([measurements](docs/measurements.md#less-cpu-in-the-next-version)).
+- **With an SRT input and NVENC, pictures stay on the graphics card** from the decoder to the encoder, also when they are deinterlaced or scaled down. The pictures are the same, byte for byte. Cards that do not run the programs in `kernels.ptx` keep deinterlacing and scaling on the processor.
+- **Faster AAC encoding, with the same output to the last bit for sound up to 0 dB.** Together with the two changes above, one program with 32 destinations and a different mix for each goes from 10.8 to 6.2 CPU cores on a Ryzen 7 2700X. The production image patches the AAC encoder of FFmpeg for processors with AVX2 and FMA; others run the original code ([proof](bench/aac_identical.sh)).
 
 ## [0.3.1] - 2026-12-31 (pre-release)
 
