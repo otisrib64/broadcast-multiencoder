@@ -278,10 +278,10 @@ index ebf4584..04c4fec 100644
  OBJS-$(CONFIG_ALAC_DECODER)            += x86/alacdsp_init.o
 diff --git a/libavcodec/x86/aaccoder_avx2.c b/libavcodec/x86/aaccoder_avx2.c
 new file mode 100644
-index 0000000..0786dee
+index 0000000..7e2cf89
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_avx2.c
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,84 @@
 +/*
 + * AAC encoder: the coders of aaccoder.c for CPUs with AVX2
 + *
@@ -339,9 +339,14 @@ index 0000000..0786dee
 +
 +static float max_abs_avx2(const float *in, int size)
 +{
-+    __m256 max = _mm256_setzero_ps();
-+    for (int i = 0; i < size; i += 8)
-+        max = _mm256_max_ps(max, ABS8(_mm256_loadu_ps(in + i)));
++    __m256 max = _mm256_setzero_ps(), nan = max;
++    for (int i = 0; i < size; i += 8) {
++        __m256 x = _mm256_loadu_ps(in + i);
++        nan = _mm256_or_ps(nan, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
++        max = _mm256_max_ps(max, ABS8(x));
++    }
++    if (_mm256_movemask_ps(nan)) // what it does depends on the order
++        return max_abs(in, size);
 +    return hmax8(max);
 +}
 +
@@ -363,10 +368,10 @@ index 0000000..0786dee
 +}
 diff --git a/libavcodec/x86/aaccoder_ms_avx2.h b/libavcodec/x86/aaccoder_ms_avx2.h
 new file mode 100644
-index 0000000..37a676f
+index 0000000..be13a81
 --- /dev/null
 +++ b/libavcodec/x86/aaccoder_ms_avx2.h
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,166 @@
 +/*
 + * AAC encoder: choice of mid/side stereo for CPUs with AVX2
 + *
@@ -400,12 +405,13 @@ index 0000000..37a676f
 +{
 +    int start = 0, w, w2, g, sid_sf_boost, prev_mid, prev_side;
 +    uint8_t nextband0[128], nextband1[128];
-+    DECLARE_ALIGNED(32, float, M)[136];
-+    DECLARE_ALIGNED(32, float, S)[136];
-+    DECLARE_ALIGNED(32, float, M34)[136];
-+    DECLARE_ALIGNED(32, float, S34)[136];
-+    DECLARE_ALIGNED(32, float, L34)[136];
-+    DECLARE_ALIGNED(32, float, R34)[136];
++    /* all the windows of a group: up to 8 with bands of up to 36, or a single one with bands of up to 96 */
++    DECLARE_ALIGNED(32, float, M)[8*36];
++    DECLARE_ALIGNED(32, float, S)[8*36];
++    DECLARE_ALIGNED(32, float, M34)[8*36];
++    DECLARE_ALIGNED(32, float, S34)[8*36];
++    DECLARE_ALIGNED(32, float, L34)[8*36];
++    DECLARE_ALIGNED(32, float, R34)[8*36];
 +    const float lambda = s->lambda;
 +    const float mslambda = FFMIN(1.0f, lambda / 120.f);
 +    SingleChannelElement *sce0 = &cpe->ch[0];
@@ -432,6 +438,7 @@ index 0000000..37a676f
 +                float Mmax, Smax;
 +                int B0 = 0;
 +
++                av_assert2(len*size <= FF_ARRAY_ELEMS(M));
 +                /* Must compute mid/side SF and book for the whole window group */
 +                for (w2 = 0; w2 < len; w2++) {
 +                    const float *l = sce0->coeffs + start + (w+w2)*128, *r = sce1->coeffs + start + (w+w2)*128;
@@ -443,25 +450,18 @@ index 0000000..37a676f
 +                        _mm_storeu_ps(d + i, _mm_sub_ps(vm, vr));
 +                    }
 +                }
-+                for (int i = len*size; i < FFALIGN(len*size, 8); i++)
-+                    M[i] = S[i] = 0.0f;
++                abs_pow34_avx2(M34, M, len*size);
++                abs_pow34_avx2(S34, S, len*size);
 +                for (int i = 0; i < len*size; i += 8) {
-+                    __m256 m, d;
-+                    abs_pow34_avx2(M34 + i, M + i, 8);
-+                    abs_pow34_avx2(S34 + i, S + i, 8);
-+                    m = _mm256_load_ps(M34 + i);
-+                    d = _mm256_load_ps(S34 + i);
-+                    max_m = _mm256_max_ps(max_m, m);
-+                    max_s = _mm256_max_ps(max_s, d);
++                    max_m = _mm256_max_ps(max_m, load_band(M34 + i, len*size - i));
++                    max_s = _mm256_max_ps(max_s, load_band(S34 + i, len*size - i));
 +                }
 +                Mmax = hmax8(max_m);
 +                Smax = hmax8(max_s);
 +                for (w2 = 0; w2 < len; w2++) {
 +                    const float *l = sce0->coeffs + start + (w+w2)*128, *r = sce1->coeffs + start + (w+w2)*128;
-+                    for (int i = 0; i < size; i += 4) {
-+                        _mm_storeu_ps(L34 + w2*size + i, abs_pow34_sse4(_mm_loadu_ps(l + i)));
-+                        _mm_storeu_ps(R34 + w2*size + i, abs_pow34_sse4(_mm_loadu_ps(r + i)));
-+                    }
++                    abs_pow34_avx2(L34 + w2*size, l, size);
++                    abs_pow34_avx2(R34 + w2*size, r, size);
 +                    B0 += band_bits(l, L34 + w2*size, size, sce0->sf_idx[band], sce0->band_type[band])
 +                        + band_bits(r, R34 + w2*size, size, sce1->sf_idx[band], sce1->band_type[band]);
 +                }
@@ -1591,10 +1591,10 @@ index 0000000..3b65a93
 +#endif /* AVCODEC_X86_AACCODER_TWOLOOP_AVX2_H */
 diff --git a/libavcodec/x86/aacenc_avx2.h b/libavcodec/x86/aacenc_avx2.h
 new file mode 100644
-index 0000000..84aa0ac
+index 0000000..14427be
 --- /dev/null
 +++ b/libavcodec/x86/aacenc_avx2.h
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,638 @@
 +/*
 + * AAC encoder: AVX2 quantization kernels
 + *
@@ -1630,6 +1630,7 @@ index 0000000..84aa0ac
 +#include <immintrin.h>
 +#include <math.h>
 +
++#include "libavutil/avassert.h"
 +#include "libavutil/intmath.h"
 +#include "libavutil/mem_internal.h"
 +#include "libavutil/thread.h"
@@ -1708,19 +1709,32 @@ index 0000000..84aa0ac
 +    [11] = SHAPE(16, 17, 0, 0),
 +};
 +
-+/** Scale and round eight magnitudes, as quantize_bands() does. */
-+static av_always_inline __m256i quant8(const float *scaled, __m256 Q34, __m256 round, __m256 maxval)
++/**
++ * Next eight values of a band, of which `left` remain: a multiple of 4. Zeros take the place of
++ * what comes after the band, so that it is never read and nothing can depend on it.
++ */
++static av_always_inline __m256 load_band(const float *in, int left)
 +{
-+    __m256 x = _mm256_mul_ps(_mm256_loadu_ps(scaled), Q34);
++    av_assert2(left > 0 && !(left & 3));
++    return left >= 8 ? _mm256_loadu_ps(in) : _mm256_zextps128_ps256(_mm_loadu_ps(in));
++}
++
++/** Scale and round eight magnitudes, as quantize_bands() does. */
++static av_always_inline __m256i quant8(__m256 scaled, __m256 Q34, __m256 round, __m256 maxval)
++{
++    __m256 x = _mm256_mul_ps(scaled, Q34);
 +    return _mm256_cvttps_epi32(_mm256_min_ps(_mm256_add_ps(x, round), maxval));
 +}
 +
-+/** What quant() gives for eight magnitudes, limited to 13 bits. */
++/**
++ * What quant() gives for eight magnitudes, limited to 13 bits. The limit comes before the conversion,
++ * which has no result for larger floats, and stands for NaN too: the result is an index from 0 to 8191.
++ */
 +static av_always_inline __m256i escape8(__m256 t, __m256 Q, __m256 round)
 +{
 +    __m256 a = _mm256_mul_ps(t, Q);
 +    a = _mm256_sqrt_ps(_mm256_mul_ps(a, _mm256_sqrt_ps(a)));
-+    return _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_add_ps(a, round)), _mm256_set1_epi32(8191));
++    return _mm256_cvttps_epi32(_mm256_min_ps(_mm256_add_ps(a, round), _mm256_set1_ps(8191.0f)));
 +}
 +
 +static av_always_inline __m256i log2_8(__m256i c)
@@ -1737,11 +1751,11 @@ index 0000000..84aa0ac
 +}
 +
 +/** Codebook indices of eight values: four pairs, or two groups of four in the low half. */
-+static av_always_inline __m128i index8(__m256i q, const float *in, const BookShape *b, const int is_pair)
++static av_always_inline __m128i index8(__m256i q, __m256 in, const BookShape *b, const int is_pair)
 +{
 +    __m128i x;
 +    // the sign of the input, or plus for a codebook without signs
-+    __m256i sign = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(in)), _mm256_set1_epi32(b->signs));
++    __m256i sign = _mm256_and_si256(_mm256_castps_si256(in), _mm256_set1_epi32(b->signs));
 +    q = _mm256_sign_epi32(q, _mm256_or_si256(sign, _mm256_set1_epi32(1)));
 +    x = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
 +    x = _mm_madd_epi16(x, _mm_set1_epi32(b->weights));
@@ -1789,7 +1803,6 @@ index 0000000..84aa0ac
 +
 +/**
 + * Quantize a band, and add up what is asked for.
-+ * May read up to 4 values behind the band.
 + */
 +static av_always_inline BandCost quantize_band(const float *in, const float *scaled, int size,
 +                                               int scale_idx, int cb, float lambda, const int want,
@@ -1810,8 +1823,9 @@ index 0000000..84aa0ac
 +
 +    for (int i = 0; i < size; i += 8) {
 +        const int n = FFMIN(size - i, 8) >> (is_pair ? 1 : 2);
-+        __m256  t   = ABS8(_mm256_loadu_ps(in + i));
-+        __m256i q   = quant8(scaled + i, Q34, round, maxv);
++        __m256  x   = load_band(in + i, size - i);
++        __m256  t   = ABS8(x);
++        __m256i q   = quant8(load_band(scaled + i, size - i), Q34, round, maxv);
 +        __m256i esc = _mm256_setzero_si256(), c = esc;
 +        __m256  clipped = _mm256_setzero_ps();
 +        DECLARE_ALIGNED(16, int, idx)[4];
@@ -1827,7 +1841,7 @@ index 0000000..84aa0ac
 +            }
 +        }
 +        if (want & (WANT_BITS | WANT_COST)) {
-+            _mm_store_si128((__m128i *)idx, index8(q, in + i, b, is_pair));
++            _mm_store_si128((__m128i *)idx, index8(q, x, b, is_pair));
 +            if (is_esc && unlikely(any_esc)) {
 +                __m256i l = log2_8(c);
 +                l = _mm256_sub_epi32(_mm256_add_epi32(l, l), _mm256_set1_epi32(3));
@@ -1856,11 +1870,6 @@ index 0000000..84aa0ac
 +            d = _mm256_mul_ps(d, d);
 +            v = _mm256_mul_ps(v, v);
 +            if (want & WANT_ROUGH) {
-+                if (size - i == 4) {
-+                    const __m256 half = _mm256_castsi256_ps(_mm256_setr_epi32(-1, -1, -1, -1, 0, 0, 0, 0));
-+                    d = _mm256_and_ps(d, half);
-+                    v = _mm256_and_ps(v, half);
-+                }
 +                sum  = _mm256_add_ps(sum, d);
 +                sum2 = _mm256_add_ps(sum2, v);
 +            }
@@ -1869,8 +1878,8 @@ index 0000000..84aa0ac
 +                if (is_pair) {
 +                    _mm_store_ps(rd, _mm_hadd_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1)));
 +                } else {
-+                    __m128 x = _mm256_castps256_ps128(d), y = _mm256_extractf128_ps(d, 1);
-+                    __m128 z = _mm_unpacklo_ps(x, y), w = _mm_unpackhi_ps(x, y);
++                    __m128 d0 = _mm256_castps256_ps128(d), d1 = _mm256_extractf128_ps(d, 1);
++                    __m128 z = _mm_unpacklo_ps(d0, d1), w = _mm_unpackhi_ps(d0, d1);
 +                    _mm_store_ps(rd, _mm_add_ps(_mm_add_ps(_mm_add_ps(z, _mm_movehl_ps(z, z)), w), _mm_movehl_ps(w, w)));
 +                }
 +                for (int j = 0; j < n; j++)
@@ -1942,14 +1951,8 @@ index 0000000..84aa0ac
 +static av_always_inline float rough_energy(const float *in, int size)
 +{
 +    __m256 sum = _mm256_setzero_ps();
-+    int i = 0;
-+    for (; i + 8 <= size; i += 8) {
-+        __m256 x = _mm256_loadu_ps(in + i);
-+        sum = _mm256_add_ps(sum, _mm256_mul_ps(x, x));
-+    }
-+    if (i < size) {
-+        __m256 x = _mm256_castps128_ps256(_mm_loadu_ps(in + i));
-+        x   = _mm256_insertf128_ps(x, _mm_setzero_ps(), 1);
++    for (int i = 0; i < size; i += 8) {
++        __m256 x = load_band(in + i, size - i);
 +        sum = _mm256_add_ps(sum, _mm256_mul_ps(x, x));
 +    }
 +    return hsum8(sum);
@@ -1966,7 +1969,8 @@ index 0000000..84aa0ac
 +
 +    for (int i = 0; i < size; i += 8) {
 +        const int n = FFMIN(size - i, 8);
-+        __m256i q = quant8(scaled + i, Q34, round, maxv);
++        __m256  v = load_band(in + i, size - i);
++        __m256i q = quant8(load_band(scaled + i, size - i), Q34, round, maxv);
 +        __m256i esc = _mm256_cmpeq_epi32(q, _mm256_set1_epi32(16));
 +        DECLARE_ALIGNED(16, int, idx)[4];
 +        for (int cb = (first - 1) & ~1; cb < 11; cb += 2) { // two codebooks at a time have one shape
@@ -1974,19 +1978,19 @@ index 0000000..84aa0ac
 +            const uint8_t *tab = qt.bits[cb + 1], *tab2 = qt.bits[FFMIN(cb + 2, 11)];
 +            const __m256i limited = _mm256_min_epi32(q, _mm256_set1_epi32(b->maxval));
 +            if (cb < 4) {
-+                _mm_store_si128((__m128i *)idx, index8(limited, in + i, b, 0));
++                _mm_store_si128((__m128i *)idx, index8(limited, v, b, 0));
 +                bits[cb + 1] += tab [idx[0]] + (n > 4 ? tab [idx[1]] : 0);
 +                bits[cb + 2] += tab2[idx[0]] + (n > 4 ? tab2[idx[1]] : 0);
 +                continue;
 +            }
-+            _mm_store_si128((__m128i *)idx, index8(limited, in + i, b, 1));
++            _mm_store_si128((__m128i *)idx, index8(limited, v, b, 1));
 +            bits[cb + 1] += tab[idx[0]] + tab[idx[1]] + (n > 4 ? tab[idx[2]] + tab[idx[3]] : 0);
 +            if (cb < 10)
 +                bits[cb + 2] += tab2[idx[0]] + tab2[idx[1]] + (n > 4 ? tab2[idx[2]] + tab2[idx[3]] : 0);
 +        }
 +        if (unlikely(!_mm256_testz_si256(esc, esc))) {
 +            const __m256 IQ = _mm256_set1_ps(ff_aac_pow2sf_tab[POW_SF2_ZERO + scale_idx - SCALE_ONE_POS + SCALE_DIV_512]);
-+            __m256  t = ABS8(_mm256_loadu_ps(in + i));
++            __m256  t = ABS8(v);
 +            __m256i l = log2_8(escape8(t, _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round));
 +            DECLARE_ALIGNED(32, int, x)[8];
 +            l = _mm256_sub_epi32(_mm256_add_epi32(l, l), _mm256_set1_epi32(3));
@@ -2014,20 +2018,20 @@ index 0000000..84aa0ac
 +
 +    for (int i = 0; i < size; i += 8) {
 +        const int n = FFMIN(size - i, 8) / dim;
-+        __m256i q = quant8(scaled + i, Q34, round, maxv);
++        __m256  x = load_band(in + i, size - i);
++        __m256i q = quant8(load_band(scaled + i, size - i), Q34, round, maxv);
 +        DECLARE_ALIGNED(16, int, idx)[4];
 +        DECLARE_ALIGNED(32, int, c)[8];
 +        int nonzero = 0, negative = 0, escaped = 0;
-+        _mm_store_si128((__m128i *)idx, index8(q, in + i, b, is_pair));
++        _mm_store_si128((__m128i *)idx, index8(q, x, b, is_pair));
 +        if (!b->signs) {
 +            nonzero  = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(q, _mm256_setzero_si256())));
-+            negative = _mm256_movemask_ps(_mm256_loadu_ps(in + i));
++            negative = _mm256_movemask_ps(x);
 +        }
 +        if (cb == ESC_BT) {
 +            escaped = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(q, _mm256_set1_epi32(16))));
 +            if (unlikely(escaped))
-+                _mm256_store_si256((__m256i *)c, escape8(ABS8(_mm256_loadu_ps(in + i)),
-+                                                         _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round));
++                _mm256_store_si256((__m256i *)c, escape8(ABS8(x), _mm256_set1_ps(ff_aac_pow2sf_tab[q_idx]), round));
 +        }
 +        for (int j = 0; j < n; j++) {
 +            const QuantCode code = codes[idx[j]];
@@ -2059,12 +2063,16 @@ index 0000000..84aa0ac
 +    return _mm_cvtss_f32(_mm_max_ss(x, _mm_movehdup_ps(x)));
 +}
 +
++/** The size is a multiple of 4. */
 +static void abs_pow34_avx2(float *out, const float *in, const int size)
 +{
-+    for (int i = 0; i < size; i += 8) {
++    int i = 0;
++    for (; i + 8 <= size; i += 8) {
 +        __m256 a = ABS8(_mm256_loadu_ps(in + i));
 +        _mm256_storeu_ps(out + i, _mm256_sqrt_ps(_mm256_mul_ps(a, _mm256_sqrt_ps(a))));
 +    }
++    if (i < size)
++        _mm_storeu_ps(out + i, abs_pow34_sse4(_mm_loadu_ps(in + i)));
 +}
 +
 +/* Tables of logf() and expf() in Arm Optimized Routines, as in glibc since 2.27.
@@ -2163,7 +2171,7 @@ index 0000000..84aa0ac
 +    float e = 0.0f, e2 = 0.0f, var = 0.0f, maxval = 0.0f, frm;
 +
 +    for (int i = 0; i < size; i += 8) {
-+        __m256 x = ABS8(_mm256_loadu_ps(in + i));
++        __m256 x = ABS8(load_band(in + i, size - i));
 +        _mm256_store_ps(a + i, x);
 +        _mm256_store_ps(f->sq + i, _mm256_mul_ps(x, x));
 +    }
@@ -2227,10 +2235,10 @@ index 0000000..84aa0ac
 +#endif /* AVCODEC_X86_AACENC_AVX2_H */
 diff --git a/libavcodec/x86/aacpsy_avx2.c b/libavcodec/x86/aacpsy_avx2.c
 new file mode 100644
-index 0000000..8bd5bb2
+index 0000000..fb92b97
 --- /dev/null
 +++ b/libavcodec/x86/aacpsy_avx2.c
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,35 @@
 +/*
 + * AAC encoder psychoacoustic model: the model of aacpsy.c for CPUs with AVX2
 + *
@@ -2255,6 +2263,7 @@ index 0000000..8bd5bb2
 +
 +#include <immintrin.h>
 +
++#include "libavutil/avassert.h"
 +#include "libavutil/mem_internal.h"
 +
 +#define AACPSY_AVX2 1
@@ -2267,10 +2276,10 @@ index 0000000..8bd5bb2
 +#include "libavcodec/aacpsy.c"
 diff --git a/libavcodec/x86/aacpsy_avx2.h b/libavcodec/x86/aacpsy_avx2.h
 new file mode 100644
-index 0000000..699e207
+index 0000000..1dc75d0
 --- /dev/null
 +++ b/libavcodec/x86/aacpsy_avx2.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,97 @@
 +/*
 + * AAC encoder psychoacoustic model: kernels for CPUs with AVX2, part of aacpsy.c
 + *
@@ -2346,18 +2355,24 @@ index 0000000..699e207
 +    }
 +}
 +
-+/** Highest magnitude, and no less than `floor` */
++/** Highest magnitude, and no less than `floor`. What NaN does depends on the order, so that is left to scalar code. */
 +static av_always_inline float peak(const float *in, int size, float floor)
 +{
 +    const __m256 abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-+    __m256 max = _mm256_set1_ps(floor);
++    __m256 max = _mm256_set1_ps(floor), nan = _mm256_setzero_ps();
 +    __m128 x;
-+    int i = 0;
 +
-+    for (; i + 8 <= size; i += 8)
-+        max = _mm256_max_ps(max, _mm256_and_ps(_mm256_loadu_ps(in + i), abs));
-+    if (i < size) // the last eight again
-+        max = _mm256_max_ps(max, _mm256_and_ps(_mm256_loadu_ps(in + size - 8), abs));
++    av_assert2(size >= 8);
++    for (int i = 0; i < size; i += 8) { // the last eight may overlap with those before them
++        __m256 v = _mm256_loadu_ps(in + FFMIN(i, size - 8));
++        nan = _mm256_or_ps(nan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
++        max = _mm256_max_ps(max, _mm256_and_ps(v, abs));
++    }
++    if (_mm256_movemask_ps(nan)) {
++        for (int i = 0; i < size; i++)
++            floor = FFMAX(floor, fabsf(in[i]));
++        return floor;
++    }
 +    x = _mm_max_ps(_mm256_castps256_ps128(max), _mm256_extractf128_ps(max, 1));
 +    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
 +    return _mm_cvtss_f32(_mm_max_ss(x, _mm_movehdup_ps(x)));

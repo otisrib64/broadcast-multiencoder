@@ -4,11 +4,54 @@
 #include <libavutil/channel_layout.h>
 #include <libavutil/cpu.h>
 #include <libavutil/opt.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
 #define FRAME 1024
+#define BURST_FRAMES 1400 // 30 s
+
+/* Sound that changes all the time: noise, clicks, tones, square waves and silence in pieces of 2 to
+ * 90 ms, from -100 to 0 dB, with another relation between left and right each time. Most frames
+ * use short windows, in groups that differ. The same seed gives the same sound. */
+typedef struct Bursts {
+    unsigned long long state;
+    int left, kind, sides, period, count;
+    double gain, phase, step;
+} Bursts;
+
+static double random_unit(Bursts *b)
+{
+    b->state ^= b->state << 13;
+    b->state ^= b->state >> 7;
+    b->state ^= b->state << 17;
+    return (b->state >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static void next_sample(Bursts *b, float out[2])
+{
+    if (b->left-- <= 0) {
+        b->left   = 100 + random_unit(b) * 4200;
+        b->kind   = random_unit(b) * 5;
+        b->sides  = random_unit(b) * 5;
+        b->period = 1 + random_unit(b) * 2000;
+        b->count  = 0;
+        b->gain   = pow(10, (random_unit(b) < 0.5 ? -10 : -100) * random_unit(b) / 20);
+        b->step   = 2 * M_PI * 20 * pow(1100, random_unit(b)) / 48000;
+    }
+    double noise = 2 * random_unit(b) - 1, other = 2 * random_unit(b) - 1, x = 0;
+    switch (b->kind) {
+    case 0: x = other = 0;                                   break;
+    case 1: x = noise;                                       break;
+    case 2: x = sin(b->phase += b->step);                    break;
+    case 3: x = b->count++ % b->period == 0;                 break;
+    case 4: x = b->count++ / (b->period / 2 + 1) & 1 ? 1 : -1; break;
+    }
+    const double right[5] = { x, -x, 0, other, x * 0.3 + other * 0.01 };
+    out[0] = x * b->gain;
+    out[1] = right[b->sides] * b->gain;
+}
 
 static double cpu_seconds(void)
 {
@@ -30,16 +73,20 @@ static void hash_packets(AVCodecContext *encoder, AVPacket *packet, unsigned lon
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s SOUND.f32 BITS_PER_SECOND [CPU_FLAGS]\n", argv[0]);
+        fprintf(stderr, "usage: %s SOUND.f32|bursts:SEED BITS_PER_SECOND [CPU_FLAGS]\n", argv[0]);
         return 2;
     }
     if (argc > 3) // 0 stands for a processor without any extension
         av_force_cpu_flags(strtol(argv[3], NULL, 0));
-    FILE *file = fopen(argv[1], "rb");
+    Bursts bursts = { 0 };
+    FILE *file = NULL;
+    if (sscanf(argv[1], "bursts:%llu", &bursts.state) != 1)
+        file = fopen(argv[1], "rb");
+    bursts.state *= 0x9E3779B97F4A7C15ULL;
     AVCodecContext *encoder = avcodec_alloc_context3(avcodec_find_encoder_by_name("aac"));
     AVFrame *frame = av_frame_alloc();
     AVPacket *packet = av_packet_alloc();
-    if (!file || !encoder || !frame || !packet)
+    if ((!file && !bursts.state) || !encoder || !frame || !packet)
         return 1;
     encoder->bit_rate    = atoi(argv[2]);
     encoder->sample_rate = 48000;
@@ -58,7 +105,9 @@ int main(int argc, char **argv)
     unsigned long long hash = 1469598103934665603ULL;
     long frames = 0;
     double spent = 0;
-    while (fread(samples, sizeof(samples), 1, file) == 1) {
+    while (file ? fread(samples, sizeof(samples), 1, file) == 1 : frames < BURST_FRAMES) {
+        for (int i = 0; i < FRAME && !file; i++)
+            next_sample(&bursts, samples[i]);
         av_frame_make_writable(frame);
         for (int i = 0; i < FRAME; i++)
             for (int channel = 0; channel < 2; channel++)

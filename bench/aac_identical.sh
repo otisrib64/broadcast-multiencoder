@@ -50,4 +50,27 @@ for file in "$OUT"/sounds/*.f32 "$@"; do
       'BEGIN { printf "%-12s %7d %10.1f %10.1f %5.2fx%s\n", n, r, b, a, b / a, v }'
   done
 done
+
+# What the encoder reads from memory it never wrote differs between processes, so one run proves
+# nothing. Short windows in groups are where that shows: many processes for each of these sounds.
+PROCESSES="${PROCESSES:-20}"
+echo "sounds full of transients, $PROCESSES processes each"
+for seed in 1 2 3 4; do
+  for rate in 128000 192000 256000; do
+    read -r wanted _ < <("$OUT/original" "bursts:$seed" "$rate" 2>/dev/null)
+    read -r reference _ < <("$OUT/original" "bursts:$seed" "$rate" 0 2>/dev/null)
+    crashed=0 wrong=0
+    for ((i = 0; i < PROCESSES; i++)); do
+      if result="$("$OUT/patched" "bursts:$seed" "$rate" 2>/dev/null)"; then
+        [[ -n "$wanted" && "${result%% *}" == "$wanted" ]] || wrong=$((wrong + 1))
+      else
+        crashed=$((crashed + 1))
+      fi
+    done 2>/dev/null
+    read -r plain _ < <("$OUT/patched" "bursts:$seed" "$rate" 0 2>/dev/null)
+    [[ -n "$reference" && "$plain" == "$reference" ]] || wrong=$((wrong + 1))
+    printf 'bursts:%-5s %7d  crashed %2d  different %2d\n' "$seed" "$rate" "$crashed" "$wrong"
+    [[ "$crashed$wrong" == 00 ]] || different=1
+  done
+done
 [[ "$different" == 0 ]] && echo "same bytes in every case" || { echo "the encoders differ" >&2; exit 1; }
