@@ -12,7 +12,7 @@ The engine is written in Rust on top of [GStreamer](https://gstreamer.freedeskto
 
 | Built for | Where it stands today |
 |---|---|
-| **Stability** | Two long tests, of 27 h and 6 h: 235 failures caused on purpose, 235 recovered. When an input or a destination fails, the program goes on |
+| **Stability** | Two long tests, of 27 h and 9 h 43 min: 278 failures caused on purpose, 278 recovered. When an input or a destination fails, the program goes on |
 | **Reach** | One program feeds many SRT and RTMP destinations, each with its own connection and its own audio mix |
 | **Scale** | Need another program? Start another container. 8 programs at 1080p59.94 run together on one RTX 4070 Ti, with [the right preset or codec](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti) |
 | **Audio** | Up to 64 discrete channels per program, 8 in the long tests. The goal: 16, proven for days on real SDI |
@@ -35,7 +35,9 @@ Measured on a Ryzen 7 2700X, with one 1080p59.94 video and eight stereo AAC trac
 
 This is already in the code, and not yet in a published image. To try it, [build the image](#development).
 
-@NIGHT_EN@
+<img src="docs/images/night.svg" width="100%" alt="One night of the next version: five programs for 9 h 43 min on one RTX 4070 Ti. 116 failures caused in the first program, 116 recovered. 5428 one-minute recordings, all good. No input frame lost in the other four programs. 61% of the card's encoder in use.">
+
+The production image ran this test on 2 January 2027. Senders and receivers were software, in the same machine. Next to the five programs, 1603 of 1605 short test runs passed. [What happened in the other two, and everything that was tested](docs/measurements.md#the-night)
 
 ## New in 0.3.1 and 0.3.0
 
@@ -165,7 +167,7 @@ The longest test so far, on 24 and 25 December 2026 with the code of 0.2.0: four
 | Measured | Result |
 |---|---|
 | Frames lost to lateness or full queues | 0. To follow a sender whose clock is 100 ppm off, one frame is skipped or repeated about every 167 s |
-| Recovered failures | 162 of 162, and 73 of 73 in 0.3.0. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
+| Recovered failures | 162 of 162, and 116 of 116 in the next version. New sender on air in 3.7–4.8 s, RTMP back in 0.5–0.7 s |
 | Programs at the same time | 8 at 1080p59.94, about 0.25 CPU core each |
 | Latency, input to decoded output | 0.72 s, of which 0.32 s are SRT windows |
 | Picture quality against OBS Studio | [A tie at 1080p, about 1 VMAF point behind or less at 720p](docs/measurements.md#picture-quality-next-to-obs) |

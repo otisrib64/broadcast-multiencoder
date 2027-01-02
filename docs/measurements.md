@@ -252,7 +252,26 @@ The production images, built from `docker/Dockerfile.engine`, 2 January 2027. Fi
 | Graphics processor in use | 16.7% | 2.9% |
 | Encoder in use | 52.5% | 52.6% |
 
-@NIGHT_DOC@
+### The night
+
+RTX 4070 Ti, 2 January 2027, the same production image as above.
+
+| Test | Result |
+|---|---|
+| Five programs, sent and recorded by another container, for 9 h 43 min | 5428 one-minute recordings, all passed |
+| One failure every 5 min in program 1: sender lost, receiver lost, sender hung | 116 of 116 recovered, in 0.6 s or less after the peer came back |
+| Input frames dropped in the four programs without failures | 0 |
+| All end-to-end scenarios in turn, next to the five programs | 1605 runs, 1603 passed |
+| Memory from the first minutes to the end | 5 to 9 MB more in the four programs without failures; 350 to 370 MB in the one with failures |
+
+Encoder use was 61% (median) and 88% (highest), and the card stayed at 51 °C or less.
+
+**The two runs that failed:**
+
+- `av1_and_h265` read the sound of the AV1 recording 19.3 ms late, with a limit of 16.7 ms. Repeated with the whole recording kept, a run that reads 18.3 ms reads 6 to 7 ms before the test cuts the MP4 file. The cut moves the picture, not the engine. Nothing was changed in the test.
+- `uneven_track` read a pace 53 ms uneven with the output buffer on, with a limit of 40 ms. The engine had released every unit with at least 104 ms to spare. Both versions then ran side by side for 15 min, in 144 windows of 6 s each. 143 windows read 21 or 22 ms in both. The highest was 32 ms in 0.3.1 and 33 ms in the new one. The cause of that one reading is not known.
+
+Senders and receivers were software, in the same machine, with a test signal.
 
 ## Memory after reconnections
 

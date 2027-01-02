@@ -247,26 +247,26 @@ def cpu(copy: dict) -> str:
 '''
 
 
-# The night of 0.3.0, from docs/measurements.md. One line per program, and a cut for each failure caused in the first.
-NIGHT_HEIGHT, NIGHT_FAILURES = 560, 73
+# The night of the next version, from docs/measurements.md. One line per program, and a cut for each failure caused in the first.
+NIGHT_HEIGHT, NIGHT_FAILURES = 560, 116
 NIGHT_COPY = {
     "": {
-        "title": "The night of version 0.3.0: five programs for 6 hours on one card. 73 failures caused in the first program, 73 recovered. 3401 one-minute recordings checked, all good. No input frame dropped in the other four programs.",
-        "heading": "0.3.0: one night, five programs",
-        "scale": "6 h 07 min on one RTX 4070 Ti. Each cut is a failure caused on purpose in the first program.",
-        "numbers": [("73 of 73", "failures recovered"), ("3401 of 3401", "one-minute recordings good"), ("0", "input frames lost in the other 4"), ("61%", "of the card's encoder in use")],
+        "title": "One night of the next version: five programs for 9 h 43 min on one card. 116 failures caused in the first program, 116 recovered. 5428 one-minute recordings checked, all good. No input frame lost in the other four programs.",
+        "heading": "One night, five programs",
+        "scale": "9 h 43 min on one RTX 4070 Ti. Each cut is a failure caused on purpose in the first program.",
+        "numbers": [("116 of 116", "failures recovered"), ("5428 of 5428", "one-minute recordings good"), ("0", "input frames lost in the other 4"), ("61%", "of the card's encoder in use")],
     },
     ".pt-BR": {
-        "title": "A noite da versão 0.3.0: cinco programas por 6 horas em uma placa. 73 falhas provocadas no primeiro programa, 73 recuperadas. 3401 gravações de um minuto conferidas, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas.",
-        "heading": "0.3.0: uma noite, cinco programas",
-        "scale": "6 h 07 min em uma RTX 4070 Ti. Cada corte é uma falha provocada de propósito no primeiro programa.",
-        "numbers": [("73 de 73", "falhas recuperadas"), ("3401 de 3401", "gravações de um minuto boas"), ("0", "quadros perdidos nos outros 4"), ("61%", "do encoder da placa em uso")],
+        "title": "Uma noite da próxima versão: cinco programas por 9 h 43 min em uma placa. 116 falhas provocadas no primeiro programa, 116 recuperadas. 5428 gravações de um minuto conferidas, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas.",
+        "heading": "Uma noite, cinco programas",
+        "scale": "9 h 43 min em uma RTX 4070 Ti. Cada corte é uma falha provocada de propósito no primeiro programa.",
+        "numbers": [("116 de 116", "falhas recuperadas"), ("5428 de 5428", "gravações de um minuto boas"), ("0", "quadros perdidos nos outros 4"), ("61%", "do encoder da placa em uso")],
     },
 }
 
 
 def night(copy: dict) -> str:
-    """Build the chart of the long test of 0.3.0 for one language dictionary."""
+    """Build the chart of the long test for one language dictionary."""
     left, right, first_row, pitch = 54, WIDTH - 54, 196, 40
     lines = "".join(f'<rect x="{left}" y="{first_row - 9 + i * pitch}" width="{right - left}" height="18" fill="{color}"/>'
                     for i, color in enumerate(CABLES[3:]))

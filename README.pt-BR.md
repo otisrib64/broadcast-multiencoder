@@ -12,7 +12,7 @@ O encoder é escrito em Rust com [GStreamer](https://gstreamer.freedesktop.org/)
 
 | Objetivo | Resultados até agora |
 |---|---|
-| **Estabilidade** | Dois testes longos, de 27 h e de 6 h: 235 falhas provocadas, 235 recuperadas. Quando uma entrada ou um destino falha, o programa continua |
+| **Estabilidade** | Dois testes longos, de 27 h e de 9 h 43 min: 278 falhas provocadas, 278 recuperadas. Quando uma entrada ou um destino falha, o programa continua |
 | **Capilaridade** | Um programa alimenta vários destinos SRT e RTMP, cada um com a própria conexão e a própria mixagem de áudio |
 | **Escalabilidade** | Precisa de mais um programa? Inicie outro container. Com [o preset ou codec certo](docs/measurements.md#how-many-fit-on-one-rtx-4070-ti), 8 programas em 1080p59.94 rodaram juntos em uma RTX 4070 Ti |
 | **Áudio** | Até 64 canais discretos por programa, 8 nos testes longos. A meta é testar 16 canais por vários dias com sinal SDI real |
@@ -35,7 +35,9 @@ Medido em um Ryzen 7 2700X, com um vídeo em 1080p59.94 e oito faixas AAC estér
 
 Isso já está no código, mas ainda não em uma imagem publicada. Para testar, [compile a imagem](#desenvolvimento).
 
-@NIGHT_PT@
+<img src="docs/images/night.pt-BR.svg" width="100%" alt="Uma noite da próxima versão: cinco programas por 9 h 43 min em uma RTX 4070 Ti. 116 falhas provocadas no primeiro programa, 116 recuperadas. 5428 gravações de um minuto, todas boas. Nenhum quadro de entrada perdido nos outros quatro programas. 61% do encoder da placa em uso.">
+
+A imagem de produção fez este teste em 2 de janeiro de 2027. Quem enviava e quem recebia o sinal eram programas, na mesma máquina. Ao lado dos cinco programas, 1603 de 1605 testes curtos passaram. [O que houve nos outros dois, e tudo o que foi testado](docs/measurements.md#the-night) (em inglês)
 
 ## O que há de novo na 0.3.1 e na 0.3.0
 
@@ -165,7 +167,7 @@ O teste mais longo até agora foi em 24 e 25 de dezembro de 2026, com o código 
 | Medida | Resultado |
 |---|---|
 | Quadros perdidos por atraso ou fila cheia | 0. Para seguir uma entrada com o relógio 100 ppm errado, um quadro é pulado ou repetido a cada 167 s, mais ou menos |
-| Falhas recuperadas | 162 de 162, e 73 de 73 na 0.3.0. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
+| Falhas recuperadas | 162 de 162, e 116 de 116 na próxima versão. Nova entrada no ar em 3,7–4,8 s, RTMP de volta em 0,5–0,7 s |
 | Programas ao mesmo tempo | 8 em 1080p59.94, com cerca de 0,25 núcleo de CPU cada |
 | Latência, da entrada à saída decodificada | 0,72 s, dos quais 0,32 s são janelas do SRT |
 | Qualidade de imagem em relação ao OBS Studio | [Empate em 1080p, cerca de 1 ponto de VMAF atrás ou menos em 720p](docs/measurements.md#picture-quality-next-to-obs) |
