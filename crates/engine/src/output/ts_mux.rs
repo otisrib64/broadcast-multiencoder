@@ -462,6 +462,10 @@ fn pmt(codec: VideoCodec, audio_tracks: usize) -> Result<Vec<u8>> {
     for track in 1..=audio_tracks {
         describe(0x0f, VIDEO_PID + track as u16, &[]);
     }
+    // Header, body and checksum have to fit one section.
+    if body.len() > 1_024 - 12 {
+        bail!("{audio_tracks} audio tracks do not fit the map of a transport stream");
+    }
     Ok(section(0x02, &body))
 }
 

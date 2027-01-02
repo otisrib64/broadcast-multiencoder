@@ -200,3 +200,10 @@ fn writes_the_same_packets_as_the_reference_muxer() {
         assert_same_packets(&expected, &muxed(codec, tracks, &units));
     }
 }
+
+#[test]
+fn refuses_more_tracks_than_the_map_can_describe() {
+    let largest = (0..250).take_while(|&n| pmt(VideoCodec::H264, n).is_ok());
+    let map = pmt(VideoCodec::H264, largest.last().unwrap()).unwrap();
+    assert!((1_020..=1_024).contains(&map.len()), "{}", map.len());
+}

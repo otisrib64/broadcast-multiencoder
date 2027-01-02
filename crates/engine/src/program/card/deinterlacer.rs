@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
@@ -40,6 +40,8 @@ impl Deinterlacer {
 
     pub fn prepare(&self, interlaced: &gst::CapsRef) -> Result<Fields> {
         let info = gst_video::VideoInfo::from_caps(interlaced)?;
+        // A stream may leave its rate out, and then the second field has no time of its own.
+        ensure!(info.fps().numer() > 0, "fields without a rate");
         let mut caps = interlaced.to_owned();
         if let Some(structure) = caps.make_mut().structure_mut(0) {
             structure.set("interlace-mode", "progressive");
@@ -137,6 +139,27 @@ mod tests {
         at: (Option<gst::ClockTime>, Option<gst::ClockTime>),
         buffer: gst::Buffer,
         bytes: Vec<u8>,
+    }
+
+    #[test]
+    fn leaves_fields_without_a_rate_to_deinterlace() {
+        gst::init().unwrap();
+        let Some(deinterlacer) = Card::open().and_then(|card| card.deinterlacer()) else {
+            eprintln!("skipped: no card that runs kernels");
+            return;
+        };
+        let caps = |rate: i32| {
+            gst::Caps::builder("video/x-raw")
+                .features(["memory:CUDAMemory"])
+                .field("format", "NV12")
+                .field("width", 1920)
+                .field("height", 1080)
+                .field("interlace-mode", "interleaved")
+                .field("framerate", gst::Fraction::new(rate, 1))
+                .build()
+        };
+        assert!(deinterlacer.prepare(&caps(30)).is_ok());
+        assert!(deinterlacer.prepare(&caps(0)).is_err());
     }
 
     #[test]

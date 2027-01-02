@@ -25,8 +25,9 @@ const FRAME_NS: i64 =
     AAC_FRAME_SAMPLES as i64 * 1_000_000_000 / CANONICAL_AUDIO_SAMPLE_RATE_HZ as i64;
 /// Rounding of timestamps never comes near this.
 const HALF_FRAME_NS: i64 = FRAME_NS / 2;
-/// About a second. An encoder that is this far behind will not finish its part.
-const MAX_HELD_UNITS: usize = 48;
+/// About half a second of one track, over all its parts, so that one change after another cannot
+/// make it wait longer. An encoder that is this far behind will not finish its part.
+const MAX_HELD_UNITS: usize = 24;
 
 /// What changes at one block.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -278,7 +279,7 @@ impl Repeater {
         };
         if index > 0 {
             parts[index].held.push(unit);
-            if parts[index].held.len() > MAX_HELD_UNITS {
+            if parts.iter().map(|part| part.held.len()).sum::<usize>() > MAX_HELD_UNITS {
                 // The encoder before this one is lost: a hole is better than silence for good.
                 for _ in 0..index {
                     self.next_part(parts);
@@ -459,5 +460,22 @@ mod tests {
         (3..=last).for_each(|n| repeater.encoded(1, &unit(n)));
         let expected: Vec<i64> = std::iter::once(0).chain(3..=last).collect();
         assert_eq!(blocks_of(&sent, 1), expected);
+    }
+
+    #[test]
+    fn does_not_wait_longer_when_the_mix_changes_again_and_again() {
+        let (repeater, sent) = repeater();
+        repeater.encoded(0, &unit(0));
+        // Encoder 0 is lost. Every ten blocks the track moves on to the other of two encoders.
+        let last = 1 + MAX_HELD_UNITS as i64;
+        for n in 1..=last {
+            let encoder = 1 - ((n - 1) / 10 % 2) as usize;
+            if (n - 1) % 10 == 0 {
+                repeater.take_over(1, encoder, n * FRAME_NS);
+            }
+            assert_eq!(blocks_of(&sent, 1), [0]);
+            repeater.encoded(encoder, &unit(n));
+        }
+        assert_eq!(blocks_of(&sent, 1), (0..=last).collect::<Vec<_>>());
     }
 }
