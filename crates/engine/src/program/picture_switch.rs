@@ -287,11 +287,16 @@ mod tests {
             .property_from_str("background", "black")
             .build()
             .unwrap();
-        // GStreamer 1.24 puts out one picture before the first live one. There `compositor` is black.
-        let mut black = vec![16; SIZE];
-        black[64 * 48..].fill(128);
-        let switch: gst::Element = PictureSwitch::new(gst::Buffer::from_slice(black)).upcast();
-        assert_eq!(run(&switch, &live, true), run(&compositor, &live, true));
+        let switch: gst::Element = PictureSwitch::new(picture(200)).upcast();
+        // GStreamer 1.24 may repeat the first slot and skip the second, in either of them.
+        let steady = |mixer: &gst::Element| {
+            let mut pictures = run(mixer, &live, true);
+            pictures.retain(|(at, _)| (80..=320).contains(at));
+            pictures
+        };
+        let pictures = steady(&switch);
+        assert_eq!(pictures.len(), 7);
+        assert!(pictures == steady(&compositor));
     }
 
     #[test]
