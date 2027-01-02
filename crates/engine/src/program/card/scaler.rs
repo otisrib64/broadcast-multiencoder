@@ -286,10 +286,11 @@ mod imp {
             let scaled = scale
                 .kernels
                 .scale(input, output, &scale.planes, &scale.done);
-            scaled.map_err(|err| {
-                gst::element_imp_error!(self, gst::StreamError::Failed, ["scale: {err:#}"]);
-                gst::FlowError::Error
-            })?;
+            if let Err(err) = scaled {
+                // One picture less, and not the whole program. Without any, the watchdog acts.
+                gst::warning!(gst::CAT_DEFAULT, imp = self, "Picture not scaled: {err:#}");
+                return Ok(gst_base::BASE_TRANSFORM_FLOW_DROPPED);
+            }
             Ok(gst::FlowSuccess::Ok)
         }
     }
