@@ -6,6 +6,7 @@
 
 mod color;
 mod decklink;
+mod direct;
 mod srt;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -359,26 +360,14 @@ impl Ingest {
         }
     }
 
-    fn receive_video(self: &Arc<Self>, branch: &gst::Bin) -> Result<()> {
-        let ingest = self.clone();
-        let mut checked_caps: Option<gst::Caps> = None;
-        on_sample(branch, move |sample| {
-            if checked_caps.as_ref().map(|c| c.as_ref()) != sample.caps() {
-                checked_caps = sample.caps_owned();
-                ingest.check_scan_type(sample);
-            }
-            // The frame lock needs a presentation timestamp (PTS) to choose a program slot.
-            let (Some(buffer), Some(pts)) =
-                (sample.buffer(), sample.buffer().and_then(|b| b.pts()))
-            else {
-                return;
-            };
-            if let Some(at) = running_time_ns(sample, pts) {
-                if ingest.feed.push_video(buffer, at) {
-                    ingest.monitor.mark_frame();
-                }
-            }
-        })
+    fn receive_video(self: &Arc<Self>, branch: &gst::Bin) -> Result<Arc<PictureReceiver>> {
+        let receiver = Arc::new(PictureReceiver {
+            ingest: self.clone(),
+            checked_caps: Mutex::new(None),
+        });
+        let receive = receiver.clone();
+        on_sample(branch, move |sample| receive.take(sample))?;
+        Ok(receiver)
     }
 
     fn check_scan_type(&self, sample: &gst::Sample) {
@@ -429,6 +418,32 @@ impl Ingest {
                 }
             }
         })
+    }
+}
+
+/// Passes the decoded pictures of one video stream to the program.
+struct PictureReceiver {
+    ingest: Arc<Ingest>,
+    checked_caps: Mutex<Option<gst::Caps>>,
+}
+
+impl PictureReceiver {
+    fn take(&self, sample: &gst::Sample) {
+        let mut checked_caps = lock(&self.checked_caps);
+        if checked_caps.as_ref().map(|c| c.as_ref()) != sample.caps() {
+            *checked_caps = sample.caps_owned();
+            self.ingest.check_scan_type(sample);
+        }
+        // The frame lock needs a presentation timestamp (PTS) to choose a program slot.
+        let (Some(buffer), Some(pts)) = (sample.buffer(), sample.buffer().and_then(|b| b.pts()))
+        else {
+            return;
+        };
+        if let Some(at) = running_time_ns(sample, pts) {
+            if self.ingest.feed.push_video(buffer, at) {
+                self.ingest.monitor.mark_frame();
+            }
+        }
     }
 }
 

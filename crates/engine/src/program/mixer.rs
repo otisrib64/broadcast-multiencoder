@@ -38,8 +38,12 @@ struct Cell {
 
 impl Cell {
     fn ramp_to(&mut self, target: f32, ramp_ms: u32) {
-        let ramp_samples = ramp_ms * (CANONICAL_AUDIO_SAMPLE_RATE_HZ / 1000);
+        let mut ramp_samples = ramp_ms * (CANONICAL_AUDIO_SAMPLE_RATE_HZ / 1000);
         self.target = target;
+        if self.gain == target {
+            // Nothing to hear, and a mix that only looks busy could not share an encoder.
+            ramp_samples = 0;
+        }
         if ramp_samples == 0 {
             self.gain = target;
         }
@@ -55,11 +59,25 @@ impl Cell {
         }
         self.gain
     }
+
+    fn is_heard(&self) -> bool {
+        self.gain != 0.0 || self.ramp_samples_left > 0
+    }
+
+    /// Whether both give the same samples from here on. An ended ramp leaves a `step` behind.
+    fn sounds_like(&self, other: &Self) -> bool {
+        let is_same_place = (self.input, self.output) == (other.input, other.output);
+        let is_same_ramp = self.ramp_samples_left == other.ramp_samples_left
+            && (self.ramp_samples_left == 0
+                || (self.target, self.step) == (other.target, other.step));
+        is_same_place && self.gain == other.gain && is_same_ramp
+    }
 }
 
 /// Stereo mix of the discrete bus for one destination track.
 pub struct TrackMixer {
     cells: Vec<Cell>,
+    edits: u64,
 }
 
 fn db_to_linear(gain_db: f64) -> f32 {
@@ -69,13 +87,17 @@ fn db_to_linear(gain_db: f64) -> f32 {
 impl TrackMixer {
     /// Apply a validated mapping immediately, before the first block.
     pub fn new(mapping: &TrackMapping) -> Self {
-        let mut mixer = Self { cells: Vec::new() };
+        let mut mixer = Self {
+            cells: Vec::new(),
+            edits: 0,
+        };
         mixer.remap(mapping, 0);
         mixer
     }
 
     /// Crossfades to a whole new mapping. It must already be validated (1-based channels).
     pub fn remap(&mut self, mapping: &TrackMapping, ramp_ms: u32) {
+        self.edits += 1;
         self.cells.retain(|c| c.gain != 0.0 || c.target != 0.0);
         for cell in &mut self.cells {
             cell.ramp_to(0.0, ramp_ms);
@@ -87,6 +109,31 @@ impl TrackMixer {
                     .ramp_to(target, ramp_ms);
             }
         }
+    }
+
+    /// How often the mix was edited, so that a change shows without comparing anything.
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    pub fn is_ramping(&self) -> bool {
+        self.cells.iter().any(|c| c.ramp_samples_left > 0)
+    }
+
+    /// Whether both give bit for bit the same samples from here on, including any fade. Sums of
+    /// more than two channels depend on their order, so another order counts as another mix.
+    pub fn sounds_like(&self, other: &Self) -> bool {
+        let heard = |mixer: &'_ Self| -> Vec<Cell> {
+            let cells = mixer.cells.iter().filter(|c| c.is_heard());
+            cells.copied().collect()
+        };
+        let (mine, theirs) = (heard(self), heard(other));
+        mine.len() == theirs.len() && mine.iter().zip(&theirs).all(|(a, b)| a.sounds_like(b))
+    }
+
+    /// Be where `leader` is in a fade that both share, without mixing it twice.
+    pub fn keep_up_with(&mut self, leader: &Self) {
+        self.cells.clone_from(&leader.cells);
     }
 
     fn cell_mut(&mut self, input: usize, output: usize) -> &mut Cell {
@@ -111,6 +158,7 @@ impl TrackMixer {
     /// Schedules a linear ramp to the new gain. The update must already be validated
     /// (1-based input channel, output channel 1 or 2).
     pub fn apply(&mut self, update: &AudioGainMatrix) {
+        self.edits += 1;
         let target = if update.muted {
             0.0
         } else {
@@ -133,36 +181,47 @@ impl TrackMixer {
     /// Replace the stereo output and return the count of samples clamped to full scale
     /// or replaced with silence because they were NaN.
     pub fn mix_into(&mut self, bus: &[f32], bus_channels: usize, stereo: &mut Vec<f32>) -> u64 {
-        let frames = bus.len() / bus_channels.max(1);
+        let bus_channels = bus_channels.max(1);
+        let frames = bus.len() / bus_channels;
         stereo.clear();
         stereo.resize(frames * 2, 0.0);
-        let is_heard = |c: &Cell| c.gain != 0.0 || c.ramp_samples_left > 0;
         // A muted channel must not spoil the others with a NaN, which zero times NaN still is.
         for cell in self
             .cells
             .iter_mut()
-            .filter(|c| c.input < bus_channels && is_heard(c))
+            .filter(|c| c.input < bus_channels && c.is_heard())
         {
-            for frame in 0..frames {
-                let sample = bus[frame * bus_channels + cell.input];
+            let input = cell.input;
+            let samples = bus.chunks_exact(bus_channels).map(|frame| frame[input]);
+            let mixed = stereo.as_chunks_mut::<2>().0.iter_mut().zip(samples);
+            if cell.ramp_samples_left == 0 {
+                let (output, gain) = (cell.output, cell.gain);
+                mixed.for_each(|(pair, sample)| pair[output] += sample * gain);
+                continue;
+            }
+            for (pair, sample) in mixed {
                 let gain = cell.advance();
                 if gain != 0.0 {
-                    stereo[frame * 2 + cell.output] += sample * gain;
+                    pair[cell.output] += sample * gain;
                 }
             }
         }
-        let mut clipped = 0;
-        for sample in stereo {
-            if sample.is_nan() {
+        // Without a branch per sample the compiler can take several at a time.
+        let clipped = stereo
+            .iter()
+            .map(|sample| u32::from(!matches!(sample.abs(), 0.0..=1.0)))
+            .sum::<u32>();
+        if clipped > 0 {
+            for sample in stereo {
                 // The AAC encoder answers NaN with an error, which would end the whole program.
-                clipped += 1;
-                *sample = 0.0;
-            } else if sample.abs() > 1.0 {
-                clipped += 1;
-                *sample = sample.clamp(-1.0, 1.0);
+                *sample = if sample.is_nan() {
+                    0.0
+                } else {
+                    sample.clamp(-1.0, 1.0)
+                };
             }
         }
-        clipped
+        u64::from(clipped)
     }
 }
 
@@ -199,6 +258,33 @@ mod tests {
             muted,
             ramp_ms,
         }
+    }
+
+    #[test]
+    fn sounds_like_another_only_while_every_sample_would_be_equal() {
+        let pair = || mixer(&[(1, 0.0), (3, -6.0)], &[(2, 0.0)]);
+        let (one, mut other) = (pair(), pair());
+        assert!(one.sounds_like(&other));
+        assert!(!one.sounds_like(&mixer(&[(1, 0.0)], &[(2, 0.0)])));
+        // Setting the gain it already has is no change, whatever the fade time.
+        other.apply(&update(0.0, false, 500));
+        assert!(one.sounds_like(&other) && !other.is_ramping());
+        // There and back again, through an extra silent cell.
+        other.apply(&AudioGainMatrix {
+            input_channel: 4,
+            ..update(0.0, false, 0)
+        });
+        other.apply(&update(-3.0, false, 10));
+        assert!(!one.sounds_like(&other));
+        other.mix(&[0.1; 4 * 480], 4);
+        other.apply(&AudioGainMatrix {
+            input_channel: 4,
+            ..update(0.0, true, 0)
+        });
+        other.apply(&update(0.0, false, 10));
+        assert!(!one.sounds_like(&other), "still fading back");
+        other.mix(&[0.1; 4 * 480], 4);
+        assert!(one.sounds_like(&other));
     }
 
     #[test]

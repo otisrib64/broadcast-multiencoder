@@ -1,5 +1,5 @@
 //! Build the paths from raw pictures and sound to encoded units.
-//! The compositor layers pictures. The audio bus carries all program channels
+//! The picture switch puts the live picture or the slate on air. The audio bus carries all program channels
 //! together before each destination gets its own stereo mix. Caps describe the
 //! negotiated media format between linked GStreamer elements.
 
@@ -13,14 +13,14 @@ use bme_core::{
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
 
-use super::{
-    lock, push_stamped, AccessUnit, StreamKey, TrackChain, TrackSpec, UnitHandler,
-    MAX_RAW_AUDIO_QUEUE,
-};
+use super::{lock, AccessUnit, StreamKey, TrackChain, TrackSpec, UnitHandler, MAX_RAW_AUDIO_QUEUE};
+use crate::program::card::{can_stay_on_card, on_card, takes_canvas, Card};
 use crate::program::clock::running_time_ns;
 use crate::program::contingency::{AirSwitch, Medium, OnAir};
 use crate::program::encoder;
+use crate::program::picture_switch::PictureSwitch;
 use crate::program::timeline::Stamp;
 
 const SLATE_DECODE_TIMEOUT: gst::ClockTime = gst::ClockTime::from_seconds(5);
@@ -91,7 +91,7 @@ pub(super) fn live_source(
         .max_time(max_time)
         .leaky_type(gst_app::AppLeakyType::Downstream)
         .build();
-    // Advertise the wait budget to the downstream live mixer (`compositor`/`audiomixer`).
+    // Advertise the wait budget to the downstream live mixer (picture switch or `audiomixer`).
     source.set_latency(
         gst::ClockTime::from_nseconds(latency_ns as u64),
         gst::ClockTime::NONE,
@@ -143,42 +143,38 @@ pub(super) fn load_slate(path: &str, canvas: &gst::Caps) -> Result<gst::Buffer> 
         .with_context(|| format!("decode slate image '{path}'"))
 }
 
-/// Return the live layer’s control pad and the tee that copies output to each profile.
+/// One black canvas, which shows when no slate is configured.
+pub(super) fn black_picture(canvas: &gst::Caps) -> Result<gst::Buffer> {
+    let info = gst_video::VideoInfo::from_caps(canvas).context("canvas layout")?;
+    let buffer = gst::Buffer::with_size(info.size()).context("black picture")?;
+    let mut frame = gst_video::VideoFrame::from_buffer_writable(buffer, &info)
+        .map_err(|_| anyhow!("map the black picture"))?;
+    for plane in 0..info.n_planes() {
+        // Limited range puts black at 16 and colorless at 128. The first plane is luma.
+        let level = if plane == 0 { 16 } else { 128 };
+        frame.plane_data_mut(plane)?.fill(level);
+    }
+    Ok(frame.into_buffer())
+}
+
+/// Return the live layer’s control pad and the tee that hands the picture to each profile.
 pub(super) fn build_video_input(
     pipeline: &gst::Pipeline,
     canvas: &gst::Caps,
     live: &gst_app::AppSrc,
-    slate: Option<gst::Buffer>,
+    slate: gst::Buffer,
 ) -> Result<(gst::Pad, gst::Element)> {
-    let compositor = gst::ElementFactory::make("compositor")
-        .property("force-live", true)
-        .property_from_str("background", "black")
-        .build()
-        .context("create compositor")?;
+    let switch: gst::Element = PictureSwitch::new(slate).upcast();
+    // The thread takes this name.
+    switch.set_property("name", "picture");
     let filter = capsfilter(canvas)?;
     let tee = make("tee")?;
-    pipeline.add_many([live.upcast_ref(), &compositor, &filter, &tee])?;
-    gst::Element::link_many([&compositor, &filter, &tee])?;
+    pipeline.add_many([live.upcast_ref(), &switch, &filter, &tee])?;
+    gst::Element::link_many([&switch, &filter, &tee])?;
 
-    if let Some(frame) = slate {
-        let source = gst_app::AppSrc::builder()
-            .caps(canvas)
-            .format(gst::Format::Time)
-            .build();
-        pipeline.add(&source)?;
-        let pad = compositor
-            .request_pad_simple("sink_%u")
-            .context("slate pad")?;
-        pad.set_property("zorder", 0u32);
-        pad.set_property("repeat-after-eos", true);
-        source.static_pad("src").context("slate src")?.link(&pad)?;
-        push_stamped(&source, frame, 0);
-        source.end_of_stream()?;
-    }
-    let pad = compositor
+    let pad = switch
         .request_pad_simple("sink_%u")
         .context("live video pad")?;
-    pad.set_property("zorder", 1u32);
     // Hold the last frame through short gaps; the contingency machine decides when to cut.
     pad.set_property("max-last-buffer-repeat", u64::MAX);
     live.static_pad("src")
@@ -187,12 +183,13 @@ pub(super) fn build_video_input(
     Ok((pad, tee))
 }
 
-/// Link one profile to the tee through its own five-frame queue and return its encoded sink.
+/// Link one profile to the tee through its own five-frame queue. Return its encoded sink.
 pub(super) fn build_video_encoder(
     pipeline: &gst::Pipeline,
     tee: &gst::Element,
     cfg: &ProgramConfig,
     profile: &VideoProfile,
+    card: Option<&Card>,
     queue_name: &str,
 ) -> Result<gst_app::AppSink> {
     // The thread takes this name, which tells it apart in top, gdb, and the tests.
@@ -235,19 +232,33 @@ pub(super) fn build_video_encoder(
         units = units.field("profile", name);
     }
     let sink = unit_sink(&units.build());
-    let scaler = make("videoscale")?;
-    // The default, bilinear, blurs a 1080p picture on its way to 720p.
-    scaler.set_property_from_str("method", "catrom");
-    let chain = [
-        queue,
-        make("videoconvert")?,
-        scaler,
-        make("videorate")?,
-        capsfilter(&raw)?,
-        encoder,
-        parse,
-        sink.clone().upcast(),
-    ];
+    let mut chain = vec![queue];
+    let canvas_size = cfg.input.video.format.resolution;
+    let scaler = card
+        .filter(|_| can_stay_on_card(cfg, profile) && profile.resolution != canvas_size)
+        .and_then(|card| card.scaler(canvas_size, profile.resolution));
+    let on_this_card = card.filter(|_| takes_canvas(cfg, profile) || scaler.is_some());
+    if let Some(card) = on_this_card {
+        card.hand_over_to(&encoder)?;
+        // The rate comes first, so that no picture is scaled in vain.
+        chain.push(make("videorate")?);
+        chain.extend(scaler);
+        chain.push(capsfilter(&on_card(&raw))?);
+    } else {
+        if card.is_some() {
+            chain.push(make("cudadownload")?);
+        }
+        let scaler = make("videoscale")?;
+        // The default, bilinear, blurs a 1080p picture on its way to 720p.
+        scaler.set_property_from_str("method", "catrom");
+        chain.extend([
+            make("videoconvert")?,
+            scaler,
+            make("videorate")?,
+            capsfilter(&raw)?,
+        ]);
+    }
+    chain.extend([encoder, parse, sink.clone().upcast()]);
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
     tee.link(&chain[0])?;
@@ -294,6 +305,7 @@ fn access_unit(sample: &gst::Sample, stream: StreamKey) -> Option<AccessUnit> {
         buffer,
         stamp: Stamp { pts, dts },
         is_keyframe,
+        enhanced: Default::default(),
     })
 }
 
@@ -309,9 +321,7 @@ pub(super) fn follow_switch(
         let is_live = on_air == OnAir::Live;
         for pad in pads {
             match medium {
-                Medium::Video => {
-                    pad.set_property("alpha", if on_air != OnAir::Slate { 1.0f64 } else { 0.0 })
-                }
+                Medium::Video => pad.set_property("visible", on_air != OnAir::Slate),
                 Medium::Audio => pad.set_property("mute", mute && !is_live),
             }
         }
@@ -387,6 +397,8 @@ pub(super) fn build_track_encoder(
     on_unit: UnitHandler,
 ) -> Result<TrackChain> {
     let source = live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
+    // Its streaming thread encodes and takes this name.
+    source.set_property("name", format!("aac{index}"));
     let encoder = make("avenc_aac")?;
     encoder.set_property("bitrate", (spec.bitrate_kbps * 1000) as i32);
     let sink = unit_sink(

@@ -2,10 +2,12 @@
 //! profile and stereo track, sitting between ingest and fan-out. An access unit
 //! is one encoded picture or audio frame.
 //!
-//! It touches no network. `compositor` and `audiomixer` run with `force-live`,
+//! It touches no network. The picture switch and `audiomixer` run with `force-live`,
 //! keeping both mixers outputting on the pipeline clock during an input gap.
 
 mod branches;
+#[cfg(test)]
+mod costs;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,12 +24,15 @@ use gstreamer_video as gst_video;
 
 use crate::input::servo::ServoBlock;
 use crate::input::stamp_guard::MAX_LEAD_NS;
+use crate::output::enhanced_flv::SharedForm;
 use crate::program::absent_tracks::AbsentTracks;
 use crate::program::av_sync::SyncMeter;
+use crate::program::card::{is_useful, on_card, Card};
 use crate::program::clock::{running_time_ns, ProgramClock};
 use crate::program::contingency::{AirSwitch, Contingency, Medium, OnAir};
 use crate::program::encoder;
 use crate::program::mixer::TrackMixer;
+use crate::program::shared_audio::{History, Leaders, Repeater};
 use crate::program::timeline::{FrameLock, Stamp};
 
 /// Decoded video waiting for presentation, including a second of encoder buffering.
@@ -35,8 +40,8 @@ const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
 use branches::{
-    build_audio_bus, build_track_encoder, build_video_encoder, build_video_input, canvas_caps,
-    follow_switch, forward_units, live_source, load_slate,
+    black_picture, build_audio_bus, build_track_encoder, build_video_encoder, build_video_input,
+    canvas_caps, follow_switch, forward_units, live_source, load_slate,
 };
 
 /// Identifies one encoded elementary stream of the program.
@@ -59,6 +64,31 @@ pub struct AccessUnit {
     pub stamp: Stamp,
     /// True when the encoded buffer has no dependency flag.
     pub is_keyframe: bool,
+    /// The same picture as Enhanced RTMP carries it, made once for all destinations.
+    pub enhanced: SharedForm,
+}
+
+#[cfg(test)]
+impl AccessUnit {
+    /// The same unit before any destination has converted it.
+    pub fn as_if_new(&self) -> Self {
+        Self {
+            enhanced: SharedForm::default(),
+            ..self.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn empty_unit() -> AccessUnit {
+    AccessUnit {
+        stream: StreamKey::Video(0),
+        caps: gst::Caps::new_empty(),
+        buffer: gst::Buffer::new(),
+        stamp: Stamp { pts: 0, dts: 0 },
+        is_keyframe: false,
+        enhanced: SharedForm::default(),
+    }
 }
 
 /// Called inline on encoder streaming threads. Waiting here holds up encoding.
@@ -118,30 +148,49 @@ impl ProgramPipeline {
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
-        let live_video = live_source(&canvas, latency_ns, MAX_RAW_VIDEO_QUEUE);
+        let card = is_useful(cfg, profiles)
+            .then(Card::open)
+            .flatten()
+            .filter(|card| card.serves(cfg, profiles));
         let slate = match &cfg.contingency.slate {
-            Some(path) => Some(load_slate(path, &canvas)?),
-            None => None,
+            Some(path) => load_slate(path, &canvas)?,
+            None => black_picture(&canvas)?,
         };
+        let (canvas, slate) = match &card {
+            Some(card) => (on_card(&canvas), card.upload(slate, &canvas)?),
+            None => (canvas, slate),
+        };
+        if let Some(card) = &card {
+            card.attach(&pipeline);
+        }
+        let live_video = live_source(&canvas, latency_ns, MAX_RAW_VIDEO_QUEUE);
         let (live_video_pad, tee) = build_video_input(&pipeline, &canvas, &live_video, slate)?;
         let video_sinks = profiles
             .iter()
             .enumerate()
             .map(|(index, profile)| {
                 let queue_name = format!("encode{index}");
-                let sink = build_video_encoder(&pipeline, &tee, cfg, profile, &queue_name)?;
+                let sink =
+                    build_video_encoder(&pipeline, &tee, cfg, profile, card.as_ref(), &queue_name)?;
                 forward_units(&sink, StreamKey::Video(index), on_unit.clone());
                 Ok(sink)
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let mixers: Vec<_> = mapping.tracks().map(TrackMixer::new).collect();
+        let leaders = Leaders::new(tracks.iter().map(|t| t.bitrate_kbps).collect(), &mixers);
+        let repeater = Arc::new(Repeater::new(&leaders, on_unit));
         let track_chains = tracks
             .into_iter()
             .enumerate()
-            .map(|(index, spec)| build_track_encoder(&pipeline, index, spec, on_unit.clone()))
+            .map(|(index, spec)| {
+                let repeater = repeater.clone();
+                let repeat = Arc::new(move |unit| repeater.encoded(index, &unit));
+                build_track_encoder(&pipeline, index, spec, repeat)
+            })
             .collect::<Result<Vec<_>>>()?;
         let tracks = Arc::new(track_chains);
-        let mixers: Mixers = Arc::new(Mutex::new(mapping.tracks().map(TrackMixer::new).collect()));
+        let mixers: Mixers = Arc::new(Mutex::new(mixers));
         let clipped_samples = Arc::new(AtomicU64::new(0));
         let channels = cfg.declared_channel_count();
         let map = cfg.input.audio_map.iter();
@@ -161,7 +210,7 @@ impl ProgramPipeline {
         mix_bus_into_tracks(
             &bus_sink,
             channels,
-            tracks.clone(),
+            TrackFeed::new(tracks.clone(), leaders, repeater),
             mixers.clone(),
             clipped_samples.clone(),
             peaks.clone(),
@@ -169,6 +218,7 @@ impl ProgramPipeline {
 
         let feed = Arc::new(ProgramFeed {
             clock: clock.clone(),
+            card,
             video: live_video,
             absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.len())),
             audio: input_tracks.into_iter().zip(live_audio).collect(),
@@ -331,6 +381,8 @@ impl VideoInput {
 /// Input side of the program, shared with every ingest session.
 pub struct ProgramFeed {
     clock: ProgramClock,
+    /// Set when the canvas stays in the memory of the graphics card.
+    pub card: Option<Card>,
     video: gst_app::AppSrc,
     /// One per input track that the audio map uses, with its number.
     audio: Vec<(usize, gst_app::AppSrc)>,
@@ -517,16 +569,89 @@ fn measure_peaks(samples: &[f32], peaks: &mut [f32]) {
     }
 }
 
+/// Mixes each block once per distinct mix and hands it to the encoder of its leader.
+struct TrackFeed {
+    tracks: Arc<Vec<TrackChain>>,
+    leaders: Leaders,
+    repeater: Arc<Repeater>,
+    history: Vec<History>,
+    stereo: Vec<f32>,
+    block: u64,
+}
+
+impl TrackFeed {
+    fn new(tracks: Arc<Vec<TrackChain>>, leaders: Leaders, repeater: Arc<Repeater>) -> Self {
+        Self {
+            history: tracks.iter().map(|_| History::default()).collect(),
+            tracks,
+            leaders,
+            repeater,
+            stereo: Vec::new(),
+            block: 0,
+        }
+    }
+
+    /// Returns the count of clipped samples over all tracks, shared or not.
+    fn push(
+        &mut self,
+        mixers: &Mutex<Vec<TrackMixer>>,
+        bus: &[f32],
+        channels: usize,
+        at_ns: i64,
+    ) -> u64 {
+        self.block += 1;
+        let mut clipped_total = 0;
+        // Mixed under one lock, so that a new mapping reaches every track at the same sample.
+        let mut blocks: Vec<Option<gst::Buffer>> = vec![None; self.tracks.len()];
+        let changes = {
+            let mut mixers = lock(mixers);
+            let changes = self.leaders.next_block(&mixers);
+            let mut clipped = vec![0; mixers.len()];
+            for track in 0..mixers.len() {
+                let leader = self.leaders.of(track);
+                if leader == track {
+                    clipped[track] = mixers[track].mix_into(bus, channels, &mut self.stereo);
+                    blocks[track] = Some(f32_buffer(&self.stereo));
+                } else if mixers[track].is_ramping() {
+                    let (before, after) = mixers.split_at_mut(track);
+                    after[0].keep_up_with(&before[leader]);
+                }
+                clipped_total += clipped[leader];
+            }
+            changes
+        };
+        for &(track, leader) in &changes.moves {
+            self.repeater.take_over(track, leader, at_ns);
+        }
+        for &(track, from) in &changes.starts {
+            let (before, after) = self.history.split_at_mut(track);
+            for block in after[0].continue_from(&before[from]) {
+                push_stamped(&self.tracks[track].source, block.buffer.copy(), block.at_ns);
+            }
+        }
+        // An encoder finishes a unit when the next block comes, so the last one needs this block too.
+        for &(track, leader) in &changes.stops {
+            blocks[track] = blocks[leader].clone();
+        }
+        for ((chain, history), block) in self.tracks.iter().zip(&mut self.history).zip(blocks) {
+            if let Some(buffer) = block {
+                history.feed(self.block, at_ns, &buffer);
+                push_stamped(&chain.source, buffer.copy(), at_ns);
+            }
+        }
+        clipped_total
+    }
+}
+
 fn mix_bus_into_tracks(
     bus: &gst_app::AppSink,
     channels: u16,
-    tracks: Arc<Vec<TrackChain>>,
+    mut feed: TrackFeed,
     mixers: Mixers,
     clipped_total: Arc<AtomicU64>,
     peaks: Arc<Mutex<Vec<f32>>>,
 ) {
     let channels = usize::from(channels);
-    let mut mixed = vec![(Vec::<f32>::new(), 0u64); tracks.len()];
     let callbacks = gst_app::AppSinkCallbacks::builder()
         .new_sample(move |sink| {
             let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
@@ -535,13 +660,8 @@ fn mix_bus_into_tracks(
             let pts = buffer.pts().ok_or(gst::FlowError::Error)?;
             let running_time = running_time_ns(&sample, pts).ok_or(gst::FlowError::Error)?;
             measure_peaks(&samples, &mut lock(&peaks));
-            for (mixer, (stereo, clipped)) in lock(&mixers).iter_mut().zip(&mut mixed) {
-                *clipped = mixer.mix_into(&samples, channels, stereo);
-            }
-            for (track, (stereo, clipped)) in tracks.iter().zip(&mixed) {
-                clipped_total.fetch_add(*clipped, Ordering::Relaxed);
-                push_stamped(&track.source, f32_buffer(stereo), running_time);
-            }
+            let clipped = feed.push(&mixers, &samples, channels, running_time);
+            clipped_total.fetch_add(clipped, Ordering::Relaxed);
             Ok(gst::FlowSuccess::Ok)
         })
         .build();
@@ -557,7 +677,6 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         "aacparse",
         "avdec_aac",
         "videobalance",
-        "compositor",
         "audiomixer",
         "avenc_aac",
         "h264parse",
@@ -695,6 +814,7 @@ mod tests {
         .unwrap();
         let source = || live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
         let feed = ProgramFeed {
+            card: None,
             clock: ProgramClock::start(),
             video: source(),
             audio: (0..3).map(|track| (track, source())).collect(),
@@ -816,6 +936,207 @@ mod tests {
                 assert_eq!(selected.map_readable().unwrap().as_slice(), &[expected]);
             }
             assert_eq!(input.history.len(), frame);
+        }
+    }
+
+    fn block_ns(block: usize) -> i64 {
+        block as i64 * 1024 * 1_000_000_000 / 48_000
+    }
+
+    /// Tones that come and go over noise, in two channels.
+    fn sound(block: usize) -> Vec<f32> {
+        let mut noise = 0x2545_f491u32.wrapping_mul(block as u32 + 1) | 1;
+        let sample = |n: usize| {
+            let t = (block * 1024 + n / 2) as f32 / 48_000.0;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let hz = [440.0, 587.0][n % 2];
+            let swell = 0.6 + 0.4 * (t * 9.0).sin();
+            (t * hz * std::f32::consts::TAU).sin() * 0.25 * swell
+                + (t * hz * 5.0 * std::f32::consts::TAU).sin() * 0.08
+                + (noise as f32 / u32::MAX as f32 - 0.5) * 0.03
+        };
+        (0..2048).map(sample).collect()
+    }
+
+    fn mixers_for_test(tracks: usize) -> Vec<TrackMixer> {
+        let contribution = |channel| bme_core::ChannelContribution {
+            channel,
+            gain_db: 0.0,
+        };
+        let mapping = bme_core::TrackMapping {
+            left: vec![contribution(1)],
+            right: vec![contribution(2)],
+        };
+        (0..tracks).map(|_| TrackMixer::new(&mapping)).collect()
+    }
+
+    struct Encoded {
+        units: Vec<Vec<AccessUnit>>,
+        /// Blocks that reached an encoder.
+        fed: usize,
+    }
+
+    /// Encodes `blocks` of [`sound`] for tracks that start with the same mix. `is_shared` false
+    /// gives each an encoder of its own.
+    fn encode_tracks(
+        tracks: usize,
+        blocks: usize,
+        is_shared: bool,
+        edit: impl Fn(usize, &mut [TrackMixer]),
+    ) -> Encoded {
+        gst::init().unwrap();
+        let mixers = mixers_for_test(tracks);
+        // Only what the sharing sees: the encoders all get the same bitrate.
+        let bitrates = (0..tracks as u32).map(|t| if is_shared { 192 } else { t });
+        let leaders = Leaders::new(bitrates.collect(), &mixers);
+        let units = Arc::new(Mutex::new(vec![Vec::new(); tracks]));
+        let collected = units.clone();
+        let repeater = Arc::new(Repeater::new(
+            &leaders,
+            Arc::new(move |unit: AccessUnit| {
+                if let StreamKey::Audio(track) = unit.stream {
+                    lock(&collected)[track].push(unit);
+                }
+            }),
+        ));
+        let pipeline = gst::Pipeline::new();
+        let chains: Vec<_> = (0..tracks)
+            .map(|index| {
+                let spec = TrackSpec {
+                    destination_id: index.to_string(),
+                    track_index: 0,
+                    bitrate_kbps: 192,
+                };
+                let repeater = repeater.clone();
+                let repeat = Arc::new(move |unit| repeater.encoded(index, &unit));
+                build_track_encoder(&pipeline, index, spec, repeat).unwrap()
+            })
+            .collect();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let chains = Arc::new(chains);
+        let mut feed = TrackFeed::new(chains.clone(), leaders, repeater);
+        let mixers = Mutex::new(mixers);
+        let wait_for = |count: usize| {
+            for _ in 0..1_000 {
+                if lock(&units).iter().all(|track| track.len() >= count) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the encoders stopped before unit {count}");
+        };
+        for block in 0..blocks {
+            edit(block, &mut lock(&mixers));
+            feed.push(&mixers, &sound(block), 2, block_ns(block));
+            // Faster than real time, but no encoder may fall a second behind another.
+            wait_for(block.saturating_sub(10));
+        }
+        // The encoder holds the last block back, waiting for one more.
+        wait_for(blocks - 1);
+        pipeline.set_state(gst::State::Null).unwrap();
+        let fed = feed.history.iter().map(History::fed_total).sum();
+        let units = lock(&units).clone();
+        Encoded { units, fed }
+    }
+
+    fn decode(units: &[AccessUnit]) -> Vec<f32> {
+        let pipeline = gst::parse::launch(
+            "appsrc name=in format=time ! avdec_aac ! audioconvert \
+             ! audio/x-raw,format=F32LE,layout=interleaved ! appsink name=out sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let element = |name| pipeline.by_name(name).unwrap();
+        let source = element("in").downcast::<gst_app::AppSrc>().unwrap();
+        let sink = element("out").downcast::<gst_app::AppSink>().unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        for unit in units {
+            let sample = gst::Sample::builder()
+                .buffer(&unit.buffer)
+                .caps(&unit.caps)
+                .build();
+            source.push_sample(&sample).unwrap();
+        }
+        source.end_of_stream().unwrap();
+        let mut samples = Vec::new();
+        while let Ok(sample) = sink.pull_sample() {
+            samples.extend(read_f32(sample.buffer().unwrap()).unwrap());
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        samples
+    }
+
+    fn gain(channel: u16, gain_db: f64, ramp_ms: u32) -> AudioGainMatrix {
+        AudioGainMatrix {
+            destination_id: String::new(),
+            track: 0,
+            input_channel: channel,
+            output_channel: channel,
+            gain_db,
+            muted: false,
+            ramp_ms,
+        }
+    }
+
+    /// Leaves, comes back, leaves during the return, and a leader that walks away from its group.
+    fn edits(block: usize, mixers: &mut [TrackMixer]) {
+        match block {
+            40 | 75 => mixers[1].apply(&gain(1, -6.0, 50)),
+            60 | 82 => mixers[1].apply(&gain(1, 0.0, 50)),
+            110 => mixers[0].apply(&gain(2, -12.0, 0)),
+            130 => mixers
+                .iter_mut()
+                .for_each(|mixer| mixer.apply(&gain(1, -3.0, 20))),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn leaves_and_joins_a_shared_encoder_without_a_gap_or_a_click() {
+        let shared = encode_tracks(3, 180, true, edits);
+        let alone = encode_tracks(3, 180, false, edits);
+        assert_eq!(alone.fed, 3 * 180);
+        assert!(shared.fed < 2 * 180 + 60, "{}", shared.fed);
+        for (track, (shared, alone)) in shared.units.iter().zip(&alone.units).enumerate() {
+            assert_eq!(shared.len(), alone.len(), "track {track}");
+            for (a, b) in shared.iter().zip(alone) {
+                assert!((a.stamp.pts - b.stamp.pts).abs() <= 2, "track {track}");
+                assert_eq!(a.caps, b.caps);
+            }
+            let (ours, theirs) = (decode(shared), decode(alone));
+            assert_eq!(ours.len(), theirs.len());
+            let mut mixers = mixers_for_test(3);
+            let original: Vec<f32> = (0..180)
+                .flat_map(|block| {
+                    edits(block, &mut mixers);
+                    let mut stereo = Vec::new();
+                    mixers[track].mix_into(&sound(block), 2, &mut stereo);
+                    stereo
+                })
+                .collect();
+            // The decoder gives each block one frame late.
+            let noise = |decoded: &[f32]| -> Vec<f32> {
+                let blocks = decoded.chunks(2048).skip(1).zip(original.chunks(2048));
+                blocks
+                    .map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>())
+                    .collect()
+            };
+            let (ours, theirs) = (noise(&ours), noise(&theirs));
+            let added_db = ours
+                .iter()
+                .zip(&theirs)
+                .map(|(a, b)| 10.0 * (a / b).log10());
+            let mut ranked: Vec<_> = added_db.enumerate().skip(2).collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!(
+                "track {track}: coding noise added, worst blocks {:.1?}",
+                &ranked[..4]
+            );
+            // A cold start adds more than 20 dB, and two blocks of warm-up still add 12.
+            assert!(ranked[0].1 < 3.0, "track {track}: {:?}", ranked[0]);
         }
     }
 }

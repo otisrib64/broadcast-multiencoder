@@ -42,8 +42,34 @@ pub enum FanoutInput {
 
 /// Receives retimed units in release order.
 pub trait UnitConsumer: Send + Sync {
+    /// The streams it takes, which never change. Only their units are delivered.
+    fn streams(&self) -> Vec<StreamKey>;
+
     /// Called serially on the fan-out thread. Waiting here delays every destination.
     fn deliver(&self, unit: &AccessUnit);
+}
+
+/// The consumers of each stream, so that a unit only visits those that take it.
+#[derive(Default)]
+pub struct Audience(HashMap<StreamKey, Vec<Arc<dyn UnitConsumer>>>);
+
+impl Audience {
+    pub fn new(consumers: Vec<Arc<dyn UnitConsumer>>) -> Self {
+        let mut audience = Self::default();
+        for consumer in consumers {
+            for stream in consumer.streams() {
+                audience.0.entry(stream).or_default().push(consumer.clone());
+            }
+        }
+        audience
+    }
+
+    /// In the order of the destinations.
+    pub fn deliver(&self, unit: &AccessUnit) {
+        for consumer in self.0.get(&unit.stream).into_iter().flatten() {
+            consumer.deliver(unit);
+        }
+    }
 }
 
 struct Pending {
@@ -92,8 +118,8 @@ pub struct Fanout {
     pub readiness_ms: u32,
     /// Arrival measurements shared with status readers.
     pub meter: Arc<OutputMeter>,
-    /// Each inlet selects its streams from the same sequence of released units.
-    pub consumers: Vec<Arc<dyn UnitConsumer>>,
+    /// Every inlet gets its streams in the order of their release.
+    pub audience: Audience,
     /// Ask all video profiles for an independent picture when retiming breaks continuity.
     pub request_keyframe: Box<dyn Fn() + Send>,
     /// Lets the worker exit even while encoder callbacks retain channel senders.
@@ -192,7 +218,7 @@ impl Fanout {
                 return Duration::from_nanos(wait_ns as u64).min(IDLE_WAIT);
             }
             if let Some(Reverse(due)) = pending.pop() {
-                self.consumers.iter().for_each(|c| c.deliver(&due.unit));
+                self.audience.deliver(&due.unit);
             }
         }
     }
@@ -309,6 +335,10 @@ mod tests {
     }
 
     impl UnitConsumer for Receiver {
+        fn streams(&self) -> Vec<StreamKey> {
+            vec![StreamKey::Video(0), StreamKey::Audio(0)]
+        }
+
         fn deliver(&self, unit: &AccessUnit) {
             let latency_ns = self.clock.now_ns() + TIMELINE_ORIGIN_NS - unit.stamp.dts;
             lock(&self.deliveries).push(Delivery {
@@ -335,6 +365,7 @@ mod tests {
                 dts: due_ns,
             },
             is_keyframe: true,
+            enhanced: Default::default(),
         }
     }
 
@@ -356,7 +387,7 @@ mod tests {
             buffer,
             readiness_ms: READINESS_MS,
             meter: Arc::new(OutputMeter::new(buffer)),
-            consumers: vec![receiver.clone()],
+            audience: Audience::new(vec![receiver.clone()]),
             request_keyframe: Box::new(|| {}),
             progress: Arc::default(),
             shutdown: Arc::default(),
@@ -435,7 +466,7 @@ mod tests {
             buffer,
             readiness_ms: READINESS_MS,
             meter: Arc::new(OutputMeter::new(buffer)),
-            consumers: Vec::new(),
+            audience: Audience::default(),
             request_keyframe: Box::new(|| {}),
             progress: Arc::default(),
             shutdown: Arc::default(),

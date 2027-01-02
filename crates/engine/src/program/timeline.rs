@@ -105,7 +105,7 @@ const FRAME_LOCK_HYSTERESIS: f64 = 0.75;
 pub struct LockedFrame {
     /// Midpoint of the selected slot in program nanoseconds.
     pub at_ns: i64,
-    /// Slot start minus input time. The timestamp sent to the compositor uses the midpoint.
+    /// Slot start minus input time. The timestamp sent to the picture switch uses the midpoint.
     pub shift_ns: i64,
     /// Exactly one slot stayed empty (`slot == last + 2`), so the previous frame was
     /// shown twice. Larger gaps are treated as outages, not drift repeats.
@@ -131,7 +131,7 @@ impl FrameLock {
         f64::from(self.rate.den) * 1e9 / f64::from(self.rate.num)
     }
 
-    /// Middle of the slot, so the compositor's interval test is never on an edge.
+    /// Middle of the slot, so the switch's interval test is never on an edge.
     fn slot_time_ns(&self, slot: i64) -> i64 {
         let half_periods = i128::from(2 * slot + 1);
         let den = i128::from(self.rate.den) * 1_000_000_000;
@@ -180,6 +180,12 @@ pub const CONGESTED_LEVEL_NS: i64 = 2_000 * NS_PER_MS;
 const DRAINED_LEVEL_NS: i64 = 500 * NS_PER_MS;
 
 impl Gate {
+    /// Whether the queue level can change the answer to this unit. A closed gate refuses all but
+    /// a keyframe at any level.
+    pub fn depends_on_level(self, unit: &UnitKind) -> bool {
+        self == Self::Open || matches!(unit, UnitKind::Keyframe)
+    }
+
     /// Returns whether to admit the unit given the destination's queued video duration.
     /// `destination.rs` also substitutes `CONGESTED_LEVEL_NS` when total queued bytes
     /// across all streams reach 64 MiB.
@@ -270,6 +276,20 @@ mod tests {
         assert!(!gate.admit(&UnitKind::Keyframe, CONGESTED_LEVEL_NS - 1));
         assert!(gate.admit(&UnitKind::Keyframe, 0));
         assert!(gate.admit(&UnitKind::Audio, 0));
+    }
+
+    #[test]
+    fn needs_no_level_to_refuse_a_unit_at_a_closed_gate() {
+        for unit in [UnitKind::Audio, UnitKind::DeltaFrame] {
+            assert!(!Gate::AwaitingKeyframe.depends_on_level(&unit));
+            for level in [0, DRAINED_LEVEL_NS, CONGESTED_LEVEL_NS] {
+                let mut gate = Gate::AwaitingKeyframe;
+                assert!(!gate.admit(&unit, level));
+                assert_eq!(gate, Gate::AwaitingKeyframe);
+            }
+        }
+        assert!(Gate::AwaitingKeyframe.depends_on_level(&UnitKind::Keyframe));
+        assert!(Gate::Open.depends_on_level(&UnitKind::Audio));
     }
 
     const P5994: FrameRate = FrameRate::new(60_000, 1001);

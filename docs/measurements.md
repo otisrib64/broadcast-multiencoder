@@ -1,8 +1,8 @@
 # Measurements
 
-December 2026, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Unless a section says otherwise, every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
+December 2026 and January 2027, GStreamer 1.28.2. GPU: NVIDIA RTX 4070 Ti, driver 620.70. Unless a section says otherwise, every number comes from a tool in this repository, so you can [repeat it](../bench/README.md) on your hardware.
 
-**Not measured:** a real SRT receiver, any other GPU, and DeckLink.
+**Not measured:** a real SRT receiver, DeckLink, and any other GPU, except for one test on an RTX 2080 Ti.
 
 ## 16-channel SRT pilot on CPU, 26 December 2026
 
@@ -108,7 +108,7 @@ One hour does not show slow leaks, and the receiver was software.
 
 ## Twelve hours of everything at once
 
-RTX 4070 Ti, night of 27 to 28 December 2026, with the code of the next version. Five programs sent SRT and RTMP to a receiver in another container, one latency probe ran all the time, and one more slot ran 44 rounds of the short tests. Program 1 had a failure every 5 min; program 5 had a deliberately uneven sender.
+RTX 4070 Ti, night of 27 to 28 December 2026, with code from before 0.3.0. Five programs sent SRT and RTMP to a receiver in another container, one latency probe ran all the time, and one more slot ran 44 rounds of the short tests. Program 1 had a failure every 5 min; program 5 had a deliberately uneven sender.
 
 | | Result |
 |---|---|
@@ -225,6 +225,54 @@ RTX 4070 Ti, 31 December 2026. The engine of 0.3.1 over the published 0.3.0 imag
 
 This is much shorter than the night of 0.3.0. Senders and receivers were software, in the same machine.
 
+## Less CPU in the next version
+
+### One program, many destinations
+
+Ryzen 7 2700X and RTX 2080 Ti, 1 and 2 January 2027, `bench/fanout_cost.py`. One 1080p59.94 program with 16 channels, one H.264 encode, and eight stereo AAC tracks for each SRT destination. Three rounds, 0.3.1 and the new engine in turn, 12 s each. Each number is the median, in CPU cores:
+
+| Destinations | Same mix, 0.3.1 | Same mix, new | Different mixes, 0.3.1 | Different mixes, new |
+|---|---|---|---|---|
+| 4 | 2.0 | 0.5 | 2.1 | 1.1 |
+| 8 | 3.1 | 0.6 | 3.1 | 1.9 |
+| 16 | 5.6 | 0.8 | 5.4 | 3.3 |
+| 32 | 11.1 | 1.3 | 10.8 | 6.2 |
+
+Engines, senders, and receivers shared the machine. With 32 destinations, 0.3.1 lost some of them in two of its six runs, one with each kind of mix, because the machine had no CPU left. Those two runs are out of the medians. The new engine kept every destination in all its runs.
+
+### Five programs on the RTX 4070 Ti
+
+The production images, built from `docker/Dockerfile.engine`, 2 January 2027. Five different programs, each with one SRT and one RTMP destination, sent and recorded by another container. Three rounds of 60 s for each version, in turn. Mean of the three:
+
+| Five programs together | 0.3.1 | New |
+|---|---|---|
+| CPU | 1.80 cores | 0.81 cores |
+| Memory | 3140 MB | 1910 MB |
+| Graphics card memory | 2579 MB | 1755 MB |
+| Graphics processor in use | 16.7% | 2.9% |
+| Encoder in use | 52.5% | 52.6% |
+
+### The night
+
+RTX 4070 Ti, 2 January 2027, the same production image as above.
+
+| Test | Result |
+|---|---|
+| Five programs, sent and recorded by another container, for 9 h 43 min | 5428 one-minute recordings, all passed |
+| One failure every 5 min in program 1: sender lost, receiver lost, sender hung | 116 of 116 recovered, in 0.6 s or less after the peer came back |
+| Input frames dropped in the four programs without failures | 0 |
+| All end-to-end scenarios in turn, next to the five programs | 1605 runs, 1603 passed |
+| Memory from the first minutes to the end | 5 to 9 MB more in the four programs without failures; 350 to 370 MB in the one with failures |
+
+Encoder use was 61% (median) and 88% (highest), and the card stayed at 51 °C or less.
+
+**The two runs that failed:**
+
+- `av1_and_h265` read the sound of the AV1 recording 19.3 ms late, with a limit of 16.7 ms. Repeated with the whole recording kept, a run that reads 18.3 ms reads 6 to 7 ms before the test cuts the MP4 file. The cut moves the picture, not the engine. Nothing was changed in the test.
+- `uneven_track` read a pace 53 ms uneven with the output buffer on, with a limit of 40 ms. The engine had released every unit with at least 104 ms to spare. Both versions then ran side by side for 15 min, in 144 windows of 6 s each. 143 windows read 21 or 22 ms in both. The highest was 32 ms in 0.3.1 and 33 ms in the new one. The cause of that one reading is not known.
+
+Senders and receivers were software, in the same machine, with a test signal.
+
 ## Memory after reconnections
 
 An earlier 8 h run recovered 48 of 48 failures, but the engine that had them grew from 569 to 690 MB.
@@ -252,6 +300,8 @@ That run also reported five sync problems, about 12 s each. They came from the t
 The two metrics disagree, so call it a tie. Multipass, adaptive quantization, and lookahead did not improve both at once, so the encoder settings stay as they are.
 
 ## Picture quality, next to OBS
+
+<img src="images/quality.svg" width="100%" alt="VMAF, Broadcast Multi-Encoder and OBS Studio. 1080p59.94 at 6 Mbps: H.264 80.2 and 80.1, H.265 81.2 and 81.4, AV1 82.2 and 82.3. 720p59.94 at 3 Mbps: H.264 70.5 and 71.1, H.265 71.4 and 72.1, AV1 72.7 and 73.4. 1080p59.94 at 3 Mbps: H.264 67.2 and 67.4, H.265 72.3 and 72.9, AV1 73.5 and 74.0. 720p59.94 at 1.5 Mbps: H.264 55.6 and 55.7, H.265 58.5 and 59.1, AV1 59.8 and 61.0.">
 
 ### A sharper 720p in 0.3.1
 
