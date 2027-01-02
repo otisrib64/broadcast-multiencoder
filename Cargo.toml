@@ -20,6 +20,7 @@ bme-core = { path = "crates/core" }
 bme-service = { path = "crates/service" }
 gstreamer = { version = "0.25", features = ["v1_24"] }
 gstreamer-app = { version = "0.25", features = ["v1_24"] }
+gstreamer-base = { version = "0.25", features = ["v1_24"] }
 gstreamer-video = { version = "0.25", features = ["v1_24"] }
 futures-util = { version = "0.3", default-features = false }
 http-body-util = "0.1"

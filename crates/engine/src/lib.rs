@@ -21,10 +21,12 @@ mod input {
 mod program {
     pub(crate) mod absent_tracks;
     pub(crate) mod av_sync;
+    pub(crate) mod card;
     pub(crate) mod clock;
     pub(crate) mod contingency;
     pub(crate) mod encoder;
     pub(crate) mod mixer;
+    pub(crate) mod picture_switch;
     pub(crate) mod pipeline;
     pub(crate) mod shared_audio;
     pub(crate) mod timeline;

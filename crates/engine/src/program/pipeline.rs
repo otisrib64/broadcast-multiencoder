@@ -2,7 +2,7 @@
 //! profile and stereo track, sitting between ingest and fan-out. An access unit
 //! is one encoded picture or audio frame.
 //!
-//! It touches no network. `compositor` and `audiomixer` run with `force-live`,
+//! It touches no network. The picture switch and `audiomixer` run with `force-live`,
 //! keeping both mixers outputting on the pipeline clock during an input gap.
 
 mod branches;
@@ -27,6 +27,7 @@ use crate::input::stamp_guard::MAX_LEAD_NS;
 use crate::output::enhanced_flv::SharedForm;
 use crate::program::absent_tracks::AbsentTracks;
 use crate::program::av_sync::SyncMeter;
+use crate::program::card::{is_useful, on_card, Card};
 use crate::program::clock::{running_time_ns, ProgramClock};
 use crate::program::contingency::{AirSwitch, Contingency, Medium, OnAir};
 use crate::program::encoder;
@@ -39,8 +40,8 @@ const MAX_RAW_VIDEO_QUEUE: gst::ClockTime = gst::ClockTime::from_mseconds(1500);
 const MAX_RAW_AUDIO_QUEUE: gst::ClockTime = gst::ClockTime::from_seconds(5);
 
 use branches::{
-    build_audio_bus, build_track_encoder, build_video_encoder, build_video_input, canvas_caps,
-    follow_switch, forward_units, live_source, load_slate,
+    black_picture, build_audio_bus, build_track_encoder, build_video_encoder, build_video_input,
+    canvas_caps, follow_switch, forward_units, live_source, load_slate,
 };
 
 /// Identifies one encoded elementary stream of the program.
@@ -147,18 +148,30 @@ impl ProgramPipeline {
 
         let first = profiles.first().context("no video profile in use")?;
         let canvas = canvas_caps(cfg, encoder::preferred_raw_format(first.encoder));
-        let live_video = live_source(&canvas, latency_ns, MAX_RAW_VIDEO_QUEUE);
+        let card = is_useful(cfg, profiles)
+            .then(Card::open)
+            .flatten()
+            .filter(|card| card.serves(cfg, profiles));
         let slate = match &cfg.contingency.slate {
-            Some(path) => Some(load_slate(path, &canvas)?),
-            None => None,
+            Some(path) => load_slate(path, &canvas)?,
+            None => black_picture(&canvas)?,
         };
+        let (canvas, slate) = match &card {
+            Some(card) => (on_card(&canvas), card.upload(slate, &canvas)?),
+            None => (canvas, slate),
+        };
+        if let Some(card) = &card {
+            card.attach(&pipeline);
+        }
+        let live_video = live_source(&canvas, latency_ns, MAX_RAW_VIDEO_QUEUE);
         let (live_video_pad, tee) = build_video_input(&pipeline, &canvas, &live_video, slate)?;
         let video_sinks = profiles
             .iter()
             .enumerate()
             .map(|(index, profile)| {
                 let queue_name = format!("encode{index}");
-                let sink = build_video_encoder(&pipeline, &tee, cfg, profile, &queue_name)?;
+                let sink =
+                    build_video_encoder(&pipeline, &tee, cfg, profile, card.as_ref(), &queue_name)?;
                 forward_units(&sink, StreamKey::Video(index), on_unit.clone());
                 Ok(sink)
             })
@@ -205,6 +218,7 @@ impl ProgramPipeline {
 
         let feed = Arc::new(ProgramFeed {
             clock: clock.clone(),
+            card,
             video: live_video,
             absent_tracks: Mutex::new(AbsentTracks::new(input_tracks.len())),
             audio: input_tracks.into_iter().zip(live_audio).collect(),
@@ -367,6 +381,8 @@ impl VideoInput {
 /// Input side of the program, shared with every ingest session.
 pub struct ProgramFeed {
     clock: ProgramClock,
+    /// Set when the canvas stays in the memory of the graphics card.
+    pub card: Option<Card>,
     video: gst_app::AppSrc,
     /// One per input track that the audio map uses, with its number.
     audio: Vec<(usize, gst_app::AppSrc)>,
@@ -661,7 +677,6 @@ pub fn check_elements(cfg: &ProgramConfig) -> Result<()> {
         "aacparse",
         "avdec_aac",
         "videobalance",
-        "compositor",
         "audiomixer",
         "avenc_aac",
         "h264parse",
@@ -799,6 +814,7 @@ mod tests {
         .unwrap();
         let source = || live_source(&stereo_caps(), 0, MAX_RAW_AUDIO_QUEUE);
         let feed = ProgramFeed {
+            card: None,
             clock: ProgramClock::start(),
             video: source(),
             audio: (0..3).map(|track| (track, source())).collect(),

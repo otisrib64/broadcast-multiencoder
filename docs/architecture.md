@@ -26,7 +26,7 @@ flowchart LR
     SRC[srtsrc] --> DMX[tsdemux] --> DEC[decoders]
   end
   subgraph P[Continuous program]
-    LOCK[frame lock] --> COMP[compositor]
+    LOCK[frame lock] --> COMP[picture switch]
     SLATE[slate] --> COMP --> ENC[video encoder per profile]
     BUS[local audio bus] --> MIX[matrix + AAC per destination]
   end
@@ -53,7 +53,8 @@ Start in [`crates/engine/src/`](../crates/engine/src/). Follow one program from 
 | SRT input | `input/ingest/srt.rs`, `input/psi.rs`, `input/ingest/color.rs` | Read the transport tables, attach decoders, order audio tracks by packet identifier (PID) and normalize video color |
 | Input timing | `input/input_clock.rs`, `input/stamp_guard.rs`, `input/servo.rs` | Smooth the sender clock, reject stray timestamps and resample decoded audio |
 | Program | `program/pipeline.rs`, `program/pipeline/branches.rs`, `program/encoder.rs` | Schedule raw media, build mixer and encoder branches and configure video encoders |
-| On air | `program/contingency.rs`, `program/absent_tracks.rs`, `program/mixer.rs` | Switch between live, freeze and slate, fill missing audio and mix channels |
+| On air | `program/contingency.rs`, `program/picture_switch.rs`, `program/absent_tracks.rs`, `program/mixer.rs` | Switch between live, freeze and slate, fill missing audio and mix channels |
+| Pictures on the card | `program/card.rs`, `program/card/` | Share one CUDA context, deinterlace and scale without main memory |
 | Program timing | `program/clock.rs`, `program/timeline.rs`, `program/av_sync.rs` | Share a clock, lock frames, retime output, gate delivery at keyframes and monitor A/V sync |
 | Output | `output/fanout.rs`, `output/output_meter.rs` | Delay and pace encoded units, measure buffer margin and feed destinations |
 | Delivery | `output/destination.rs`, `output/enhanced_flv.rs`, `output/hevc_flv.rs` | Manage each connection and its retries, package AV1 and HEVC for Enhanced RTMP |
@@ -66,7 +67,7 @@ Follow one H.264 picture and a block of AAC sound from an SRT socket to an SRT d
 - **Key GStreamer terms:** an `appsink` hands media buffers from a GStreamer **streaming thread** (background pipeline thread) into Rust. An `appsrc` queues buffers from Rust back into GStreamer.
 
 1. **Socket to decoders.** The `ingest` thread (`input/ingest.rs`) supervises the session. On the `srtsrc` streaming thread, `input/ingest/srt.rs` reads the program map (`input/psi.rs`) and sender clock references / PCR (`input/input_clock.rs`). `tsdemux` splits streams into per-stream coded queues (2 s or 32 MiB) feeding parsers and decoders.
-2. **Picture.** After color normalization (`input/ingest/color.rs`), the video `appsink` callback passes each frame to `ProgramFeed` (`program/pipeline.rs`). `FrameLock` (`program/timeline.rs`) snaps its PTS to a frame slot and pushes it into a 1.5 s live video `appsrc` (oldest dropped on overflow). `compositor` layers live video over the slate according to `AirSwitch` (`program/contingency.rs`). A `tee` fans out to each profile's 5-frame `encode{index}` queue, conversion, scaling, encoder (`program/encoder.rs`), and parser.
+2. **Picture.** After color normalization (`input/ingest/color.rs`), the video `appsink` callback passes each frame to `ProgramFeed` (`program/pipeline.rs`). `FrameLock` (`program/timeline.rs`) snaps its PTS to a frame slot and pushes it into a 1.5 s live video `appsrc` (oldest dropped on overflow). `program/picture_switch.rs` passes on the live picture or the slate, without a copy, according to `AirSwitch` (`program/contingency.rs`). A `tee` fans out to each profile's 5-frame `encode{index}` queue, scaling, encoder (`program/encoder.rs`), and parser. With an SRT input and an NVENC profile, pictures stay in the memory of the card (`program/card.rs`): `input/ingest/direct.rs` takes those that already fit the canvas straight from the decoder, and the card deinterlaces and scales them to the bytes that the GStreamer elements would give. Everything else goes through main memory.
 3. **Sound.** The audio `appsink` callback resamples via `input/servo.rs` and routes samples onto the shared audio bus (`program/mixer.rs`). Each mapped track feeds a 5 s `appsrc`, while `program/absent_tracks.rs` injects silence for absent tracks so the mixer never stalls for `reserve_ms`. `audiomixer` emits 1,024-sample blocks at 48 kHz; `program/pipeline.rs` mixes all stereo tracks under one lock and queues each mix into its own 5 s `appsrc` feeding `avenc_aac`.
 4. **Encoded handoff.** `forward_units` (`program/pipeline/branches.rs`) hands encoded units from each encoder's streaming thread into a 16,384-unit channel. The `fanout` thread (`output/fanout.rs`) adjusts PTS/DTS and holds units in a heap ordered by release time, then arrival order.
 5. **Destination.** `Inlet::deliver` (`output/destination.rs`) checks the destination gate and pushes into per-stream `appsrc` queues. For SRT the session writes the transport stream itself (`output/ts_mux.rs`), and one streaming thread hands it to `srtsink`. With a fixed transport rate, streaming threads feed parsers into `mpegtsmux` → `srtsink` instead (RTMP: `flvmux` + `enhanced_flv.rs`/`hevc_flv.rs` → `rtmp2sink`). The `dest-{id}` worker manages connections and retries.

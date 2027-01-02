@@ -1,6 +1,6 @@
 //! Choose between live video, a frozen input frame and a slate.
 //! The slate is a standby picture, or black if no image was supplied.
-//! The program pipeline applies the decision to the compositor and audio mixer.
+//! The program pipeline applies the decision to the picture switch and audio mixer.
 
 use bme_core::config::{ContingencyConfig, FreezeConfig, RecoveryMode};
 use bme_core::ContingencyMode;
@@ -69,7 +69,7 @@ impl Contingency {
         CONTINUITY_GAP_MS.min(self.failover_confirm_ms)
     }
 
-    /// Count distinct input frames, never supervisor ticks or compositor repeats.
+    /// Count distinct input frames, never supervisor ticks or repeated output pictures.
     /// False holds the freeze while recovery is unconfirmed.
     pub fn accept_frame(&mut self, now_ms: u64) -> bool {
         let Some(freeze) = self.freeze else {
